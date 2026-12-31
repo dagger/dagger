@@ -42,7 +42,7 @@ func TestResolveLookupFromLock(t *testing.T) {
 	t.Run("existing pin entry", func(t *testing.T) {
 		t.Parallel()
 
-		loaded := &workspaceLookupLock{lock: makeLock(t, "sha256:abc123")}
+		loaded := &core.WorkspaceLookupLock{Lock: makeLock(t, "sha256:abc123")}
 		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
 		require.NoError(t, err)
 		require.Equal(t, "sha256:abc123", res.Pin)
@@ -52,7 +52,7 @@ func TestResolveLookupFromLock(t *testing.T) {
 	t.Run("missing entry is written", func(t *testing.T) {
 		t.Parallel()
 
-		loaded := &workspaceLookupLock{lock: workspace.NewLock()}
+		loaded := &core.WorkspaceLookupLock{Lock: workspace.NewLock()}
 		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
 		require.NoError(t, err)
 		require.Empty(t, res.Pin)
@@ -62,9 +62,9 @@ func TestResolveLookupFromLock(t *testing.T) {
 	t.Run("refresh ignores existing pin without writing", func(t *testing.T) {
 		t.Parallel()
 
-		loaded := &workspaceLookupLock{
-			lock:    makeLock(t, "sha256:abc123"),
-			refresh: true,
+		loaded := &core.WorkspaceLookupLock{
+			Lock:    makeLock(t, "sha256:abc123"),
+			Refresh: true,
 		}
 		res, err := resolveLookupFromLoadedLock(t.Context(), loaded, operation, inputs)
 		require.NoError(t, err)
@@ -104,7 +104,7 @@ func TestLookupLockForAPI(t *testing.T) {
 	t.Run("private context disables locking", func(t *testing.T) {
 		t.Parallel()
 
-		ctx := withoutWorkspaceLookupLock(withCurrentLockView(context.Background()))
+		ctx := core.WithoutWorkspaceLookupLock(withCurrentLockView(context.Background()))
 		lock, err := lookupLockForAPI(ctx, nil, operation)
 		require.NoError(t, err)
 		require.Nil(t, lock)
@@ -114,7 +114,7 @@ func TestLookupLockForAPI(t *testing.T) {
 		t.Parallel()
 
 		overlay := workspace.NewLock()
-		ctx := withWorkspaceLookupLockOverride(withCurrentLockView(context.Background()), overlay)
+		ctx := core.WithWorkspaceLookupLockOverride(withCurrentLockView(context.Background()), overlay)
 
 		lock, err := lookupLockForAPI(ctx, nil, operation)
 		require.NoError(t, err)

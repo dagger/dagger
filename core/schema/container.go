@@ -1390,7 +1390,7 @@ func fromLockScope(ctx context.Context, args map[string]dagql.Input) (string, er
 //nolint:gocyclo
 func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerFromArgs) (inst dagql.ObjectResult[*core.Container], _ error) {
 	if args.NoLock {
-		ctx = withoutWorkspaceLookupLock(ctx)
+		ctx = core.WithoutWorkspaceLookupLock(ctx)
 	}
 	if err := evaluateContainerMetadata(ctx, parent); err != nil {
 		return inst, err
@@ -1562,7 +1562,7 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		return inst.WithContentDigest(ctx, content)
 	}
 
-	var lookupLock *workspaceLookupLock
+	var lookupLock *core.WorkspaceLookupLock
 	// A ref like "registry:5000/app:latest" can point to different images
 	// depending on registryService, so disable workspace lock entries when
 	// registryService is set.

@@ -223,7 +223,7 @@ func TestGitFixedCommitAndLockFrames(t *testing.T) {
 					inputs, err := gitLockInputs(repo, "refs/heads/main")
 					require.NoError(t, err)
 					require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, inputs, sha))
-					ctx = withWorkspaceLookupLockOverride(ctx, lock)
+					ctx = core.WithWorkspaceLookupLockOverride(ctx, lock)
 					selector.Field = "branch"
 					selector.Args[0].Value = dagql.String("main")
 				}

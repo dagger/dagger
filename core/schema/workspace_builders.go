@@ -362,7 +362,7 @@ func (s *workspaceSchema) withModuleInstall(
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
-	lookupCtx := withWorkspaceLookupLockOverride(ctx, overlayLock.Lock)
+	lookupCtx := core.WithWorkspaceLookupLockOverride(ctx, overlayLock.Lock)
 	resolved, err := s.resolveWorkspaceInstallForOverlay(lookupCtx, selected, args.Ref, args.Name, args.Here)
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
@@ -784,7 +784,7 @@ func (s *workspaceSchema) withUpdatedLockEntries(
 	// The update loop writes refreshed values itself. Keep the lock visible to
 	// credential discovery, but make nested resolver calls ignore stale pins
 	// and avoid writing entries of their own.
-	updateCtx := withWorkspaceLookupLockRefresh(operationCtx)
+	updateCtx := core.WithWorkspaceLookupLockRefresh(operationCtx)
 	refreshCtx, refreshSpan := core.Tracer(updateCtx).Start(updateCtx, "update lock entries", telemetry.Reveal())
 	_, err = core.UpdateWorkspaceLockEntries(refreshCtx, query, lock, selectors)
 	telemetry.EndWithCause(refreshSpan, &err)
@@ -858,7 +858,7 @@ func (s *workspaceSchema) withUpdatedModules(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 	refreshed := workspace.NewLock()
-	refreshCtx := withWorkspaceLookupLockOverride(operationCtx, refreshed)
+	refreshCtx := core.WithWorkspaceLookupLockOverride(operationCtx, refreshed)
 	moduleSources := make([]string, 0, len(modules))
 	for _, module := range modules {
 		name, entry := module.Name, module.Entry

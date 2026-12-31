@@ -123,7 +123,7 @@ func TestAPlanKeepsNoCredentialOfAGitRemote(t *testing.T) {
 					return "", err
 				}
 				var ref dagql.ObjectResult[*core.GitRef]
-				if err := f.srv.Select(withWorkspaceLookupLockOverride(ctx, lock), repo, &ref, dagql.Selector{
+				if err := f.srv.Select(core.WithWorkspaceLookupLockOverride(ctx, lock), repo, &ref, dagql.Selector{
 					Field: "ref",
 					View:  f.srv.View,
 					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String("main")}},
@@ -192,7 +192,7 @@ func TestGitRefRevisionUsesLockedBase(t *testing.T) {
 	inputs, err := gitLockInputs(f.repo, "HEAD")
 	require.NoError(t, err)
 	require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, inputs, pinned))
-	ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
+	ctx := core.WithWorkspaceLookupLockOverride(f.ctx, lock)
 
 	ref, err := f.ref(ctx, "HEAD~3")
 	require.NoError(t, err)
@@ -218,7 +218,7 @@ func TestGitRefRevisionWritesBaseLockOnly(t *testing.T) {
 		t.Run(expr, func(t *testing.T) {
 			f := newGitRevisionFixture(t, remote, walked, nil)
 			lock := workspace.NewLock()
-			ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
+			ctx := core.WithWorkspaceLookupLockOverride(f.ctx, lock)
 
 			ref, err := f.ref(ctx, expr)
 			require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestGitRefRevisionFullSHABase(t *testing.T) {
 	walked := strings.Repeat("f", 40)
 	f := newGitRevisionFixture(t, nil, walked, nil)
 	lock := workspace.NewLock()
-	ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
+	ctx := core.WithWorkspaceLookupLockOverride(f.ctx, lock)
 
 	ref, err := f.ref(ctx, base+"~2^2")
 	require.NoError(t, err)
@@ -280,7 +280,7 @@ func TestGitRefRevisionErrors(t *testing.T) {
 		for _, expr := range []string{"HEAD^{tree}", "main@{1}", "HEAD:go.mod", "main..HEAD", "HEAD^!", "HEAD~x"} {
 			f := newGitRevisionFixture(t, remote, "", errors.New("must not walk"))
 			lock := workspace.NewLock()
-			_, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, lock), expr)
+			_, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, lock), expr)
 			require.ErrorIs(t, err, gitutil.ErrInvalidRevision, expr)
 			require.ErrorContains(t, err, "supported forms are", expr)
 			require.Empty(t, f.walks)
@@ -291,7 +291,7 @@ func TestGitRefRevisionErrors(t *testing.T) {
 	t.Run("unknown base", func(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", errors.New("must not walk"))
 		lock := workspace.NewLock()
-		_, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, lock), "nope~1")
+		_, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, lock), "nope~1")
 		require.ErrorContains(t, err, `resolve "nope~1": repository does not contain ref "nope"`)
 		require.Empty(t, f.walks)
 		require.Empty(t, lock.Entries())
@@ -299,7 +299,7 @@ func TestGitRefRevisionErrors(t *testing.T) {
 
 	t.Run("walk failure", func(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", errors.New(`resolve "HEAD~9": HEAD~8 is a root commit`))
-		_, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), "HEAD~9")
+		_, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), "HEAD~9")
 		require.ErrorContains(t, err, `resolve "HEAD~9": HEAD~8 is a root commit`)
 	})
 }
@@ -348,7 +348,7 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", errors.New("must not walk"))
 		var calls int
 		f.stubShortSHA(full, &calls)
-		ref, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:12])
+		ref, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:12])
 		require.NoError(t, err)
 		require.Equal(t, full, ref.Self().Ref.SHA)
 		require.Equal(t, full, ref.Self().Ref.Name)
@@ -360,7 +360,7 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, walked, nil)
 		var calls int
 		f.stubShortSHA(full, &calls)
-		ref, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:7]+"~2")
+		ref, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:7]+"~2")
 		require.NoError(t, err)
 		require.Equal(t, walked, ref.Self().Ref.SHA)
 		require.Len(t, f.walks, 1)
@@ -370,7 +370,7 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 
 	t.Run("revision of a named ref", func(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, walked, nil)
-		ref, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), "main~2")
+		ref, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), "main~2")
 		require.NoError(t, err)
 		require.Equal(t, "main~2", recordedRefName(t, f, ref, "ref"), "a revision of a moving ref stays an expression")
 	})
@@ -383,7 +383,7 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 		f := newGitRevisionFixture(t, branch, "", errors.New("must not walk"))
 		var calls int
 		f.stubShortSHA(full, &calls)
-		ref, err := f.ref(withWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:7])
+		ref, err := f.ref(core.WithWorkspaceLookupLockOverride(f.ctx, workspace.NewLock()), full[:7])
 		require.NoError(t, err)
 		require.Equal(t, head, ref.Self().Ref.SHA)
 		require.Zero(t, calls, "a ref named like a prefix is not expanded")
@@ -447,7 +447,7 @@ func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 		f := newGitRevisionFixture(t, remote, "", nil)
 		lock := workspace.NewLock()
 		// one client, with one scope for what it looks up
-		ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
+		ctx := core.WithWorkspaceLookupLockOverride(f.ctx, lock)
 
 		_, err := f.ref(replay(ctx), "main")
 		require.ErrorContains(t, err, "would record a pin", "the client's own lookup would find it")
@@ -463,7 +463,7 @@ func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
 		require.Equal(t, head, ref.Self().Ref.SHA)
 		require.Equal(t, []string{"main"}, gitLockNames(t, lock), "the client's own lookup is made, and pins it")
 
-		ref, err = f.ref(replay(withWorkspaceLookupLockOverride(f.ctx, lock)), "main")
+		ref, err = f.ref(replay(core.WithWorkspaceLookupLockOverride(f.ctx, lock)), "main")
 		require.NoError(t, err)
 		require.Equal(t, head, ref.Self().Ref.SHA, "what the lock pins is read there")
 	})

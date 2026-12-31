@@ -1730,7 +1730,7 @@ func gitRemoteHasWorkspacePin(ctx context.Context, remote string) bool {
 	}
 	// Any entry of the repository's says so, whichever lookup it is of.
 	dagql.MarkWorkspaceLockRead(ctx)
-	for _, entry := range lookupLock.lock.Entries() {
+	for _, entry := range lookupLock.Lock.Entries() {
 		if entry.Namespace != workspace.CoreLockNamespace ||
 			!strings.HasPrefix(entry.Operation, "git-") ||
 			len(entry.Inputs) == 0 {
@@ -1982,7 +1982,7 @@ func (s *gitSchema) revision(ctx context.Context, parent dagql.ObjectResult[*cor
 
 func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args refArgs) (inst dagql.Result[*core.GitRef], _ error) {
 	if args.NoLock {
-		ctx = withoutWorkspaceLookupLock(ctx)
+		ctx = core.WithoutWorkspaceLookupLock(ctx)
 	}
 	repo := parent.Self()
 	if args.Commit != "" && !gitutil.IsCommitSHA(args.Commit) {
@@ -2008,7 +2008,7 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 
 	var (
 		lockResolution lookupLockResolution
-		lookupLock     *workspaceLookupLock
+		lookupLock     *core.WorkspaceLookupLock
 	)
 	if args.Commit == "" && args.LockOperation != "" {
 		// The commit is what the lock pins, or else what the remote is at. The
@@ -4527,7 +4527,7 @@ func (s *gitSchema) latest(
 	args latestArgs,
 ) (inst dagql.Result[*core.GitRef], _ error) {
 	if args.NoLock {
-		ctx = withoutWorkspaceLookupLock(ctx)
+		ctx = core.WithoutWorkspaceLookupLock(ctx)
 	}
 	repo := parent.Self()
 	remoteRepo, isRemote := repo.Backend.(*core.RemoteGitRepository)

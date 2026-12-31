@@ -2486,7 +2486,7 @@ func (s *moduleSourceSchema) moduleSourceUpdateItems(
 	// Updating a module dependency is an explicit request to resolve it live.
 	// Do not let the consuming workspace's lock reuse the old resolution or
 	// record this module-authoring operation back into that workspace's lock.
-	updateCtx := withoutWorkspaceLookupLock(ctx)
+	updateCtx := core.WithoutWorkspaceLookupLock(ctx)
 
 	type updateReq struct {
 		symbolic string
