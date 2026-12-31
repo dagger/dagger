@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/vito/tuist"
 
@@ -77,6 +78,12 @@ func (fe *frontendPretty) renderChecksSection(ctx tuist.Context, r *renderer) []
 func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *renderer, node *dagui.CheckNode, depth int) {
 	indent := strings.Repeat("  ", depth)
 	fmt.Fprintln(out, fe.checkStatusLine(out, r, node, indent))
+	if !node.Failed() {
+		pipe := out.String(VertBoldBar).Foreground(termenv.ANSIGreen).String()
+		for _, line := range checkMessageLines(node.Span) {
+			fmt.Fprintf(out, "%s  %s %s\n", indent, pipe, line)
+		}
+	}
 
 	// A failed leaf check renders its failure inline; a failed parent check
 	// defers to the failed children that explain it. A passing leaf check that
@@ -129,6 +136,19 @@ func (fe *frontendPretty) renderCheckNode(ctx tuist.Context, out TermOutput, r *
 			fe.renderCheckNode(ctx, out, r, child, depth+2)
 		}
 	}
+}
+
+// checkMessageLines is what a check that passed says of its run, safe to print.
+func checkMessageLines(span *dagui.Span) []string {
+	msg := strings.Trim(ansi.Strip(span.CheckMessage), "\r\n")
+	if msg == "" {
+		return nil
+	}
+	lines := strings.Split(msg, "\n")
+	for i, line := range lines {
+		lines[i] = dagui.SanitizeInline(line)
+	}
+	return lines
 }
 
 // checkStatusLine renders a check's one-line status: its icon (red ✘ / yellow

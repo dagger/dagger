@@ -1222,11 +1222,45 @@ type Check implements Node {
   """Run the check and return its failure, if any."""
   error: Error
 
+  """
+  Run the check and return the files it gave to write, passed or failed, if any: its reports, or the fixes of what it found.
+  """
+  changes: Changeset
+
   """The assertion that is false when this check fails."""
   assertion: String
 
   """An optional report produced by the check."""
   report: Directory
+}
+
+"""
+The outcome of a check, with the files it gave, whether it passed or failed.
+"""
+type CheckResult implements Node {
+  """A unique identifier for this CheckResult."""
+  id: ID!
+
+  """
+  Add files to write, such as the reports of the check or the fixes of what it found.
+  """
+  withChanges(
+    """The changes to add. Their paths start at the root of the workspace."""
+    changes: ID! @expectedType(name: "Changeset")
+  ): CheckResult!
+
+  """The status of the check: 0 passes, anything else fails."""
+  exitCode: Int!
+
+  """
+  What the check says of its run: why it failed, or a summary when it passed.
+  """
+  message: String!
+
+  """
+  The files the check gave to write, such as its reports or the fixes of what it found.
+  """
+  changes: Changeset
 }
 
 """An internal persistent filesync mirror."""
@@ -7698,6 +7732,18 @@ type Query implements Node {
 
   """Resolve external references only."""
   address(value: String!): Address!
+
+  """Create the outcome of a check, for a check function to return."""
+  checkResult(
+    """The status of the check: 0 passes, anything else fails."""
+    exitCode: Int = 0
+
+    """
+    What the check says of its run, shown whether it passes or fails: why it
+    failed, or a summary. Default when it fails: the exit code.
+    """
+    message: String = ""
+  ): CheckResult!
 
   """Detect and return the current workspace."""
   currentWorkspace: Workspace! @experimental(reason: "Highly experimental API extracted from a more ambitious workspace implementation.") @reevaluate

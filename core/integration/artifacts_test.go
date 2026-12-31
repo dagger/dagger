@@ -1606,6 +1606,151 @@ source = "dang"
 	}
 }
 
+// A check that returns a CheckResult keeps its files whether it passes or
+// fails, and 'dagger check -y' writes them.
+func (ArtifactsSuite) TestCheckResult(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	module := func(version string) *core.Container {
+		return nativeWorkspaceBase(t, c).
+			WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\n").
+			WithNewFile("probe/dagger-module.toml", "name = \"probe\"\n").
+			WithNewFile("probe/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \""+version+"\"\n").
+			WithNewFile("probe/main.dang", `type Probe {
+ let file(path: String!, content: String!): Changeset! { directory.withNewFile(path, content).changes(directory) }
+ pub failing: CheckResult! @check {
+   checkResult(exitCode: 3, message: "2 tests failed")
+     .withChanges(file("reports/junit.xml", "junit"))
+     .withChanges(file("fixed.txt", "fixed"))
+ }
+ pub unexplained: CheckResult! @check { checkResult(exitCode: 3) }
+ pub passing: CheckResult! @check { checkResult(message: "12 tests\n3 suites").withChanges(file("reports/passing.xml", "passed")) }
+}
+`)
+	}
+	base := module("v1.0.1")
+
+	t.Run("API", func(ctx context.Context, t *testctx.T) {
+		out, err := base.With(daggerQuery(`{
+	 currentWorkspace { artifacts { filterTypes(types: ["Check"]) { items { uri value { ... on Check {
+	  pass error { message } changes { addedPaths }
+	 } } } } } }
+	}`)).Stdout(ctx)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"currentWorkspace":{"artifacts":{"filterTypes":{"items":[
+	 {"uri":"dag://#Probe.failing","value":{"pass":false,"error":{"message":"2 tests failed"},"changes":{"addedPaths":["fixed.txt","reports/","reports/junit.xml"]}}},
+	 {"uri":"dag://#Probe.passing","value":{"pass":true,"error":null,"changes":{"addedPaths":["reports/","reports/passing.xml"]}}},
+	 {"uri":"dag://#Probe.unexplained","value":{"pass":false,"error":{"message":"check failed with exit code 3"},"changes":null}}
+	]}}}}`, out)
+	})
+
+	t.Run("apply", func(ctx context.Context, t *testctx.T) {
+		// A generator's staleness check gives the changes of the generator.
+		base := base.
+			WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\n\n[modules.gen]\nsource = \"./gen\"\n").
+			WithNewFile("gen/dagger-module.toml", "name = \"gen\"\n").
+			WithNewFile("gen/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \"v1.0.1\"\n").
+			WithNewFile("gen/main.dang", `type Gen {
+ pub code: Changeset! @generate { directory.withNewFile("generated.txt", "new").changes(directory) }
+}
+`).
+			WithNewFile("sub/keep", "")
+		for _, run := range []struct {
+			dir       string
+			args      []string
+			generated string
+		}{
+			{".", []string{"check", "--auto-apply"}, "generated.txt"},
+			// A generator's changes start at the current directory, those of a check at the root.
+			{"sub", []string{"check", "-y"}, "sub/generated.txt"},
+			{".", []string{"check", "-y", "--changed=probe", "--changed=gen"}, "generated.txt"},
+		} {
+			ran := base.WithWorkdir(run.dir).With(daggerExecFail(run.args...)).WithWorkdir("/work")
+			for path, content := range map[string]string{
+				"fixed.txt":           "fixed",
+				"reports/junit.xml":   "junit",
+				"reports/passing.xml": "passed",
+				run.generated:         "new",
+			} {
+				actual, err := ran.File(path).Contents(ctx)
+				require.NoError(t, err, "%v in %s", run.args, run.dir)
+				require.Equal(t, content, actual)
+			}
+		}
+
+		// A later run replaces the files of an earlier one.
+		replaced, err := base.WithNewFile("reports/junit.xml", "old").With(daggerExecFail("check", "-y")).File("reports/junit.xml").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "junit", replaced)
+
+		skipped := base.With(daggerExecFail("check", "--progress=report"))
+		out, err := skipped.CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "pass -y/--auto-apply to write them")
+		exists, err := skipped.Exists(ctx, "reports")
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+
+	t.Run("message", func(ctx context.Context, t *testctx.T) {
+		// The second run reuses the result of the first.
+		once := base.With(daggerExecFail("check", "probe/passing", "probe/failing", "--progress=report"))
+		for _, ran := range []*core.Container{once, once.WithEnvVariable("AGAIN", "1").With(daggerExecFail("check", "probe/passing", "probe/failing", "--progress=report"))} {
+			out, err := ran.CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.Regexp(t, `Probe\.passing .*OK\S*\n.* 12 tests\n.* 3 suites\n`, out)
+			require.Contains(t, out, "2 tests failed")
+		}
+
+		// Displays that show logs, and not the report, have it too.
+		plain, err := once.With(daggerExec("check", "probe/passing", "--progress=plain")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, plain, "12 tests")
+	})
+
+	t.Run("conflict", func(ctx context.Context, t *testctx.T) {
+		ran := base.WithNewFile("probe/main.dang", `type Probe {
+ let file(path: String!, content: String!): Changeset! { directory.withNewFile(path, content).changes(directory) }
+ pub one: CheckResult! @check { checkResult.withChanges(file("junit.xml", "one")).withChanges(file("one.txt", "one")) }
+ pub two: CheckResult! @check { checkResult.withChanges(file("junit.xml", "two")) }
+}
+`).With(daggerExecFail("check", "-y", "--progress=report"))
+		out, err := ran.CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, "some checks change the same files in different ways")
+		require.Contains(t, out, "junit.xml: dag://#Probe.one, dag://#Probe.two")
+		for _, path := range []string{"junit.xml", "one.txt"} {
+			exists, err := ran.Exists(ctx, path)
+			require.NoError(t, err)
+			require.False(t, exists, path)
+		}
+	})
+
+	t.Run("shared file", func(ctx context.Context, t *testctx.T) {
+		// Equal files, and edits of different lines of one file, are no conflict.
+		ran := base.WithNewFile("code.txt", "a\nb\nc\nd\ne\nf\ng\nh\n").WithNewFile("probe/main.dang", `type Probe {
+ let edit(ws: Workspace!, content: String!): CheckResult! {
+   let before = ws.directory("/", include: ["code.txt"])
+   checkResult.withChanges(before.withNewFile("code.txt", content).withNewFile("same.txt", "same").changes(before))
+ }
+ pub first(ws: Workspace!): CheckResult! @check { edit(ws, "A\nb\nc\nd\ne\nf\ng\nh\n") }
+ pub last(ws: Workspace!): CheckResult! @check { edit(ws, "a\nb\nc\nd\ne\nf\ng\nH\n") }
+}
+`).With(daggerExec("check", "-y"))
+		code, err := ran.File("code.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "A\nb\nc\nd\ne\nf\ng\nH\n", code)
+		same, err := ran.File("same.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "same", same)
+	})
+
+	t.Run("older module", func(ctx context.Context, t *testctx.T) {
+		out, err := module("v1.0.0").With(daggerExecFail("check", "--progress=report")).CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, `type "CheckResult" not found`)
+	})
+}
+
 func (ArtifactsSuite) TestCheckProjection(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 	src := core.NewQuery(c).Directory().WithNewFile("dagger.toml", `[modules.example]

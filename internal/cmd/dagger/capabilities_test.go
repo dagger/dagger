@@ -430,6 +430,7 @@ func TestMayProduceOutputCommands(t *testing.T) {
 	expected := []string{
 		"dagger api call",
 		"dagger call",
+		"dagger check",
 		"dagger core",
 		"dagger generate",
 		"dagger init",
@@ -455,6 +456,7 @@ func TestMayProduceOutputCommands(t *testing.T) {
 		"api call":             apiCallCmd.Command(),
 		"call":                 callModCmd.Command(),
 		"core":                 callCoreCmd.Command(),
+		"check":                checksCmd,
 		"generate":             generateCmd,
 		"module client add":    moduleClientAddCmd,
 		"module client rm":     moduleClientRemoveCmd,
@@ -466,7 +468,6 @@ func TestMayProduceOutputCommands(t *testing.T) {
 	}
 	for name, cmd := range map[string]*cobra.Command{
 		"api functions": apiFunctionsCmd,
-		"check":         checksCmd,
 		"sdk list":      sdkListCmd,
 		"trace":         traceCmd,
 	} {

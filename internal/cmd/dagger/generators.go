@@ -149,42 +149,9 @@ func runGenerators(ctx context.Context, dag *dagger.Client, generators *core.Art
 		}
 		changes = append(changes, core.Ref[*core.Generator](core.NewQuery(dag), result.Value.ID).Changeset())
 	}
-	cwd, err := core.NewQuery(dag).CurrentWorkspace().Cwd(ctx)
+	changes, err = workspaceRootChanges(ctx, dag, results, changes)
 	if err != nil {
 		return err
-	}
-	cwd = strings.Trim(cwd, "/")
-	if cwd != "" && cwd != "." {
-		cfg, err := artifactWorkspaceConfig(ctx, core.NewQuery(dag).CurrentWorkspace())
-		if err != nil {
-			return err
-		}
-		// Installed SDK generators produce workspace-root changesets. Module
-		// generators produce changesets relative to the invocation directory.
-		var sdkPaths []string
-		for _, sdk := range cfg.SDKs {
-			sdkPaths = append(sdkPaths, cliName(sdk.Module)+"/generate")
-		}
-		sdkGenerators := map[string]bool{}
-		if len(sdkPaths) > 0 {
-			// Discovery resolves the active main, including -m overrides.
-			selected := core.NewQuery(dag).CurrentWorkspace().Artifacts(core.WorkspaceArtifactsOpts{Include: sdkPaths}).FilterTypes([]string{"Generator"})
-			uris, err := artifactURIs(ctx, dag, selected, false)
-			if err != nil {
-				return err
-			}
-			for _, uri := range uris {
-				sdkGenerators[uri] = true
-			}
-		}
-		for i, changeset := range changes {
-			if sdkGenerators[results[i].Artifact.URI] {
-				continue
-			}
-			before := core.NewQuery(dag).Directory().WithDirectory(cwd, changeset.Before())
-			after := core.NewQuery(dag).Directory().WithDirectory(cwd, changeset.After())
-			changes[i] = after.Changes(before)
-		}
 	}
 	merged := core.NewQuery(dag).Changeset().WithChangesets(changes, core.ChangesetWithChangesetsOpts{OnConflict: core.ChangesetsMergeConflictFailEarly})
 	if err := verifyRegeneratedModules(ctx, dag, merged, failures); err != nil {
@@ -196,6 +163,49 @@ func runGenerators(ctx context.Context, dag *dagger.Client, generators *core.Art
 		return fmt.Errorf("%w; pass -y/--auto-apply to apply changes, or --no-apply to show them without applying", idtui.ErrNonInteractive)
 	}
 	return err
+}
+
+// workspaceRootChanges makes the paths of the changes that results gave
+// relative to the workspace root.
+func workspaceRootChanges(ctx context.Context, dag *dagger.Client, results []artifactValueResult, changes []*core.Changeset) ([]*core.Changeset, error) {
+	cwd, err := core.NewQuery(dag).CurrentWorkspace().Cwd(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cwd = strings.Trim(cwd, "/")
+	if cwd != "" && cwd != "." {
+		cfg, err := artifactWorkspaceConfig(ctx, core.NewQuery(dag).CurrentWorkspace())
+		if err != nil {
+			return nil, err
+		}
+		// Installed SDK generators produce workspace-root changesets. Module
+		// generators produce changesets relative to the invocation directory.
+		var sdkPaths []string
+		for _, sdk := range cfg.SDKs {
+			sdkPaths = append(sdkPaths, cliName(sdk.Module)+"/generate", cliName(sdk.Module)+"/generate/stale")
+		}
+		sdkGenerators := map[string]bool{}
+		if len(sdkPaths) > 0 {
+			// Discovery resolves the active main, including -m overrides.
+			selected := core.NewQuery(dag).CurrentWorkspace().Artifacts(core.WorkspaceArtifactsOpts{Include: sdkPaths}).FilterTypes([]string{"Generator", "Check"})
+			uris, err := artifactURIs(ctx, dag, selected, false)
+			if err != nil {
+				return nil, err
+			}
+			for _, uri := range uris {
+				sdkGenerators[uri] = true
+			}
+		}
+		for i, changeset := range changes {
+			if results[i].FromRoot || sdkGenerators[results[i].Artifact.URI] {
+				continue
+			}
+			before := core.NewQuery(dag).Directory().WithDirectory(cwd, changeset.Before())
+			after := core.NewQuery(dag).Directory().WithDirectory(cwd, changeset.After())
+			changes[i] = after.Changes(before)
+		}
+	}
+	return changes, nil
 }
 
 // Check previously unloadable modules against the complete generated tree.

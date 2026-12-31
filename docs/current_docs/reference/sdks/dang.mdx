@@ -879,7 +879,7 @@ Workspace commands discover public functions that can run without caller-supplie
 
 | Directive | Return type | Command | Purpose |
 | --- | --- | --- | --- |
-| `@check` | `Void` | `dagger check` | Validate a project. |
+| `@check` | `Void` or `CheckResult!` | `dagger check` | Validate a project. |
 | `@generate` | `Changeset!` | `dagger generate` | Produce a file diff. |
 | `@up` (optional) | `Service!` | `dagger start` | Start a long-running service. |
 
@@ -910,6 +910,51 @@ type MyCi {
   }
 }
 ```
+
+A check can also return a `CheckResult`, which carries files to write, such as reports, whether the check passes or fails. It needs Dagger v1.0.1, and `dagger = "v1.0.1"` or later in the module's `dang.toml`.
+
+Run the tool with `expect: ReturnType.ANY` so that a failure does not stop the function, and pass on its exit code. A zero `exitCode` passes the check.
+
+```dang
+type MyCi {
+  source: Directory!
+
+  new(ws: Workspace!) {
+    self.source = ws.directory("/", exclude: ["reports"])
+    self
+  }
+
+  """
+  Run the unit tests.
+  """
+  unitTests: CheckResult! @check {
+    let run = container
+      .from("python:3.14")
+      .withDirectory("/app", source)
+      .withWorkdir("/app")
+      .withExec(["pip", "install", "pytest"])
+      .withExec(["mkdir", "/reports"])
+      .withExec(["pytest", "--junitxml=/reports/junit.xml"], expect: ReturnType.ANY)
+    let reports = directory.withDirectory("reports", run.directory("/reports"))
+    checkResult(exitCode: run.exitCode, message: run.stdout)
+      .withChanges(reports.changes(directory))
+  }
+}
+```
+
+[Write the files](../../using/checking.mdx#write-reports-and-fixes) with `dagger check -y`. Their paths start at the root of the workspace. Create the report directory before you run the tool, as here: if the tool stops before it writes a report, the check still gives its result.
+
+If a tool can fix what it reports, add the fixes with another `withChanges`. Compare the fixed directory with the one the tool started from, so that only the fixes are changes:
+
+```dang
+let fixed = run.withExec(["ruff", "check", "--fix", "."], expect: ReturnType.ANY)
+checkResult(exitCode: run.exitCode)
+  .withChanges(fixed.directory("/app").changes(source))
+```
+
+Dagger caches a command run with `expect: ReturnType.ANY` even when it fails, so a failed check gives the same result until its inputs change. A command that reads an external system needs an input that changes with it, such as an environment variable.
+
+A result from the cache shows its `message`, but not the output of the tool. Without a `message`, a failure from the cache shows only the exit code.
 
 ### Generators {#generators}
 

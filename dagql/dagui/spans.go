@@ -436,6 +436,9 @@ type SpanSnapshot struct {
 	// covers: running it fixes the check. Empty when the generator failed.
 	CheckGenerator string `json:",omitempty"`
 
+	// CheckMessage is what a check that passed says of its run.
+	CheckMessage string `json:",omitempty"`
+
 	// Generator name
 	GeneratorName string `json:",omitempty"`
 
@@ -713,6 +716,9 @@ func (snapshot *SpanSnapshot) ProcessAttribute(name string, val any) { //nolint:
 
 	case telemetryattrs.CheckGeneratorAttr:
 		snapshot.CheckGenerator = val.(string)
+
+	case telemetryattrs.CheckMessageAttr:
+		snapshot.CheckMessage = val.(string)
 
 	case telemetryattrs.CheckCollectionGroupAttr:
 		snapshot.CheckCollectionGroup = val.(bool)

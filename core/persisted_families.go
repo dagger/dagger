@@ -41,6 +41,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	{Name: "core.ArtifactChange", Typed: (*ArtifactChange)(nil), Visitor: persistedArtifactChangesVisitor},
 	{Name: "core.ArtifactChanges", Typed: (*ArtifactChanges)(nil), Visitor: persistedArtifactChangesVisitor},
 	{Name: "core.Check", Typed: (*Check)(nil), Visitor: persistedCheckVisitor},
+	{Name: "core.CheckResult", Typed: (*CheckResult)(nil), Visitor: persistedCheckResultVisitor},
 	{Name: "core.Expertise", Typed: (*Expertise)(nil), Visitor: persistedArtifactsVisitor},
 
 	// Immutable outputs.

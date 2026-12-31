@@ -2,7 +2,9 @@ package daggercmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -100,10 +102,16 @@ func runChecksCommand(cmd *cobra.Command, args []string) error {
 			if checksListMode {
 				return listArtifactSelection(ctx, dag, checks, cmd)
 			}
+			if autoApply && engineClient.EnableCloudScaleOut {
+				return errAutoApplyScaleOut
+			}
 			return runChecks(ctx, dag, ws, checks, cmd, args)
 		},
 	)
 }
+
+// errAutoApplyScaleOut refuses to drop the files of checks that run on cloud engines.
+var errAutoApplyScaleOut = errors.New("--auto-apply cannot be used with scale-out (--scale-out, or _EXPERIMENTAL_DAGGER_CHECKS_SCALE_OUT in the environment): a check that runs on a cloud engine gives no files to write")
 
 func checksClientParams(args []string) (client.Params, error) {
 	return artifactClientParams(client.Params{
@@ -161,10 +169,88 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 	if err := validateCheckSelection(include, len(results)); err != nil {
 		return err
 	}
-	if err := artifactResultErrors(results); err != nil {
+	return finishChecks(ctx, dag, results)
+}
+
+// finishChecks applies the changes that the checks gave, if asked to, and fails
+// if a check or this step did.
+func finishChecks(ctx context.Context, dag *dagger.Client, results []artifactValueResult) error {
+	err := errors.Join(artifactResultErrors(results), applyCheckChanges(ctx, dag, results, autoApply))
+	if err != nil {
 		return idtui.ExitError{OriginalCode: 1, Original: err}
 	}
 	return nil
+}
+
+// applyCheckChanges writes the files that the checks gave, all or none, or says
+// that there are some.
+func applyCheckChanges(ctx context.Context, dag *dagger.Client, results []artifactValueResult, apply bool) (rerr error) {
+	results = slices.DeleteFunc(slices.Clone(results), func(result artifactValueResult) bool { return result.Changes == "" })
+	if len(results) == 0 {
+		return nil
+	}
+	stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+	defer stdio.Close()
+	if !apply {
+		fmt.Fprintln(stdio.Stderr, "Some checks gave files to write: pass -y/--auto-apply to write them.")
+		return nil
+	}
+	defer func() {
+		if rerr != nil {
+			// No check failed on this, so no check shows it.
+			rerr = fmt.Errorf("write the files that the checks gave: %w", rerr)
+			fmt.Fprintln(stdio.Stderr, rerr)
+		}
+	}()
+	changes := make([]*core.Changeset, 0, len(results))
+	for _, result := range results {
+		changes = append(changes, core.Ref[*core.Changeset](core.NewQuery(dag), result.Changes))
+	}
+	changes, err := workspaceRootChanges(ctx, dag, results, changes)
+	if err != nil {
+		return err
+	}
+	merged := core.NewQuery(dag).Changeset().WithChangesets(changes, core.ChangesetWithChangesetsOpts{OnConflict: core.ChangesetsMergeConflictFail})
+	if _, err := merged.Sync(ctx); err != nil {
+		return checkConflictError(ctx, results, changes, err)
+	}
+	ws := core.NewQuery(dag).CurrentWorkspace()
+	applied, err := handleWorkspaceResponseWithDisposition(ctx, dag, ws, ws.WithChanges(merged), changesetDispositionApply, nil)
+	if err != nil {
+		return err
+	}
+	if applied {
+		fmt.Fprintln(stdio.Stderr, "Wrote the files that the checks gave.")
+	}
+	return nil
+}
+
+// checkConflictError names the files that several checks gave, and these checks.
+func checkConflictError(ctx context.Context, results []artifactValueResult, changes []*core.Changeset, conflict error) error {
+	givers := map[string][]string{}
+	for i, changeset := range changes {
+		for _, list := range []func(context.Context) ([]string, error){changeset.AddedPaths, changeset.ModifiedPaths, changeset.RemovedPaths} {
+			paths, err := list(ctx)
+			if err != nil {
+				return conflict
+			}
+			for _, path := range paths {
+				if !strings.HasSuffix(path, "/") {
+					givers[path] = append(givers[path], results[i].Artifact.URI)
+				}
+			}
+		}
+	}
+	var shared []string
+	for _, path := range slices.Sorted(maps.Keys(givers)) {
+		if len(givers[path]) > 1 {
+			shared = append(shared, fmt.Sprintf("%s: %s", path, strings.Join(givers[path], ", ")))
+		}
+	}
+	if len(shared) == 0 {
+		return conflict
+	}
+	return fmt.Errorf("some checks change the same files in different ways, so nothing is written. Files that several checks change:\n%s", strings.Join(shared, "\n"))
 }
 
 func validateParallel(n int) error {

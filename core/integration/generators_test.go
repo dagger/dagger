@@ -1030,6 +1030,14 @@ name = "demo"
 			require.Contains(t, goMod, "module example.com/demo")
 			_, err = generated.File("/work/app/generated/demo/dagger-module.toml").Contents(ctx)
 			require.NoError(t, err)
+
+			// Its staleness check gives the same files, at the same place.
+			fixed := base.With(daggerNonNestedExecFail("check", "-y"))
+			out, err = fixed.CombinedOutput(ctx)
+			require.NoError(t, err, out)
+			goMod, err = fixed.File("/work/app/go.mod").Contents(ctx)
+			require.NoError(t, err, out)
+			require.Contains(t, goMod, "module example.com/demo")
 		})
 	}
 

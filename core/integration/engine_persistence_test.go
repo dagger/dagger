@@ -2210,6 +2210,77 @@ func (m *Viewed) Served(ctx context.Context) error {
 			"a passing check whose inputs are unchanged must not run again after a restart")
 	})
 
+	t.Run("message and files of a check survive restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		stateKey := "persist-check-files-state-" + rand.Text()
+		nonce := rand.Text()
+		content := core.NewQuery(c).Directory().
+			WithNewFile("dagger.toml", "[modules.probe]\nsource = \"./probe\"\n").
+			WithNewFile("probe/dagger-module.toml", "name = \"probe\"\n").
+			WithNewFile("probe/dang.toml", "dang = \"2.5\"\n\n[imports.Dagger]\ndagger = \"v1.0.1\"\n").
+			WithNewFile("probe/main.dang", `type Probe {
+ let result(code: Int!, message: String!): CheckResult! {
+   checkResult(exitCode: code, message: message).withChanges(directory.withNewFile(message, "`+nonce+`").changes(directory))
+ }
+ pub passing: CheckResult! @check { result(0, "passed.txt") }
+ pub failing: CheckResult! @check { result(1, "failed.txt") }
+}
+`)
+		remoteRef := workspaceSelectionRemoteRef(ctx, t, c, content)
+		local := t.TempDir()
+		_, err := content.Export(ctx, local)
+		require.NoError(t, err)
+		verify := func(engineClient *dagger.Client) {
+			cli := core.NewQuery(engineClient).Container().From(alpineImage).
+				WithMountedFile(testCLIBinPath, daggerCliFile(t, engineClient)).
+				WithExec([]string{"apk", "add", "git"}).
+				WithEnvVariable("CACHE_BUST", rand.Text())
+
+			// The result of the function is kept from a local workspace.
+			ran := cli.WithDirectory("/work", core.NewQuery(engineClient).Host().Directory(local)).
+				WithWorkdir("/work").
+				WithExec([]string{"git", "init"}).
+				WithExec([]string{"dagger", "--progress=report", "check", "-y"}, core.ContainerWithExecOpts{
+					Expect:                   core.ReturnTypeFailure,
+					DaggerInDaggerNewSession: true,
+				})
+			out, err := ran.CombinedOutput(ctx)
+			require.NoError(t, err)
+			for _, path := range []string{"passed.txt", "failed.txt"} {
+				require.Contains(t, out, path)
+				written, err := ran.File(path).Contents(ctx)
+				require.NoError(t, err, out)
+				require.Equal(t, nonce, written)
+			}
+
+			// The check itself is kept from a Git workspace only.
+			remote := cli.WithWorkdir("/empty")
+			out, err = remote.WithExec([]string{"dagger", "--progress=report", "check", "-W", remoteRef, "probe/passing"}, core.ContainerWithExecOpts{
+				DaggerInDaggerNewSession: true,
+			}).CombinedOutput(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "passed.txt")
+			out, err = remote.WithExec([]string{"dagger", "api", "query", "-W", remoteRef}, core.ContainerWithExecOpts{
+				Stdin:                    `{ currentWorkspace { artifacts { filterUri(uri: "dag://probe/passing") { items { value { ... on Check { changes { addedPaths } } } } } } } }`,
+				DaggerInDaggerNewSession: true,
+			}).Stdout(ctx)
+			require.NoError(t, err)
+			require.Contains(t, out, "passed.txt")
+		}
+
+		upstreamSvcA, engineSvcA, engineClientA := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA) })
+		verify(engineClientA)
+		stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA)
+		upstreamSvcA = nil
+		engineSvcA = nil
+		engineClientA = nil
+
+		upstreamSvcB, engineSvcB, engineClientB := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcB, engineSvcB, engineClientB) })
+		verify(engineClientB)
+	})
+
 	t.Run("container withExec output on host mount survives restart", func(ctx context.Context, t *testctx.T) {
 		c := connect(ctx, t)
 		stateKey := "persist-container-host-mount-state-" + rand.Text()

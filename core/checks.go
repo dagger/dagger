@@ -23,6 +23,7 @@ import (
 type Check struct {
 	Assertion       dagql.Nullable[dagql.String]                   `field:"true" doc:"The assertion that is false when this check fails."`
 	Report          dagql.Nullable[dagql.ObjectResult[*Directory]] `field:"true" doc:"An optional report produced by the check."`
+	Changes         dagql.Nullable[dagql.ObjectResult[*Changeset]]
 	RemoteArtifact  dagql.ObjectResult[*Artifact]
 	RemoteArguments JSON
 	Unaddressed     dagql.ObjectResult[*Check]
@@ -41,6 +42,7 @@ type Check struct {
 	StaleGenerator  string
 	StalePatch      string
 	Stale           bool
+	Message         string // what a check that passed says of its run
 }
 
 func (c *Check) ResultScope() dagql.ResultScope {
@@ -100,6 +102,7 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 				// Stale: running the generator is what fixes this check. Not
 				// when the generator itself failed, which it would just repeat.
 				c.Stale = true
+				c.Changes = dagql.NonNull(changes)
 				c.StalePatch = summarizePatch(ctx, srv, changes, stalePatchLimits)
 				failure = fmt.Errorf("generated files are not up to date")
 			}
@@ -124,6 +127,14 @@ func (c *Check) Run(ctx context.Context) (*Check, error) {
 func (c *Check) ReportResult(ctx context.Context, cached bool, generatorAddress string) {
 	if c.Stale && generatorAddress != "" {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckGeneratorAttr, generatorAddress))
+	}
+	if c.Passed && c.Message != "" {
+		// The attribute is for the report, which hides the logs of a check that
+		// passed. The log is for whatever shows a trace by its logs.
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetryattrs.CheckMessageAttr, c.Message))
+		stdio := telemetry.SpanStdio(ctx, InstrumentationLibrary)
+		fmt.Fprintln(stdio.Stdout, strings.TrimRight(c.Message, "\n"))
+		stdio.Close()
 	}
 	if cached && c.Error.Valid && ctx.Err() == nil {
 		// A fresh run's exec output rolls up into this span. A cached failure
