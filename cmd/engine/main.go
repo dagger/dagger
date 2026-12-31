@@ -481,6 +481,7 @@ func main() { //nolint:gocyclo
 			c.GlobalString("network-name"),
 			c.GlobalString("network-cidr"),
 			c.IsSet("network-cidr"),
+			cfg.DNSStrictOrder(),
 		)
 		if err != nil {
 			return err
@@ -1187,7 +1188,7 @@ type networkConfig struct {
 	FirewallPlugin bool
 }
 
-func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet bool) (*networkConfig, error) {
+func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet, dnsStrictOrder bool) (*networkConfig, error) {
 	attached, err := network.AttachedSubnets(netName + "0")
 	if err != nil {
 		bklog.G(ctx).Warnf("network cidr %s not checked against the networks this engine is attached to: %s", netCIDR, err)
@@ -1210,7 +1211,7 @@ func setupNetwork(ctx context.Context, netName, netCIDR string, cidrSet bool) (*
 		return nil, fmt.Errorf("install resolv.conf: %w", err)
 	}
 
-	err = netinst.InstallDnsmasq(ctx, netName)
+	err = netinst.InstallDnsmasq(ctx, netName, dnsStrictOrder)
 	if err != nil {
 		return nil, fmt.Errorf("install dnsmasq: %w", err)
 	}

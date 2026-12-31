@@ -1,0 +1,14 @@
+kind: Added
+body: |
+  Add `security.seccomp.allowSyscalls` and `dns.strictOrder` to `engine.json`.
+
+  `security.seccomp.allowSyscalls` lists system calls that the containers'
+  default seccomp profile allows in addition to its own, such as the NUMA
+  memory policy calls that numactl uses. `dns.strictOrder` set to `false` lets the engine's DNS
+  server query its upstream name servers in any order instead of strictly in
+  the order `/etc/resolv.conf` lists them. Without either setting, the engine
+  behaves as before.
+time: 2026-12-18T12:00:00.000000000+00:00
+custom:
+    Author: suprjinx
+    PR: "15644"
