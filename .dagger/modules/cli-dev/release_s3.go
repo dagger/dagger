@@ -13,40 +13,42 @@ type cliS3UploadSet struct {
 	Files []string
 }
 
+// cliS3UploadSets are the files that a release of tag at commit uploads, by
+// their directory in the bucket. Each set goes out after the one before it: an
+// installer of main's head looks up its commit in the head's checksums.txt, and
+// downloads that commit's files, so those must be there first.
+func cliS3UploadSets(tag, commit string) []cliS3UploadSet {
+	if cliReleaseModeForTag(tag) == cliReleaseModeMain {
+		return []cliS3UploadSet{
+			{
+				Dir:   "dagger/main/" + commit,
+				Files: append(cliReleaseArchiveNames(commit), "checksums.txt"),
+			},
+			{
+				Dir:   "dagger/main/head",
+				Files: append(cliReleaseArchiveNames("head"), "checksums.txt"),
+			},
+		}
+	}
+	return []cliS3UploadSet{{
+		Dir:   "dagger/releases/" + strings.TrimPrefix(tag, "v"),
+		Files: append(cliReleaseArchiveNames(tag), "checksums.txt"),
+	}}
+}
+
 func (cli *CliDev) publishReleaseArtifactsToS3(
 	ctx context.Context,
 	dist *dagger.Directory,
 	tag string,
 	commit string,
-	mode cliReleaseMode,
 	awsAccessKeyID *dagger.Secret,
 	awsSecretAccessKey *dagger.Secret,
 	awsRegion string,
 	awsBucket string,
 	awsEndpointURL string,
 ) error {
-	sets := []cliS3UploadSet{}
-	switch mode {
-	case cliReleaseModeMain:
-		sets = append(sets,
-			cliS3UploadSet{
-				Dir:   "dagger/main/" + commit,
-				Files: append(cliReleaseArchiveNames(commit), "checksums.txt"),
-			},
-			cliS3UploadSet{
-				Dir:   "dagger/main/head",
-				Files: append(cliReleaseArchiveNames("head"), "checksums.txt"),
-			},
-		)
-	case cliReleaseModeStable, cliReleaseModePrerelease:
-		sets = append(sets, cliS3UploadSet{
-			Dir:   "dagger/releases/" + strings.TrimPrefix(tag, "v"),
-			Files: append(cliReleaseArchiveNames(tag), "checksums.txt"),
-		})
-	}
-
 	var manifest strings.Builder
-	for _, set := range sets {
+	for _, set := range cliS3UploadSets(tag, commit) {
 		for _, file := range set.Files {
 			manifest.WriteString(set.Dir)
 			manifest.WriteByte('\t')

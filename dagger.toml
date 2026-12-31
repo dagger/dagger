@@ -57,7 +57,7 @@ generate = [
   "sdk/go/engineconn",
   "sdk/go/engineconn/streams",
 ]
-test = ["e2e/**", "hack/sdl-diff", "internal/fastbolt"]
+test = ["e2e/**", "hack/sdl-diff", "internal/fastbolt", ".dagger/modules/cli-dev"]
 
 [modules.golangci-lint]
 source = "github.com/dagger/golangci-lint@main"

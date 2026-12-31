@@ -45,11 +45,11 @@ func (cli *CliDev) Publish(
 		return dist, nil
 	}
 
-	mode := cliReleaseModeForTag(tag)
-	if err := cli.publishReleaseArtifactsToS3(ctx, dist, tag, commit, mode, awsAccessKeyID, awsSecretAccessKey, awsRegion, awsBucket, awsEndpointURL); err != nil {
+	if err := cli.publishReleaseArtifactsToS3(ctx, dist, tag, commit, awsAccessKeyID, awsSecretAccessKey, awsRegion, awsBucket, awsEndpointURL); err != nil {
 		return nil, err
 	}
 
+	mode := cliReleaseModeForTag(tag)
 	if mode == cliReleaseModeStable {
 		notes, err := cli.Source.File(".changes/" + tag + ".md").Contents(ctx)
 		if err != nil {
