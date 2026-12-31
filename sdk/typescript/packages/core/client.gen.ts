@@ -2601,6 +2601,11 @@ export type FunctionWithDeprecatedOpts = {
  */
 export enum FunctionCachePolicy {
   Default = "DEFAULT",
+
+  /**
+   * Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.
+   */
+  Lock = "LOCK",
   Never = "NEVER",
   PerSession = "PER_SESSION",
 }
@@ -2613,6 +2618,8 @@ export function FunctionCachePolicyValueToName(value: FunctionCachePolicy): stri
   switch (value) {
     case FunctionCachePolicy.Default:
       return "DEFAULT"
+    case FunctionCachePolicy.Lock:
+      return "LOCK"
     case FunctionCachePolicy.Never:
       return "NEVER"
     case FunctionCachePolicy.PerSession:
@@ -2630,6 +2637,8 @@ export function FunctionCachePolicyNameToValue(name: string): FunctionCachePolic
   switch (name) {
     case "DEFAULT":
       return FunctionCachePolicy.Default
+    case "LOCK":
+      return FunctionCachePolicy.Lock
     case "NEVER":
       return FunctionCachePolicy.Never
     case "PER_SESSION":

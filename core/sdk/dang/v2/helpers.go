@@ -833,7 +833,11 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	bodyEnv := dang.CreateOverlayValueScope(selfEnv, parentClosure)
 	bodyEnv.EnterSelf(selfEnv)
 	if parentID == "" {
-		_, err = dang.EvaluateFormsWithPhases(ctx, parentConstructor.ObjectBodyForms, bodyEnv)
+		forms := parentConstructor.ObjectBodyForms
+		if fnCall.Locked {
+			forms = refuseFieldReads(forms, bodyEnv, fnCall.Name)
+		}
+		_, err = dang.EvaluateFormsWithPhases(ctx, forms, bodyEnv)
 		if err != nil {
 			return nil, fmt.Errorf("evaluating class body for %s: %w", parentConstructor.ObjectName, err)
 		}
@@ -850,6 +854,31 @@ func callDangFunction(ctx context.Context, env dang.ValueScope, fnCall *core.Fun
 	}
 	call := &dang.FunCall{Fun: &dang.ValueNode{Val: entry}, Args: args}
 	return call.Eval(calling, bodyEnv)
+}
+
+// refuseFieldReads binds the fields that forms, the body of an object, declare
+// to errors that say why fn, a locked function, can't read them, and returns
+// the other forms. A locked function is called on an object with no fields. A
+// field that has a default is no exception: the object that the caller has can
+// hold another value, and the default would pass for it.
+func refuseFieldReads(forms []dang.Node, scope dang.ValueScope, fn string) []dang.Node {
+	var rest []dang.Node
+	for _, form := range forms {
+		field, ok := form.(*dang.FieldDecl)
+		if !ok {
+			rest = append(rest, form)
+			continue
+		}
+		if _, isFn := field.GetInferredType().(*hm.FunctionType); isFn {
+			rest = append(rest, form)
+			continue
+		}
+		name := field.Name.Name
+		scope.BindLazy(name, func(context.Context) (dang.Value, error) {
+			return nil, fmt.Errorf("function %q has the cache policy %s, so it can't read the field %q: the workspace's lock holds only its arguments", fn, core.FunctionCachePolicyLock, name)
+		}, field.Visibility)
+	}
+	return rest
 }
 
 // receiver is the object a function is called on, and the scope for the call to
@@ -1066,7 +1095,7 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope,
 			if err != nil {
 				return res, fmt.Errorf("failed to create object %s: %w", binding.Key, err)
 			}
-			fnDef, err := createFunction(ctx, srv, val.ObjectType, binding.Key, val.FnType, val.Closure, localTypes)
+			fnDef, err := createFunction(ctx, srv, val.ObjectType, binding.Key, val.FnType, nil, val.Closure, localTypes)
 			if err != nil {
 				return res, fmt.Errorf("failed to create constructor for %s: %w", binding.Key, err)
 			}
@@ -1148,7 +1177,10 @@ func initDangModule(ctx context.Context, srv *dagql.Server, env dang.ValueScope,
 // type's captured closure (ConstructorFunction.Closure) so that directive args
 // referencing imported symbols (e.g. @cache(policy: FunctionCachePolicy.Never))
 // resolve the same way the type's own source does. See issue #13440.
-func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name string, fn *hm.FunctionType, directiveScope dang.ValueScope, localTypes dangLocalTypes) (dagql.ObjectResult[*core.Function], error) {
+//
+// params are the declarations of the function's parameters, which only a locked
+// function needs.
+func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name string, fn *hm.FunctionType, params []*dang.FieldDecl, directiveScope dang.ValueScope, localTypes dangLocalTypes) (dagql.ObjectResult[*core.Function], error) {
 	var res dagql.ObjectResult[*core.Function]
 
 	retTypeDef, err := dangTypeToTypeDef(ctx, srv, fn.Ret(false), localTypes)
@@ -1182,6 +1214,9 @@ func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name
 		return res, fmt.Errorf("directives for %s: %w", name, err)
 	}
 	sels = append(sels, dirSels...)
+	locked := slices.ContainsFunc(dirSels, func(sel dagql.Selector) bool {
+		return sel.Field == "withCachePolicy" && sel.Args[0].Value == core.FunctionCachePolicyLock
+	})
 
 	args := fn.Arg().(*dang.RecordType)
 	for _, arg := range args.Fields {
@@ -1222,6 +1257,13 @@ func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name
 		if err != nil {
 			return res, err
 		}
+		if locked && args.Defaulted[arg.Key] {
+			value, err := literalDefault(params, arg.Key)
+			if err != nil {
+				return res, fmt.Errorf("function %q has the cache policy %s: %w", name, core.FunctionCachePolicyLock, err)
+			}
+			argArgs = append(argArgs, dagql.NamedInput{Name: "defaultValue", Value: value})
+		}
 
 		sels = append(sels, dagql.Selector{
 			Field: "withArg",
@@ -1234,6 +1276,84 @@ func createFunction(ctx context.Context, srv *dagql.Server, mod *dang.Type, name
 	}
 
 	return res, nil
+}
+
+// functionParams returns the declarations of the parameters of the function that
+// slot declares, if it declares one.
+func functionParams(slot *dang.FieldDecl) []*dang.FieldDecl {
+	if fn, ok := uncoerced(slot.Value).(*dang.FunDecl); ok {
+		return fn.Args
+	}
+	return nil
+}
+
+// uncoerced returns the expression that inference wrapped in node, if it did.
+func uncoerced(node dang.Node) dang.Node {
+	for {
+		coerce, ok := node.(*dang.Coerce)
+		if !ok {
+			return node
+		}
+		node = coerce.Expr
+	}
+}
+
+// literalDefault returns the default of the parameter name of a locked function
+// as the engine is told of it. Dang works out the defaults of the other
+// functions when it calls them, and the engine knows of none. But a call of a
+// locked function that leaves an argument out is a lookup of the default, whose
+// entry in the workspace's lock has to say what that was. So it must be one that
+// can be told without running anything.
+func literalDefault(params []*dang.FieldDecl, name string) (core.JSON, error) {
+	for _, param := range params {
+		if param.Name.Name != name {
+			continue
+		}
+		if value, ok := literalValue(param.Value); ok {
+			return json.Marshal(value)
+		}
+	}
+	return nil, fmt.Errorf("the default of its argument %q must be a literal, for the workspace's lock to hold it", name)
+}
+
+// literalValue returns the value of node, if it is a literal.
+func literalValue(node dang.Node) (any, bool) {
+	switch node := uncoerced(node).(type) {
+	case *dang.String:
+		return node.Value, true
+	case *dang.Int:
+		return node.Value, true
+	case *dang.Float:
+		return node.Value, true
+	case *dang.Boolean:
+		return node.Value, true
+	case *dang.Null:
+		return nil, true
+	case *dang.List:
+		values := make([]any, len(node.Elements))
+		for i, elem := range node.Elements {
+			value, ok := literalValue(elem)
+			if !ok {
+				return nil, false
+			}
+			values[i] = value
+		}
+		return values, true
+	case *dang.Select:
+		// A member of an enum, named by it.
+		enum, ok := node.Receiver.(*dang.Symbol)
+		if !ok {
+			return nil, false
+		}
+		nonNull, ok := node.GetInferredType().(hm.NonNullType)
+		if !ok {
+			return nil, false
+		}
+		typ, ok := nonNull.Type.(*dang.Type)
+		return node.Field.Name, ok && typ.Kind == dang.EnumKind && typ.Named == enum.Name
+	default:
+		return nil, false
+	}
 }
 
 // functionDirectiveSelectors converts function-level directives (@check,
@@ -1427,7 +1547,7 @@ func createObjectTypeDef(ctx context.Context, srv *dagql.Server, name string, mo
 		}
 		switch x := slotType.(type) {
 		case *hm.FunctionType:
-			fnDef, err := createFunction(ctx, srv, classMod, bindingName, x, module.Closure, localTypes)
+			fnDef, err := createFunction(ctx, srv, classMod, bindingName, x, functionParams(slot), module.Closure, localTypes)
 			if err != nil {
 				return res, fmt.Errorf("failed to create method %s for %s: %w", bindingName, name, err)
 			}
@@ -1698,7 +1818,7 @@ func createInterfaceTypeDef(ctx context.Context, srv *dagql.Server, name string,
 		}
 		switch x := fieldType.(type) {
 		case *hm.FunctionType:
-			fnDef, err := createFunction(ctx, srv, mod, fieldName, x, directiveScope, localTypes)
+			fnDef, err := createFunction(ctx, srv, mod, fieldName, x, nil, directiveScope, localTypes)
 			if err != nil {
 				return res, fmt.Errorf("failed to create method %s for interface %s: %w", fieldName, name, err)
 			}

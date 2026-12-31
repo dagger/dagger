@@ -6,11 +6,14 @@ import (
 	"go/ast"
 	"go/types"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
 	. "github.com/dave/jennifer/jen" //nolint:staticcheck
 	"github.com/mitchellh/mapstructure"
+
+	"github.com/dagger/dagger/cmd/codegen/introspection"
 )
 
 const errorTypeName = "error"
@@ -41,6 +44,9 @@ func (ps *parseState) parseGoFunc(parentType *types.Named, fn *types.Func) (*fun
 		spec.cachePolicy, ok = v.(string)
 		if !ok {
 			return nil, fmt.Errorf("cache pragma %q, must be a valid string", v)
+		}
+		if spec.cachePolicy == "lock" && !ps.hasLockPolicy() {
+			return nil, fmt.Errorf("cache pragma \"lock\" on %s needs an engineVersion of v1.0.2 or later in the module's config", fn.Name())
 		}
 	}
 
@@ -162,6 +168,15 @@ func (ps *parseState) parseGoFunc(parentType *types.Named, fn *types.Func) (*fun
 	return spec, nil
 }
 
+// hasLockPolicy is whether the API that the module is written for has the policy
+// that the pragma +cache="lock" sets. The generated code wouldn't compile without.
+func (ps *parseState) hasLockPolicy() bool {
+	policy := ps.schema.Types.Get("FunctionCachePolicy")
+	return policy != nil && slices.ContainsFunc(policy.EnumValues, func(value introspection.EnumValue) bool {
+		return value.Name == "LOCK"
+	})
+}
+
 type funcTypeSpec struct {
 	isCollectionGet bool
 	name            string
@@ -203,19 +218,8 @@ func (spec *funcTypeSpec) TypeDefCode() (*Statement, error) {
 		fnTypeDefCode = dotLine(fnTypeDefCode, "WithDescription").Call(Lit(strings.TrimSpace(spec.doc)))
 	}
 
-	switch spec.cachePolicy {
-	case "never":
-		fnTypeDefCode = dotLine(fnTypeDefCode, "WithCachePolicy").Call(Id("dagger").Dot("FunctionCachePolicyNever"))
-	case "session":
-		fnTypeDefCode = dotLine(fnTypeDefCode, "WithCachePolicy").Call(Id("dagger").Dot("FunctionCachePolicyPerSession"))
-	case "":
-	default:
-		fnTypeDefCode = dotLine(fnTypeDefCode, "WithCachePolicy").Call(
-			Id("dagger").Dot("FunctionCachePolicyDefault"),
-			Id("dagger").Dot("FunctionWithCachePolicyOpts").Values(
-				Id("TimeToLive").Op(":").Lit(strings.TrimSpace(spec.cachePolicy)),
-			),
-		)
+	if spec.cachePolicy != "" {
+		fnTypeDefCode = dotLine(fnTypeDefCode, "WithCachePolicy").Call(spec.cachePolicyArgs()...)
 	}
 
 	if spec.sourceMap != nil {
@@ -314,6 +318,26 @@ func (spec *funcTypeSpec) TypeDefCode() (*Statement, error) {
 	}
 
 	return fnTypeDefCode, nil
+}
+
+// cachePolicyArgs are the arguments of WithCachePolicy for the function's cache
+// pragma: the policy that it names, or a time to live.
+func (spec *funcTypeSpec) cachePolicyArgs() []Code {
+	switch spec.cachePolicy {
+	case "never":
+		return []Code{Id("dagger").Dot("FunctionCachePolicyNever")}
+	case "session":
+		return []Code{Id("dagger").Dot("FunctionCachePolicyPerSession")}
+	case "lock":
+		return []Code{Id("dagger").Dot("FunctionCachePolicyLock")}
+	default:
+		return []Code{
+			Id("dagger").Dot("FunctionCachePolicyDefault"),
+			Id("dagger").Dot("FunctionWithCachePolicyOpts").Values(
+				Id("TimeToLive").Op(":").Lit(strings.TrimSpace(spec.cachePolicy)),
+			),
+		}
+	}
 }
 
 func (spec *funcTypeSpec) GoType() types.Type {

@@ -1,0 +1,126 @@
+{
+  "name": "LockedFunction",
+  "objects": {
+    "LockedFunction": {
+      "name": "LockedFunction",
+      "description": "",
+      "methods": {
+        "plan": {
+          "name": "plan",
+          "description": "",
+          "arguments": {
+            "packages": {
+              "name": "packages",
+              "description": "",
+              "type": {
+                "kind": "LIST_KIND",
+                "typeDef": {
+                  "kind": "STRING_KIND"
+                }
+              },
+              "isVariadic": false,
+              "isNullable": false,
+              "isOptional": false,
+              "defaultValue": [
+                "curl",
+                "git"
+              ]
+            },
+            "arches": {
+              "name": "arches",
+              "description": "",
+              "type": {
+                "kind": "LIST_KIND",
+                "typeDef": {
+                  "kind": "ENUM_KIND",
+                  "name": "Arch"
+                }
+              },
+              "isVariadic": false,
+              "isNullable": false,
+              "isOptional": false,
+              "defaultValue": [
+                "arm64",
+                "x86_64"
+              ]
+            },
+            "weights": {
+              "name": "weights",
+              "description": "",
+              "type": {
+                "kind": "LIST_KIND",
+                "typeDef": {
+                  "kind": "FLOAT_KIND"
+                }
+              },
+              "isVariadic": false,
+              "isNullable": false,
+              "isOptional": false,
+              "defaultValue": [
+                0.5,
+                0.75,
+                -1
+              ]
+            },
+            "ratio_": {
+              "name": "ratio_",
+              "description": "",
+              "type": {
+                "kind": "FLOAT_KIND"
+              },
+              "isVariadic": false,
+              "isNullable": false,
+              "isOptional": false,
+              "defaultValue": 0.75
+            },
+            "retries": {
+              "name": "retries",
+              "description": "",
+              "type": {
+                "kind": "INTEGER_KIND"
+              },
+              "isVariadic": false,
+              "isNullable": false,
+              "isOptional": false,
+              "defaultValue": 3
+            },
+            "branch": {
+              "name": "branch",
+              "description": "",
+              "type": {
+                "kind": "STRING_KIND"
+              },
+              "isVariadic": false,
+              "isNullable": true,
+              "isOptional": true,
+              "defaultValue": null
+            }
+          },
+          "returnType": {
+            "kind": "STRING_KIND"
+          }
+        }
+      },
+      "properties": {}
+    }
+  },
+  "enums": {
+    "Arch": {
+      "name": "Arch",
+      "description": "",
+      "values": {
+        "Arm": {
+          "name": "Arm",
+          "value": "arm64",
+          "description": ""
+        },
+        "X86": {
+          "name": "X86",
+          "value": "x86_64",
+          "description": ""
+        }
+      }
+    }
+  },
+  "interfaces": {}
+}

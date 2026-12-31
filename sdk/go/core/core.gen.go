@@ -27887,6 +27887,8 @@ func (FunctionCachePolicy) IsEnum() {}
 
 func (v FunctionCachePolicy) Name() string {
 	switch v {
+	case FunctionCachePolicyLock:
+		return "LOCK"
 	case FunctionCachePolicyDefault:
 		return "DEFAULT"
 	case FunctionCachePolicyPerSession:
@@ -27923,6 +27925,8 @@ func (v *FunctionCachePolicy) UnmarshalJSON(dt []byte) error {
 		*v = ""
 	case "DEFAULT":
 		*v = FunctionCachePolicyDefault
+	case "LOCK":
+		*v = FunctionCachePolicyLock
 	case "NEVER":
 		*v = FunctionCachePolicyNever
 	case "PER_SESSION":
@@ -27934,6 +27938,9 @@ func (v *FunctionCachePolicy) UnmarshalJSON(dt []byte) error {
 }
 
 const (
+	// Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.
+	FunctionCachePolicyLock FunctionCachePolicy = "LOCK"
+
 	FunctionCachePolicyDefault FunctionCachePolicy = "DEFAULT"
 
 	FunctionCachePolicyPerSession FunctionCachePolicy = "PER_SESSION"

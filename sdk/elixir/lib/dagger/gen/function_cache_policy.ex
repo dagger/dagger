@@ -6,7 +6,13 @@ defmodule Dagger.FunctionCachePolicy do
 
   use Dagger.Core.Base, kind: :enum, name: "FunctionCachePolicy"
 
-  @type t() :: :DEFAULT | :PER_SESSION | :NEVER
+  @type t() :: :LOCK | :DEFAULT | :PER_SESSION | :NEVER
+
+  @doc """
+  Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.
+  """
+  @spec lock() :: :LOCK
+  def lock(), do: :LOCK
 
   @spec default() :: :DEFAULT
   def default(), do: :DEFAULT
@@ -21,6 +27,7 @@ defmodule Dagger.FunctionCachePolicy do
   @spec from_string(String.t()) :: t()
   def from_string(string)
 
+  def from_string("LOCK"), do: :LOCK
   def from_string("DEFAULT"), do: :DEFAULT
   def from_string("PER_SESSION"), do: :PER_SESSION
   def from_string("NEVER"), do: :NEVER

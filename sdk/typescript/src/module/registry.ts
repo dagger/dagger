@@ -53,10 +53,11 @@ export type FunctionOptions = {
    * The caching behavior of this function.
    * "never" means no caching.
    * "session" means caching only for the duration of the current client's session.
+   * "lock" means keeping what the function returned in the workspace's lockfile, and running it only for arguments that have no entry there.
    * A duration string (e.g., "5m", "1h") means persistent caching for that duration.
    * By default, caching is enabled with a long default set by the engine.
    */
-  cache?: "never" | "session" | string
+  cache?: "never" | "session" | "lock" | string
 
   /**
    * An optional alias to use for the function when exposed on the API.

@@ -35,6 +35,9 @@ export class DaggerArgument extends Locatable {
   constructor(
     private readonly node: ts.ParameterDeclaration,
     private readonly ast: AST,
+    // Whether the argument is one of a locked function (cache: "lock"), whose entry in the workspace's
+    // lockfile holds the default value.
+    private readonly locked = false,
   ) {
     super(node)
 
@@ -118,7 +121,16 @@ export class DaggerArgument extends Locatable {
       return undefined
     }
 
-    return this.ast.resolveParameterDefaultValue(initializer)
+    return this.ast.resolveParameterDefaultValue(initializer, this.locked)
+  }
+
+  /**
+   * Whether the argument has a default that only TypeScript can resolve, when the function is called.
+   */
+  public hasUnresolvedDefault(): boolean {
+    return (
+      this.node.initializer !== undefined && this.defaultValue === undefined
+    )
   }
 
   public getReference(): string | undefined {

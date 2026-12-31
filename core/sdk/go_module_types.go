@@ -258,6 +258,7 @@ var goRegistrationEnums = map[string]dagql.Input{
 	"FunctionCachePolicyDefault":    core.FunctionCachePolicyDefault,
 	"FunctionCachePolicyPerSession": core.FunctionCachePolicyPerSession,
 	"FunctionCachePolicyNever":      core.FunctionCachePolicyNever,
+	"FunctionCachePolicyLock":       core.FunctionCachePolicyLock,
 }
 
 type goRegistrationReader struct {

@@ -96,7 +96,19 @@ export class DaggerFunction extends Locatable {
       this.arguments[parameter.name.getText()] = new DaggerArgument(
         parameter,
         this.ast,
+        this.cache === "lock",
       )
+    }
+    // The entry of a call in the workspace's lockfile has to say what the arguments
+    // were, those that the call left out too.
+    if (this.cache === "lock") {
+      for (const argument of Object.values(this.arguments)) {
+        if (argument.hasUnresolvedDefault()) {
+          throw new IntrospectionError(
+            `the default value of argument ${argument.name} of function ${this.name}, which has the cache policy "lock", must be a literal at ${AST.getNodePosition(this.node)}.`,
+          )
+        }
+      }
     }
     this.returnType = this.getReturnType()
   }
