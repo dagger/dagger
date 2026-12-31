@@ -8,6 +8,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,6 +68,43 @@ func TestReleasedLeaseLetsGoOfItsSession(t *testing.T) {
 	_, err = scope.Delegate(ClientLeaseSharedWork, "late")
 	require.Error(t, err)
 	scope.Lease().Release()
+}
+
+// A nested client's transport is closed before it releases the client, which it
+// does once however many callers close it, and it then lets go of the session
+// behind its callback.
+func TestClosedNestedTransportLetsGoOfItsSession(t *testing.T) {
+	t.Parallel()
+	type session struct{ released []string }
+	closeAll := func() (*NestedClientTransport, weak.Pointer[session]) {
+		sess := &session{}
+		var transport *NestedClientTransport
+		transport = NewNestedClientTransport(func() {
+			assert.True(t, transport.Closed(), "the client was released before its transport was closed")
+			sess.released = append(sess.released, "client")
+		})
+		require.False(t, transport.Closed())
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				transport.Closed()
+				transport.Close()
+				// Close returns once the client is released, whoever released it.
+				assert.Len(t, sess.released, 1)
+			})
+		}
+		wg.Wait()
+		return transport, weak.Make(sess)
+	}
+	transport, sess := closeAll()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		return sess.Value() == nil
+	}, 10*time.Second, 10*time.Millisecond, "a closed transport still reaches its session")
+
+	require.True(t, transport.Closed())
+	transport.Close()
 }
 
 func closingTestLease(authority *ClientScopeAuthority) *ClientLifecycleLease {

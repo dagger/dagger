@@ -57,6 +57,24 @@ var retentionCases = []retentionCase{
 		defer span.End()
 		return context.WithoutCancel(srv.clientRequestContext(ctx, client))
 	}},
+	// Whoever serves a nested client may keep its transport once it is closed.
+	{"closed nested transport", func(ctx context.Context, srv *Server, client *clientRuntime, _ engine.ClientScope) any {
+		transport := registerHeldTransport(ctx, srv, client)
+		transport.Close()
+		return transport
+	}},
+	// Teardown closes a transport that is still open.
+	{"nested transport closed by teardown", func(ctx context.Context, srv *Server, client *clientRuntime, _ engine.ClientScope) any {
+		return registerHeldTransport(ctx, srv, client)
+	}},
+}
+
+func registerHeldTransport(ctx context.Context, srv *Server, client *clientRuntime) *engine.NestedClientTransport {
+	transport, err := srv.RegisterNestedClientTransport(ctx, nestedTransportTestMetadata("child"), client.clientID)
+	if err != nil {
+		panic(err)
+	}
+	return transport
 }
 
 // A session that has ended, and its closed telemetry store, are garbage,

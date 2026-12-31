@@ -367,7 +367,8 @@ func (scope ClientScope) Delegate(kind ClientLeaseKind, ownerID string) (ClientS
 type NestedClientTransport struct {
 	closed atomic.Bool
 	once   sync.Once
-	close  func()
+	// close is only used within once, which drops it.
+	close func()
 }
 
 // NewNestedClientTransport constructs the opaque ownership handle returned by
@@ -388,8 +389,12 @@ func (transport *NestedClientTransport) Close() {
 	}
 	transport.once.Do(func() {
 		transport.closed.Store(true)
-		if transport.close != nil {
-			transport.close()
+		// The callback reaches the session, and whoever serves the nested
+		// client may keep its closed transport long after the session is gone.
+		closeTransport := transport.close
+		transport.close = nil
+		if closeTransport != nil {
+			closeTransport()
 		}
 	})
 }
