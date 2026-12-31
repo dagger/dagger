@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/engine/remotecache/protocoltest"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/internal/testutil/cachetest"
 )
 
 // rowOf is the row of res, an entry of the cache that sent bundle.
@@ -315,7 +316,10 @@ func TestAReplacedImagesRunKeepsItsMark(t *testing.T) {
 				row := rowOf(t, uploadTestBundle(t, d.ctx, d.c, xd), xd)
 				require.Equal(t, &run, row.Run)
 				require.Equal(t, ofImage, row.RunOfImage)
-				cacheTestReleaseSession(t, d.c, ctx)
+				// Wait for the session's cleanup, which a release leaves to an active
+				// operation of the session, or the entry expires while the session
+				// still holds it and the next call gets an entry of its own.
+				cachetest.ReleaseSessionAndWait(t, ctx, d.c, session)
 				landingTestExpire(d.c, onD)
 			}
 			requireRow("first", run, true)

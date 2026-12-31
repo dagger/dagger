@@ -15,6 +15,7 @@ import (
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/remotecache/protocoltest"
+	"github.com/dagger/dagger/internal/testutil/cachetest"
 )
 
 func landingTestEngine(t *testing.T, name string) *adoptTest {
@@ -230,7 +231,12 @@ func TestMergeBacksNoReplacementWithTheOldValuesParts(t *testing.T) {
 	a.evaluate(ran)
 	bundle := exportTestBundle(t, a.ctx, a.c, ran)
 	number := a.id(ran)
-	cacheTestReleaseSession(t, a.c, a.ctx)
+	// The evaluation of ran's step ends its operation on the session after it
+	// answers, and a release that finds it active leaves the session's cleanup to
+	// it. Wait for the cleanup: while the session records the entry, the entry is
+	// in use, and the merge lands the record on a new entry instead of replacing
+	// this one.
+	cachetest.ReleaseSessionAndWait(t, a.ctx, a.c, cacheTestSessionID(t, a.ctx))
 	landingTestExpire(a.c, number)
 
 	// The record of the same run offers one of its two parts.
@@ -252,7 +258,12 @@ func TestAReplacementWithoutItsFilesAnswersNoCallWhileTheOldValueIsReleased(t *t
 	number, readNumber := a.id(ran), a.id(read)
 	frame, err := read.ResultCall()
 	require.NoError(t, err)
-	cacheTestReleaseSession(t, a.c, a.ctx)
+	// The evaluation of ran's step ends its operation on the session after it
+	// answers, and a release that finds it active leaves the session's cleanup to
+	// it. Wait for the cleanup: while the session records the entry, the merge
+	// retires the entry instead of replacing it in place, and the replacement
+	// that the hook below holds open does not happen.
+	cachetest.ReleaseSessionAndWait(t, a.ctx, a.c, cacheTestSessionID(t, a.ctx))
 	// The record brings what was read out of the run, so nothing on the engine
 	// uses the entry it replaces.
 	_, removed, err := a.c.removePersistedEdge(a.ctx, readNumber)

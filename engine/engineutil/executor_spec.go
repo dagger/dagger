@@ -1674,17 +1674,7 @@ func (manager *nestedClientTransportManager) transportForRequest(req *http.Reque
 		return client.await(req.Context())
 	}
 
-	metadata := *manager.baseMetadata
-	metadata.ClientID = clientID
-	if declaredVersion != "" {
-		metadata.ClientVersion = declaredVersion
-		metadata.ClientVersionDeclared = true
-	}
-	client := &nestedClientTransport{
-		metadata: &metadata,
-		ready:    make(chan struct{}),
-	}
-	manager.transports[clientID] = client
+	client := manager.newEntryLocked(clientID, declaredVersion)
 	manager.mu.Unlock()
 
 	// A CLI can supply its own local attachables (including interactive
@@ -1697,12 +1687,60 @@ func (manager *nestedClientTransportManager) transportForRequest(req *http.Reque
 	ownAttachables := req.URL.Path == engine.SessionAttachablesEndpoint &&
 		clientID != manager.baseMetadata.ClientID
 
-	// The registration can wait for the exec's session helper, which starts
-	// alongside the command, so it runs for the exec rather than this request:
-	// a canceled request stops waiting without failing the registration for
-	// the requests that share it.
+	// The registration runs for the exec rather than this request: a canceled
+	// request stops waiting without failing the registration for the requests
+	// that share it.
 	go manager.register(client, ownAttachables)
 	return client.await(req.Context())
+}
+
+// newEntryLocked adds the pending registration of clientID. manager.mu must
+// be held.
+func (manager *nestedClientTransportManager) newEntryLocked(clientID, declaredVersion string) *nestedClientTransport {
+	metadata := *manager.baseMetadata
+	metadata.ClientID = clientID
+	if declaredVersion != "" {
+		metadata.ClientVersion = declaredVersion
+		metadata.ClientVersionDeclared = true
+	}
+	client := &nestedClientTransport{
+		metadata: &metadata,
+		ready:    make(chan struct{}),
+	}
+	manager.transports[clientID] = client
+	return client
+}
+
+// registerBootstrap registers the exec's own client, the bootstrap whose
+// attachables the exec's session helper serves, unless it is registered
+// already, and returns the outcome.
+//
+// A logical client of the exec, such as a CLI, is bound to the bootstrap's
+// record. The session helper's first request would register the bootstrap,
+// but the helper starts alongside the command, so the command's client can
+// come first. Registering the bootstrap here lets the client register at
+// once instead of waiting for the helper: its queries wait for the helper's
+// attachables, for as long as the exec runs. Its first request, such as a
+// CLI's /init, has a deadline of its own that a slow helper would otherwise
+// use up.
+func (manager *nestedClientTransportManager) registerBootstrap() error {
+	clientID := manager.baseMetadata.ClientID
+	manager.mu.Lock()
+	if manager.closed {
+		manager.mu.Unlock()
+		return errors.New("nested client proxy is closed")
+	}
+	bootstrap, ok := manager.transports[clientID]
+	if !ok {
+		bootstrap = manager.newEntryLocked(clientID, "")
+	}
+	manager.mu.Unlock()
+	if !ok {
+		manager.register(bootstrap, false)
+	}
+	// The bootstrap's registration waits for nothing outside the session.
+	<-bootstrap.ready
+	return bootstrap.err
 }
 
 // register registers client's transport with the session and records the
@@ -1715,13 +1753,21 @@ func (manager *nestedClientTransportManager) register(client *nestedClientTransp
 	// registration.
 	var transport *engine.NestedClientTransport
 	var err error
-	if ownAttachables {
+	switch {
+	case ownAttachables:
 		transport, err = manager.sessionHandler.RegisterNestedCLITransportForExec(
 			manager.registrationCtx,
 			client.metadata,
 			manager.parentClientID,
 		)
-	} else {
+	case manager.fromExecHelper && client.metadata.ClientID != manager.baseMetadata.ClientID:
+		// The client is bound to the bootstrap's record (see registerBootstrap).
+		if err = manager.registerBootstrap(); err != nil {
+			err = fmt.Errorf("register the exec's own client: %w", err)
+			break
+		}
+		fallthrough
+	default:
 		transport, err = manager.sessionHandler.RegisterNestedClientTransportForExec(
 			manager.registrationCtx,
 			client.metadata,

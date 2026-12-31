@@ -215,32 +215,33 @@ func TestContainerNestedTransportsAreExactPerRequestClient(t *testing.T) {
 	require.Equal(t, "v0.21.6", firstMetadata.ClientVersion)
 	require.True(t, firstMetadata.ClientVersionDeclared)
 	require.False(t, first.Closed())
-	require.Equal(t, int32(1), handler.registered.Load())
+	// The exec's own client is registered first, since "first" is bound to it.
+	require.Equal(t, int32(2), handler.registered.Load())
 
 	same, sameMetadata, _, err := request(engine.ClientMetadata{ClientID: "first"})
 	require.NoError(t, err)
 	require.Same(t, first, same)
 	require.Same(t, firstMetadata, sameMetadata)
-	require.Equal(t, int32(1), handler.registered.Load())
+	require.Equal(t, int32(2), handler.registered.Load())
 
 	second, secondMetadata, _, err := request(engine.ClientMetadata{ClientID: "second"})
 	require.NoError(t, err)
 	require.NotSame(t, first, second)
 	require.Equal(t, "second", secondMetadata.ClientID)
-	require.Equal(t, int32(2), handler.registered.Load())
+	require.Equal(t, int32(3), handler.registered.Load())
 
 	first.Close()
 	closed, _, _, err := request(engine.ClientMetadata{ClientID: "first"})
 	require.NoError(t, err)
 	require.Same(t, first, closed, "a closed client ID must never be rebound")
 	require.True(t, closed.Closed())
-	require.Equal(t, int32(2), handler.registered.Load())
+	require.Equal(t, int32(3), handler.registered.Load())
 
 	manager.Close()
 	require.True(t, second.Closed())
-	require.Equal(t, int32(2), handler.closed.Load())
+	require.Equal(t, int32(3), handler.closed.Load())
 	manager.Close()
-	require.Equal(t, int32(2), handler.closed.Load(), "manager cleanup must be idempotent")
+	require.Equal(t, int32(3), handler.closed.Load(), "manager cleanup must be idempotent")
 
 	_, _, status, err = request(engine.ClientMetadata{ClientID: "third"})
 	require.Error(t, err)
@@ -339,6 +340,11 @@ func (handler *gatedRegistrationHandler) RegisterNestedClientTransportForExec(
 	attachablesClientID string,
 	fromExecHelper bool,
 ) (*engine.NestedClientTransport, error) {
+	// Only the logical clients' own registrations are held: the exec's own
+	// client, which the manager registers before them, goes through.
+	if metadata.ClientID == attachablesClientID {
+		return handler.nestedTransportSessionHandler.RegisterNestedClientTransportForExec(ctx, metadata, parentClientID, attachablesClientID, fromExecHelper)
+	}
 	handler.entered <- struct{}{}
 	<-handler.release
 	if handler.failNext.CompareAndSwap(true, false) {
@@ -397,7 +403,8 @@ func TestContainerNestedTransportManagerCloseDoesNotWaitForRegistration(t *testi
 	outcome := <-first
 	require.NoError(t, outcome.err)
 	require.True(t, outcome.transport.Closed(), "a registration that completes after Close must close its transport")
-	require.Equal(t, int32(1), handler.closed.Load())
+	// The exec's own client, which Close closed, and "first".
+	require.Equal(t, int32(2), handler.closed.Load())
 
 	_, _, status, err := manager.transportForRequest(httptest.NewRequest(http.MethodGet, "/query", nil))
 	require.Error(t, err)
@@ -439,7 +446,8 @@ func TestContainerNestedTransportManagerJoinsInFlightRegistration(t *testing.T) 
 		require.NoError(t, joined.err)
 		require.Same(t, outcome.transport, joined.transport)
 	}
-	require.Equal(t, int32(1), handler.registered.Load(), "concurrent requests for one ID must register once")
+	// The exec's own client, and "first" once.
+	require.Equal(t, int32(2), handler.registered.Load(), "concurrent requests for one ID must register once")
 }
 
 func TestContainerNestedTransportManagerCanceledRequestStopsWaiting(t *testing.T) {
@@ -454,7 +462,7 @@ func TestContainerNestedTransportManagerCanceledRequestStopsWaiting(t *testing.T
 		ClientID:  "proxy-template",
 	}, "parent", true)
 
-	// The registration waits for the exec's session helper; the request that
+	// The registration is held; the request that
 	// started it is canceled meanwhile.
 	ctx, cancel := context.WithCancel(t.Context())
 	canceled := make(chan transportOutcome, 1)
@@ -479,7 +487,8 @@ func TestContainerNestedTransportManagerCanceledRequestStopsWaiting(t *testing.T
 	outcome := <-joiner
 	require.NoError(t, outcome.err)
 	require.False(t, outcome.transport.Closed())
-	require.Equal(t, int32(1), handler.registered.Load())
+	// The exec's own client, and "first".
+	require.Equal(t, int32(2), handler.registered.Load())
 }
 
 func TestContainerNestedTransportManagerDoesNotCacheFailedRegistration(t *testing.T) {
@@ -511,7 +520,8 @@ func TestContainerNestedTransportManagerDoesNotCacheFailedRegistration(t *testin
 	require.NoError(t, err)
 	require.Zero(t, status)
 	require.False(t, transport.Closed())
-	require.Equal(t, int32(1), handler.registered.Load(), "the retried registration is the first successful one")
+	// The exec's own client, and the retried registration of "first".
+	require.Equal(t, int32(2), handler.registered.Load(), "the retried registration is the first successful one")
 
 	var wg sync.WaitGroup
 	for range 8 {
@@ -524,5 +534,41 @@ func TestContainerNestedTransportManagerDoesNotCacheFailedRegistration(t *testin
 		}()
 	}
 	wg.Wait()
-	require.Equal(t, int32(1), handler.registered.Load())
+	require.Equal(t, int32(2), handler.registered.Load())
+}
+
+// A logical client of an exec with a session helper, such as a CLI, is bound
+// to the exec's own client. The manager registers that client first, so the
+// logical client registers without waiting for the helper, which starts
+// alongside the command; the helper's own first request then finds the
+// exec's client registered.
+func TestContainerNestedTransportManagerRegistersTheExecClientFirst(t *testing.T) {
+	t.Parallel()
+
+	for _, fromExecHelper := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fromExecHelper=%t", fromExecHelper), func(t *testing.T) {
+			handler := &recordingNestedTransportSessionHandler{bindings: map[string]string{}, parents: map[string]string{}}
+			manager := newNestedClientTransportManager(t.Context(), handler, &engine.ClientMetadata{
+				SessionID: "session", ClientID: "bootstrap", ClientSecretToken: "secret",
+			}, "parent", fromExecHelper)
+			defer manager.Close()
+
+			request := func(id, path string) *engine.NestedClientTransport {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, path, nil)
+				req.Header = (engine.ClientMetadata{ClientID: id}).AppendToHTTPHeaders(req.Header)
+				transport, _, _, err := manager.transportForRequest(req)
+				require.NoError(t, err)
+				return transport
+			}
+
+			request("cli", engine.InitEndpoint)
+			require.Equal(t, "bootstrap", handler.bindings["cli"])
+			_, bootstrapRegistered := handler.bindings["bootstrap"]
+			require.Equal(t, fromExecHelper, bootstrapRegistered)
+
+			request("bootstrap", engine.SessionAttachablesEndpoint)
+			require.Equal(t, int32(2), handler.registered.Load(), "the helper's request must reuse the exec's client")
+		})
+	}
 }
