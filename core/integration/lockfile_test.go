@@ -708,13 +708,17 @@ var pinnedPullEntrypointSource = fmt.Sprintf(`type Entrypoint implements ModuleE
     }
   }
 }
-`, alpineImage, `set -e
+`, alpineImage, nestedAlpineReleaseScript)
+
+// nestedAlpineReleaseScript asks the engine of a nested exec for the release of
+// alpine:latest, and writes it to /result.json as a JSON string.
+const nestedAlpineReleaseScript = `set -e
 auth=$(printf '%s:' "$DAGGER_SESSION_TOKEN" | base64 | tr -d '\n')
 wget -qO /response.json --header "Authorization: Basic $auth" --header 'Content-Type: application/json' \
   --post-data '{"query":"{container{from(address:\"alpine:latest\"){file(path:\"/etc/alpine-release\"){contents}}}}"}' \
   "http://127.0.0.1:$DAGGER_SESSION_PORT/query"
 sed -n 's/.*"contents":"\([0-9.]*\).*/"\1"/p' /response.json > /result.json
-test -s /result.json || { cat /response.json >&2; exit 1; }`)
+test -s /result.json || { cat /response.json >&2; exit 1; }`
 
 // TestImageSettingResolvesOncePerSession covers a module setting set to an
 // image address: the checks of one run share one resolution of it.
