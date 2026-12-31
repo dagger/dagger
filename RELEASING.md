@@ -1,4 +1,4 @@
-# Releasing ![shields.io](https://img.shields.io/badge/Last%20updated%20on-November%2025,%202026-success?style=flat-square)
+# Releasing ![shields.io](https://img.shields.io/badge/Last%20updated%20on-December%2030,%202026-success?style=flat-square)
 
 This document describes the process for releasing Dagger.
 
@@ -121,7 +121,9 @@ to dagger.
   ```console
   export RELEASE_BRANCH=main
   export DAGGER_REPO_REMOTE=$(git remote -v | grep -E "(github.com.dagger/dagger)" | head -n 1 | awk '{print $1}')
-  export OLD_ENGINE_VERSION=$(git log --oneline --decorate --decorate-refs=refs/tags $RELEASE_BRANCH | grep -E '^[0-9a-f]+ \(tag: v[0-9]+' | sed -E 's/^[0-9a-f]+ \(tag: (v[0-9]+\.[0-9]+\.[0-9]+[^\),]*).*/\1/' | sort -V | tail -1)
+  # Replace '-' with '~' before sort -V so prereleases (e.g. v1.0.0-beta.34) sort below their stable release (v1.0.0).
+  # Set OLD_ENGINE_VERSION explicitly if you run this after pushing the new tag.
+  export OLD_ENGINE_VERSION=$(git log --oneline --decorate --decorate-refs=refs/tags $RELEASE_BRANCH | grep -E '^[0-9a-f]+ \(tag: v[0-9]+' | sed -E 's/^[0-9a-f]+ \(tag: (v[0-9]+\.[0-9]+\.[0-9]+[^\),]*).*/\1/' | tr - '~' | sort -V | tail -1 | tr '~' -)
   ```
 
 > [!NOTE]
@@ -154,18 +156,31 @@ to dagger.
   export ENGINE_VERSION="$(tr -d '[:space:]' < internal/version/VERSION)"
   ```
 
-- [ ] CHANGELOG
+- [ ] CHANGELOG (required for stable releases before tagging)
 
-  TODO: Starting with v1.0, CHANGELOG updates should resume. When they do,
-  merge the release notes into `CHANGELOG.md` and commit it with the release:
-  CI no longer checks that it is up to date.
+  For a stable release, `release publish` reads `.changes/$ENGINE_VERSION.md`
+  from the repository root, `sdk/{go,python,typescript,elixir,rust,php}`, and
+  `helm/dagger` to create the GitHub releases. Missing any of those files fails
+  mid-publish (after the engine image and CLI have already been uploaded).
 
-  ```console
-  dagger generate changie:generate -y
-  ```
+  Open and merge a prep PR adding `.changes/$ENGINE_VERSION.md` and updating
+  `CHANGELOG.md` across all 8 directories before tagging:
 
-- [ ] Confirm that all checks on `$RELEASE_BRANCH` are green, for main you're basically [checking](https://github.com/dagger/dagger/commits/main/) that the merged prep commit is has a green check.
-      Do not push tags until this is finished.
+  - Batch with `CHANGIE_ENGINE_VERSION="$ENGINE_VERSION"` and
+    `CHANGIE_MAINTAINERS` set so external contributors are listed accurately.
+  - `dagger generate changie:generate -y` merges only the root `CHANGELOG.md`;
+    merge the 7 SDK/Helm changelogs as well.
+  - Keep the root `.changes/$ENGINE_VERSION.md` under GitHub's 125,000-character
+    release-body limit and avoid mid-sentence line wraps (GitHub Releases
+    renders single newlines as hard breaks).
+  - Leave `.changes/unreleased/` untouched in the prep PR if accepted schema or
+    upgrade patches exist (`Accepts:` checks require their matching unreleased
+    fragment until `internal/version/VERSION` advances in the post-release PR).
+
+- [ ] Confirm that all checks on `$RELEASE_BRANCH` are green, and that
+      `$RELEASE_BRANCH`'s `Publish` workflow run for the prep commit has
+      finished. Do not push tags until both are finished (overlapping `Publish`
+      runs are much more likely to hit `slot scheduler timeout`).
 
   ```console
   gh api repos/{owner}/{repo}/commits/$RELEASE_BRANCH/status --jq '"\(.state)"'
@@ -211,7 +226,7 @@ This will kick off [`.github/workflows/publish.yml`](https://github.com/dagger/d
 - A new image to [ghcr.io/dagger/engine](https://github.com/dagger/dagger/pkgs/container/engine) (mirrored to registry.dagger.io/engine using https://github.com/dagger/registry-redirect).
 - Go packages to [🐙 dagger.io/dagger](https://pkg.go.dev/dagger.io/dagger) via [github.com/dagger/dagger-go-sdk](https://github.com/dagger/dagger-go-sdk/tags).
 - Python packages to [🐍 dagger-io](https://pypi.org/project/dagger-io) and [🐍 dagger-clients-core](https://pypi.org/project/dagger-clients-core).
-- Typescript packages to [⬢ npmjs.com/package/@dagger.io/dagger](https://www.npmjs.com/package/@dagger.io/dagger).
+- Typescript packages to [⬢ npmjs.com/package/@dagger.io/core](https://www.npmjs.com/package/@dagger.io/core).
 - Elixir packages to [🧪 hex.pm/packages/dagger](https://hex.pm/packages/dagger).
 - Rust crates to [⚙️ crates.io/crate/dagger-sdk](https://crates.io/crates/dagger-sdk).
 - PHP packages to [🐘 packagist.org/packages/dagger/dagger](https://packagist.org/packages/dagger/dagger) via [github.com/dagger/dagger-php-sdk](https://github.com/dagger/dagger-php-sdk/tags), and [🐘 packagist.org/packages/dagger/clients-core](https://packagist.org/packages/dagger/clients-core) via [github.com/dagger/dagger-php-clients-core](https://github.com/dagger/dagger-php-clients-core/tags).
@@ -287,7 +302,8 @@ pointers after that. For a stable release, the run also skips the docs, the
 GitHub releases and the Discord announcement, and the dagger.io PR job runs only
 after a successful publish job.
 
-- [ ] Double-check the engine+cli release:
+- [ ] Double-check the engine+cli release (use a temporary `BIN_DIR` if you do
+      not want to replace `$HOME/.local/bin/dagger`):
 
   ```console
   # install the cli to dagger-<version>, and symlink dagger to it
@@ -343,6 +359,14 @@ after a successful publish job.
   git rm --ignore-unmatch '.dagger/modules/test-split/accepted/*.patch' '.dagger/accepted/*.patch'
   ```
 
+- [ ] Delete the `.changes/unreleased/*.yaml` fragments included in
+      `$ENGINE_VERSION` (keeping `.gitkeep`). List them from the tag so any
+      fragments merged after the tag survive a rebase:
+
+  ```console
+  git ls-tree -r --name-only "$ENGINE_VERSION" | grep 'unreleased/.*\.yaml$' | xargs -r git rm -q
+  ```
+
 - [ ] Snapshot the released docs from the tag for the post-release PR:
 
   ```console
@@ -356,6 +380,13 @@ after a successful publish job.
 
   After release, make normal docs changes in `/current_docs`. Patch
   `/versioned_docs/version-<version>` only when that release line needs the fix.
+
+  Note that `release publish` promotes the Netlify deploy already built from
+  `main` (before this snapshot). Once the post-release PR merges and
+  `.github/workflows/deploy-docs.yml` finishes building on Netlify, publish the
+  new deploy at `https://app.netlify.com/sites/docs-dagger-io` (see
+  `docs/_README.md`) so the updated `version-<major>.<minor>` snapshot goes live
+  at `https://docs.dagger.io/`.
 
 - [ ] Update non-autogenerated `.github` configs to `$ENGINE_VERSION`
   - The version numbers (of the form `<major>.<minor>.<patch>`) should be updated to the new version
@@ -378,6 +409,9 @@ after a successful publish job.
   ```console
   find .github/ -type f -exec sed -i '' -e "s/${old_dotted}/${new_dotted}/g" {} +
   ```
+
+  Review `git diff .github/` afterward so comments mentioning example versions
+  (such as in `.github/workflows/publish.yml`) are not unintentionally changed.
 
 - [ ] Regenerate the internal tooling registered in `dagger.toml` using the
       published release. Run this from the repository root:
