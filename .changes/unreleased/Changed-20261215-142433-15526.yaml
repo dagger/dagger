@@ -1,0 +1,6 @@
+kind: Changed
+body: A command no longer asks a public Git remote that the workspace lock pins whether it is public when another session on the same engine got that answer in the last five minutes, which saves one request per remote.
+time: 2026-12-15T14:24:33Z
+custom:
+  Author: TomChv
+  PR: "15526"

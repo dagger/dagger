@@ -10,8 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/core"
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
@@ -117,6 +119,56 @@ func TestPublicRemoteAdvertisement(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, probe, "new session rechecks visibility")
 	require.EqualValues(t, 3, requests.Load())
+}
+
+func TestPinnedPublicRemoteSkipsProbe(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	var private atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if private.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		ref := sha + " refs/heads/main\x00symref=HEAD:refs/heads/main\n"
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		fmt.Fprintf(w, "001e# service=git-upload-pack\n0000%04x%s0000", len(ref)+4, ref)
+	}))
+	t.Cleanup(server.Close)
+	remote, err := gitutil.ParseURL(server.URL + "/repo")
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	ctx = withCurrentLockView(core.ContextWithQuery(dagql.ContextWithCache(ctx, cache), core.NewRoot(&currentTypeDefsTestServer{})))
+	lock := workspace.NewLock()
+	require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, []any{remote.Remote(), "main"}, sha))
+	session := func(id string) context.Context {
+		return engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: "cli", SessionID: id})
+	}
+	probe := func(id string) *gitutil.Remote {
+		t.Helper()
+		metadata, err := cachedPublicRemote(session(id), remote, false)
+		require.NoError(t, err)
+		return metadata
+	}
+	pinned := withWorkspaceLookupLockOverride(session("pinned"), lock)
+
+	require.False(t, pinnedPublicRemote(pinned, remote), "no probe has found it public yet")
+	require.NotNil(t, probe("first"))
+	require.True(t, pinnedPublicRemote(pinned, remote), "a later session that pins it skips its probe")
+	require.False(t, pinnedPublicRemote(session("unpinned"), remote), "a session without a pin still probes")
+	require.False(t, pinnedPublicRemote(withWorkspaceLookupLockRefresh(pinned), remote), "a lock refresh still probes")
+
+	publicRemotes.Store(remote.Remote(), time.Now().Add(-publicRemoteTTL))
+	require.False(t, pinnedPublicRemote(pinned, remote), "the answer expires")
+	require.NotNil(t, probe("second"))
+	require.True(t, pinnedPublicRemote(pinned, remote))
+
+	private.Store(true)
+	require.Nil(t, probe("third"))
+	require.False(t, pinnedPublicRemote(pinned, remote), "a private answer clears it")
 }
 
 func assertPublicProbe(t *testing.T, probe *gitutil.Remote, err error) bool {
