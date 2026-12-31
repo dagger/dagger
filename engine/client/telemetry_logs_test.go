@@ -258,6 +258,28 @@ func TestTelemetryBarrier(t *testing.T) {
 	require.ErrorIs(t, (&deliveredCursor{}).wait(ctx, 1), context.Canceled)
 }
 
+// Subscriptions closed as unread owe nothing: the barrier does not wait for
+// them, and neither does the quiet wait for an older engine.
+func TestUnreadSubscriptionsOweNothing(t *testing.T) {
+	t.Parallel()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(enginetel.LiveFlushResult{Spans: 5, Logs: 7})
+	})
+	c := &Client{
+		telemetryHTTP:     &httpClient{inner: &http.Client{Transport: handlerTransport{handler}}},
+		telemetryFeatures: map[string]bool{enginetel.LiveFeatureFlush: true},
+	}
+	c.traceDelivered.skip()
+	c.logsDelivered.skip()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, c.TelemetryBarrier(ctx))
+	c.WaitTelemetryIdle(ctx, time.Hour)
+	require.NoError(t, ctx.Err(), "the quiet wait returns at once")
+}
+
 // TestSubscriptionTracksDelivery: a subscription's delivered cursor follows
 // the frames its callback returned from, and ends with the subscription.
 func TestSubscriptionTracksDelivery(t *testing.T) {

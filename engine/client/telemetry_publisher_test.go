@@ -114,3 +114,74 @@ func TestEngineTelemetryForwardingFollowsConfirmation(t *testing.T) {
 		})
 	}
 }
+
+// discardingSpans is an exporter with nowhere to send spans.
+type discardingSpans struct{ *tracetest.InMemoryExporter }
+
+func (discardingSpans) Discards() bool { return true }
+
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (r *closeRecorder) Close() error {
+	r.closed = true
+	return nil
+}
+
+// A stream whose spans have nowhere to go is closed after its first response,
+// which still answers for the engine, with none of it read. The destination
+// follows the engine's confirmation, so a client that discards only what an
+// engine publishing to Cloud sends keeps reading an engine that doesn't.
+func TestEngineTelemetryUnreadStreamIsClosed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{name: "confirmed engine", confirmed: true},
+		{name: "unconfirmed engine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			var stream bytes.Buffer
+			require.NoError(t, enginetel.WriteLiveHello(&stream, 0))
+			liveSpanFrame(t, &stream, 1, "engine-span")
+			require.NoError(t, enginetel.WriteLiveTerminal(&stream, 1))
+			size := stream.Len()
+			body := &closeRecorder{Reader: &stream}
+			header := http.Header{"Content-Type": {enginetel.LiveContentType}}
+			header.Set(engine.ClientTelemetryIngestHeader, engine.ClientTelemetryIngestStore)
+			if tc.confirmed {
+				header.Set(engine.CloudTelemetryPublisherHeader, engine.CloudTelemetryPublisherEngine)
+			}
+			hc := &httpClient{inner: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: body, Request: req}, nil
+			})}}
+
+			withCloud := tracetest.NewInMemoryExporter()
+			c := &Client{Params: Params{
+				EngineTrace:             withCloud,
+				EngineTraceWithoutCloud: discardingSpans{tracetest.NewInMemoryExporter()},
+				EngineCloudTelemetry:    true,
+			}, internalCtx: ctx, telemetry: new(errgroup.Group)}
+			require.NoError(t, c.exportTraces(ctx, hc))
+			require.NoError(t, c.telemetry.Wait())
+
+			require.True(t, c.IngestsTelemetry())
+			require.Equal(t, tc.confirmed, c.PublishesTelemetryToCloud())
+			require.True(t, body.closed)
+			if tc.confirmed {
+				require.Equal(t, size, stream.Len(), "none of the stream is read")
+				require.True(t, c.traceDelivered.isSkipped())
+			} else {
+				require.Len(t, withCloud.GetSpans(), 1)
+				require.False(t, c.traceDelivered.isSkipped())
+			}
+		})
+	}
+}

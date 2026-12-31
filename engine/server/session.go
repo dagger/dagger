@@ -77,7 +77,9 @@ type daggerSession struct {
 	archiveRegisterErr error
 	// archivePendingTitle is a title published before the archive existed.
 	archivePendingTitle pendingArchiveTitle
-	mainClientCallerID  string
+	// title is what Query.setSessionTitle last named the session.
+	title              atomic.Pointer[string]
+	mainClientCallerID string
 	// cloudClaimID is the Dagger Cloud claim the main client connected under,
 	// set when the session is initialized.
 	cloudClaimID string

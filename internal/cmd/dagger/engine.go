@@ -454,8 +454,15 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 	// record on our primary span; apply it to the live span too, so the span
 	// we export carries the title like the frontend shows it.
 	namer := primarySpanNamer{span: trace.SpanFromContext(ctx)}
-	params.EngineLogs = telemetry.LogForwarder{
-		Processors: append(slices.Clone(logProcessors), namer),
+	// A collector that takes traces gets the command span from this process,
+	// not from the engine, so the title has to be applied here, even for a
+	// collector that takes no logs.
+	exportsOwnSpan := cliCollectorTelemetry.spans.from < cliCollectorTelemetry.spans.to
+	params.EngineLogs = engineLogForwarder{
+		LogForwarder: telemetry.LogForwarder{
+			Processors: append(slices.Clone(logProcessors), namer),
+		},
+		titlesExportedSpan: exportsOwnSpan,
 	}
 	params.EngineMetrics = metricExporters
 	if local != nil && local.cloud != nil {
@@ -471,8 +478,11 @@ func finalizeEngineParams(ctx context.Context, params client.Params) (client.Par
 		params.EngineTrace = flushableSpanForwarder{telemetry.SpanForwarder{
 			Processors: append(slices.Clone(spanProcessors), local.cloud.forwardedSpans),
 		}}
-		params.EngineLogs = telemetry.LogForwarder{
-			Processors: append(slices.Clone(logProcessors), local.cloud.forwardedLogs, namer),
+		params.EngineLogs = engineLogForwarder{
+			LogForwarder: telemetry.LogForwarder{
+				Processors: append(slices.Clone(logProcessors), local.cloud.forwardedLogs, namer),
+			},
+			titlesExportedSpan: exportsOwnSpan,
 		}
 		params.EngineMetrics = append(slices.Clone(metricExporters), local.cloud.metrics)
 	}
@@ -539,6 +549,36 @@ func applyHostPolicy(params *client.Params) error {
 	}
 	return nil
 }
+
+// engineLogForwarder hands the engine's log stream to the CLI's log
+// processors.
+type engineLogForwarder struct {
+	telemetry.LogForwarder
+
+	// titlesExportedSpan is set when this process exports its command span to
+	// a collector itself, so that span needs the primarySpanNamer.
+	titlesExportedSpan bool
+}
+
+// Discards implements client.TelemetryDiscarder. The primarySpanNamer alone is
+// no reason to read the stream otherwise: the engine gives the session's title
+// to the command span this process posts to it.
+func (f engineLogForwarder) Discards() bool {
+	if f.titlesExportedSpan {
+		return false
+	}
+	for _, processor := range f.Processors {
+		if _, namer := processor.(primarySpanNamer); !namer {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	_ client.TelemetryDiscarder = engineLogForwarder{}
+	_ client.TelemetryDiscarder = flushableSpanForwarder{}
+)
 
 // primarySpanNamer applies span-name records the engine publishes for the
 // CLI's own primary span (Query.setSessionTitle) to that live span, so the

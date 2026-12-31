@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	stdslog "log/slog"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -508,6 +509,97 @@ func TestInitEngineTelemetryAvoidsSDKBatchProcessors(t *testing.T) {
 	require.NotNil(t, cliLocalTelemetry)
 	require.NotNil(t, cliLocalTelemetry.cloud)
 	require.IsType(t, &enginetel.DroppingLogProcessor{}, cliLocalTelemetry.cloud.forwardedLogs)
+}
+
+// A silent session with no collector has nowhere to send what the engine
+// streams to it, so the client closes the streams. With a collector it reads
+// them, and the log stream too for one that takes only traces: the session's
+// title arrives on it, for the command span this process exports. With a Cloud
+// token it reads them from an engine that does not publish to Cloud, and closes
+// them on one that does. Not parallel: it sets up the process's telemetry
+// pipeline.
+func TestSilentSessionDiscardsUnreadEngineTelemetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		collector  bool
+		tracesOnly bool
+		cloud      bool
+	}{
+		{name: "no collector, no cloud"},
+		{name: "collector", collector: true},
+		{name: "traces-only collector", collector: true, tracesOnly: true},
+		{name: "cloud", cloud: true},
+		{name: "collector and cloud", collector: true, cloud: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldFrontend := Frontend
+			oldSkip := skipSharedTelemetryExporters
+			oldLogProcessors := telemetry.LogProcessors
+			oldSpanProcessors := telemetry.SpanProcessors
+			oldMetricExporters := telemetry.MetricExporters
+			oldLocal, oldCollector := cliLocalTelemetry, cliCollectorTelemetry
+			oldLogger := stdslog.Default()
+			oldTracerProvider := otel.GetTracerProvider()
+			t.Cleanup(func() {
+				stdslog.SetDefault(oldLogger)
+				otel.SetTracerProvider(oldTracerProvider)
+				Frontend = oldFrontend
+				skipSharedTelemetryExporters = oldSkip
+				telemetry.LogProcessors = oldLogProcessors
+				telemetry.SpanProcessors = oldSpanProcessors
+				telemetry.MetricExporters = oldMetricExporters
+				cliLocalTelemetry, cliCollectorTelemetry = oldLocal, oldCollector
+			})
+			// A nested session leaves the collector out.
+			t.Setenv("DAGGER_SESSION_PORT", "")
+			require.NoError(t, os.Unsetenv("DAGGER_SESSION_PORT"))
+			skipSharedTelemetryExporters = false
+			Frontend = &idtui.FrontendMock{
+				SetPrimaryFunc: func(dagui.SpanID) {},
+			}
+			telemetry.LogProcessors = nil
+			telemetry.MetricExporters = nil
+
+			cloud := func(context.Context) (sdktrace.SpanExporter, sdklog.Exporter, sdkmetric.Exporter, bool) {
+				if !tc.cloud {
+					return nil, nil, nil, false
+				}
+				return tracetest.NewInMemoryExporter(), new(countingLogExporter), new(countingMetricExporter), true
+			}
+			collector := noCollectorExporters
+			if tc.collector {
+				collector = func(context.Context) (sdktrace.SpanExporter, sdklog.Exporter, sdkmetric.Exporter) {
+					if tc.tracesOnly {
+						return tracetest.NewInMemoryExporter(), nil, nil
+					}
+					return tracetest.NewInMemoryExporter(), new(countingLogExporter), new(countingMetricExporter)
+				}
+			}
+			ctx, _, closeTelemetry, _ := initEngineTelemetryWithExporters(withoutFrontendTelemetry(t.Context()), cloud, collector)
+			t.Cleanup(func() { _ = closeTelemetry(nil) })
+
+			params, err := finalizeEngineParams(ctx, client.Params{})
+			require.NoError(t, err)
+			discards := func(exporter any) bool {
+				d, ok := exporter.(client.TelemetryDiscarder)
+				return ok && d.Discards()
+			}
+
+			// The destinations for an engine that does not publish to Cloud.
+			unread := !tc.collector && !tc.cloud
+			require.Equal(t, unread, discards(params.EngineTrace), "traces")
+			require.Equal(t, unread, discards(params.EngineLogs), "logs")
+			noMetrics := unread || tc.tracesOnly && !tc.cloud
+			require.Equal(t, noMetrics, len(params.EngineMetrics) == 0, "metrics")
+
+			if tc.cloud {
+				// And for one that does.
+				require.Equal(t, !tc.collector, discards(params.EngineTraceWithoutCloud), "traces")
+				require.Equal(t, !tc.collector, discards(params.EngineLogsWithoutCloud), "logs")
+				require.Equal(t, !tc.collector, len(params.EngineMetricsWithoutCloud) == 0, "metrics")
+			}
+		})
+	}
 }
 
 func TestConfiguredRunnerHost(t *testing.T) {

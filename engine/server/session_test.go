@@ -2609,6 +2609,68 @@ func TestTelemetryStreamInterruptsOnFetchError(t *testing.T) {
 	require.Empty(t, resp.Body.Bytes())
 }
 
+// leftClientWriter fails every write after the response is committed, as a
+// stream the client has closed does; leave cancels the request's context, as
+// the server does when it learns of the close.
+type leftClientWriter struct {
+	*httptest.ResponseRecorder
+	leave     func()
+	committed bool
+}
+
+var errLeftClientStream = errors.New("stream closed")
+
+func (w *leftClientWriter) Flush() { w.committed = true }
+
+func (w *leftClientWriter) Write(p []byte) (int, error) {
+	if w.committed {
+		w.leave()
+		return 0, errLeftClientStream
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// A client that has left a stream is not a failed request, even when a write
+// is what finds out. A write that fails with the client still there is one.
+func TestTelemetryStreamClientLeftDuringWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		left bool
+	}{
+		{name: "client left", left: true},
+		{name: "write failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ps := &PubSub{srv: &Server{clientDBs: clientdb.NewDBs(t.TempDir())}}
+			record := &clientRecord{
+				daggerSession: &daggerSession{telemetryPubSub: ps},
+				clientID:      "client",
+				shutdownCh:    make(chan struct{}),
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			leave := func() {}
+			if tc.left {
+				leave = cancel
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/logs", nil)
+			req.Header.Set("Accept", enginetel.LiveContentType)
+			err := ps.streamHandler(&leftClientWriter{ResponseRecorder: httptest.NewRecorder(), leave: leave}, req, record,
+				func(_ context.Context, _ *clientdb.DB, since int64, _ int) (int64, streamEncoder, int, error) {
+					return since + 1, encodeMessage(&collogspb.ExportLogsServiceRequest{}), 1, nil
+				})
+			if tc.left {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errLeftClientStream)
+				require.ErrorContains(t, err, "write OTLP frame")
+			}
+		})
+	}
+}
+
 // TestHTTPHandlerFuncErrorStatus checks that a handler's error reaches the
 // client with its own status code, not a 200 committed before it was written.
 func TestHTTPHandlerFuncErrorStatus(t *testing.T) {

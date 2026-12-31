@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -100,4 +101,50 @@ func (TelemetrySuite) TestSetSessionTitle(ctx context.Context, t *testctx.T) {
 	}
 	require.NotEmpty(t, names, "the record targets the session CLI's own command span")
 	require.Equal(t, title, names[len(names)-1], "the CLI's exported command span carries the title")
+}
+
+// TestSetSessionTitleSilentSession: the SDKs run a silent session when their
+// program takes no log output. With no collector either, nothing in that CLI
+// reads the engine's telemetry, and the engine publishes the CLI's command span
+// under the session's title all the same.
+func (TelemetrySuite) TestSetSessionTitleSilentSession(ctx context.Context, t *testctx.T) {
+	const title = "Deploy the docs"
+	c := connect(ctx, t)
+	cloud := newTelemetrySplitCloud(t, c)
+	engine, err := devEngineContainerAsService(telemetrySplitEngine(c, devEngineContainer(c), cloud)).Start(ctx)
+	require.NoError(t, err)
+
+	// `dagger session` serves until its stdin closes. The engine points every
+	// exec's OTEL_* at itself, which to this CLI is a collector: unset them.
+	const script = `set -e
+unset $(env | sed -n 's/^\(OTEL_[A-Z_]*\)=.*/\1/p')
+mkfifo /tmp/stdin /tmp/params
+dagger session --silent < /tmp/stdin > /tmp/params &
+session=$!
+exec 3> /tmp/stdin
+read -r params < /tmp/params
+port=$(echo "$params" | sed -n 's/.*"port":\([0-9]*\).*/\1/p')
+token=$(echo "$params" | sed -n 's/.*"session_token":"\([^"]*\)".*/\1/p')
+wget -q -O- \
+	--header "Authorization: Basic $(printf '%s:' "$token" | base64)" \
+	--header 'Content-Type: application/json' \
+	--post-data "$(cat /title.json)" \
+	"http://127.0.0.1:$port/query"
+exec 3>&-
+wait "$session"
+`
+	out, err := telemetrySplitClient(ctx, t, c, daggerCliFile(t, c), engine, cloud).
+		WithNewFile("/title.json", fmt.Sprintf(`{"query":"{ setSessionTitle(title: \"%s\") }"}`, title)).
+		WithNewFile("/session.sh", script).
+		WithExec([]string{"sh", "/session.sh"}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+		Stdout(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, `"setSessionTitle":null`)
+
+	// The engine can still be publishing after the session has exited.
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(readTelemetrySplit(ctx, t, cloud).spans, func(span telemetrySplitSpan) bool {
+			return span.Service == "dagger-cli" && span.Ingested != "" && span.Name == title
+		})
+	}, time.Minute, time.Second, "the engine publishes the CLI's command span under the title")
 }

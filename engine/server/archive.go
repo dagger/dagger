@@ -120,9 +120,11 @@ type pendingArchiveTitle struct {
 // session's archive and publishes the title into the session's telemetry as a
 // span-name record on the main client's primary span, so every consumer of the
 // trace -- the CLI's frontend via its live stream, Cloud, the archive's own
-// history -- renames the session from this one call. Only the session's main
-// client may name it; module clients and nested CLIs (including ones in a
-// container the main client started) are separate clients and are refused.
+// history -- renames the session from this one call. The engine also keeps the
+// title, to name that span when the main client posts it (see
+// titleCommandSpan). Only the session's main client may name it; module clients
+// and nested CLIs (including ones in a container the main client started) are
+// separate clients and are refused.
 func (srv *Server) SetSessionTitle(ctx context.Context, title string) error {
 	if archive.SanitizeTitle(title) == "" {
 		return errors.New("session title must not be empty")
@@ -139,6 +141,7 @@ func (srv *Server) SetSessionTitle(ctx context.Context, title string) error {
 	if !traceID.IsValid() {
 		return errors.New("session title requires a trace")
 	}
+	sess.title.Store(&title)
 	sess.setArchiveTitle(traceID.String(), title)
 	sess.scopeMu.Lock()
 	md := record.clientMetadata
