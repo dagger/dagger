@@ -41,6 +41,10 @@ type Builder struct {
 
 	gpuSupport bool
 
+	// noEmulators leaves QEMU's emulators out of the engine's container
+	// (withoutEmulators).
+	noEmulators bool
+
 	// rerun, when set, is in the environment of the build steps that have
 	// built to different bytes before, so that builders with different
 	// values run those steps apart in one engine
@@ -97,6 +101,15 @@ func (build *Builder) Platform() string {
 func (build *Builder) withGPUSupport() *Builder {
 	b := *build
 	b.gpuSupport = true
+	return &b
+}
+
+// withoutEmulators is a builder whose engine has no QEMU emulators, so it
+// runs only its own platform's binaries. It is ready sooner: the emulators
+// take longer to build than the engine does.
+func (build *Builder) withoutEmulators() *Builder {
+	b := *build
+	b.noEmulators = true
 	return &b
 }
 
@@ -168,12 +181,14 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 	if entire := build.gitRemoteEntireBin(); entire != nil {
 		bins = append(bins, binAndPath{path: settings.GitRemoteEntirePath, file: entire})
 	}
-	qemuDir, qemuArchs, err := build.qemuBins(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, arch := range qemuArchs {
-		bins = append(bins, binAndPath{path: "/usr/local/bin/buildkit-qemu-" + arch, file: qemuDir.File("qemu-" + arch)})
+	if !build.noEmulators {
+		qemuDir, qemuArchs, err := build.qemuBins(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, arch := range qemuArchs {
+			bins = append(bins, binAndPath{path: "/usr/local/bin/buildkit-qemu-" + arch, file: qemuDir.File("qemu-" + arch)})
+		}
 	}
 	for _, plugin := range build.cniPlugins() {
 		bins = append(bins, binAndPath{path: filepath.Join("/opt/cni/bin", plugin.name), file: plugin.file})

@@ -302,8 +302,9 @@ func (dev *EngineDev) Container(
 	}
 	// The entries are made by an engine of this build that runs here, for
 	// the image's platform: an engine runs its own platform's binaries, and
-	// every build the entries hold compiles for any platform.
-	native := dev.builder()
+	// every build the entries hold compiles for any platform. So it needs no
+	// emulators, and doesn't wait for them to build.
+	native := dev.builder().withoutEmulators()
 	// The image's engine and its CLI build while the entries are made, and
 	// nothing in them waits for the entries.
 	engine := dev.withEngine(ctx, builds, base, builder, platform, version)
