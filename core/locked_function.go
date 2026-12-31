@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/dagger/dagger/core/gitref"
 	"github.com/dagger/dagger/core/workspace"
@@ -144,10 +145,16 @@ func (src *ModuleSource) addressFrom(ws *Workspace) string {
 		}
 		return hostModuleAddress(ws, filepath.Join(root, src.SourceRootSubpath))
 	case ModuleSourceKindDir:
-		if src.DirSrc == nil || src.DirSrc.OriginHostPath == "" {
+		switch {
+		case src.DirSrc == nil:
+			return ""
+		case src.DirSrc.OriginAddress != "":
+			return addressInTree(src.DirSrc.OriginAddress, src.SourceRootSubpath)
+		case src.DirSrc.OriginHostPath != "":
+			return hostModuleAddress(ws, filepath.Join(src.DirSrc.OriginHostPath, src.SourceRootSubpath))
+		default:
 			return ""
 		}
-		return hostModuleAddress(ws, filepath.Join(src.DirSrc.OriginHostPath, src.SourceRootSubpath))
 	default:
 		return ""
 	}
@@ -204,6 +211,28 @@ func (src *GitModuleSource) address(dir string) string {
 		}
 	}
 	return GitRefString(remote, dir, src.RequestedVersion)
+}
+
+// TreeAddress is the address of the root of the repository at the commit of the source, whether
+// or not a module is there: addressInTree makes those of the modules in the tree of it.
+func (src *GitModuleSource) TreeAddress() string {
+	pinned := src.Clone()
+	pinned.RequestedVersion = src.Commit
+	return pinned.address(".")
+}
+
+// addressInTree is the address of the module in the directory dir of the tree at root, a
+// GitModuleSource.TreeAddress.
+func addressInTree(root, dir string) string {
+	dir = filepath.ToSlash(filepath.Clean(dir))
+	if dir == "." {
+		return root
+	}
+	if strings.Contains(root, "#") {
+		return root + ":" + dir
+	}
+	version := strings.LastIndex(root, "@")
+	return root[:version] + "/" + dir + root[version:]
 }
 
 // lockedLookup is what the workspace's lock has an entry for: a call of a locked function.

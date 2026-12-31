@@ -460,6 +460,8 @@ func TestDirDependencySourceArgs(t *testing.T) {
 				src.DirSrc.OriginRoot = &root
 			case "originHostPath":
 				src.DirSrc.OriginHostPath = string(arg.Value.(dagql.String))
+			case "originAddress":
+				src.DirSrc.OriginAddress = string(arg.Value.(dagql.String))
 			}
 		}
 		return src
@@ -492,4 +494,10 @@ func TestDirDependencySourceArgs(t *testing.T) {
 	hostDir.DirSrc.OriginHostPath = "/home/user/dagger"
 	require.Equal(t, "/home/user/dagger", dep(t, args(t, hostDir, "../go")).DirSrc.OriginHostPath)
 	require.Empty(t, dep(t, args(t, hostDir, "../../../../outside")).DirSrc.OriginHostPath)
+
+	// In a git module's tree, it keeps the tree's address.
+	gitDir := dir(".dagger/modules/engine-dev", &gitRoot)
+	gitDir.DirSrc.OriginAddress = "github.com/dagger/dagger@0123456789abcdef0123456789abcdef01234567"
+	require.Equal(t, gitDir.DirSrc.OriginAddress, dep(t, args(t, gitDir, "../go")).DirSrc.OriginAddress)
+	require.Empty(t, dep(t, args(t, gitDir, "../../../../outside")).DirSrc.OriginAddress)
 }

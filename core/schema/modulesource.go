@@ -112,6 +112,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 				dagql.Arg("originRoot"),
 				dagql.Arg("originHostPath").View(AfterVersion("v1.0.0-beta.26")),
 				dagql.Arg("originGit").View(AfterVersion("v1.0.0-beta.26")),
+				dagql.Arg("originAddress").View(AfterVersion("v1.0.2")),
 			),
 	}).Install(dag)
 
@@ -1041,6 +1042,10 @@ type directoryAsModuleSourceArgs struct {
 	// OriginGit is set when a git module loads this directory from its own
 	// tree; see core.DirModuleSource.OriginGit.
 	OriginGit dagql.Optional[dagql.ID[*core.GitRepository]] `internal:"true"`
+
+	// OriginAddress is set when a git module loads this directory from its own
+	// tree; see core.DirModuleSource.OriginAddress.
+	OriginAddress string `internal:"true" default:""`
 }
 
 func (s *moduleSourceSchema) directoryAsModule(
@@ -1093,6 +1098,7 @@ func (s *moduleSourceSchema) directoryAsModuleSource(
 		dirSrc.DirSrc.OriginRoot = &root
 	}
 	dirSrc.DirSrc.OriginHostPath = args.OriginHostPath
+	dirSrc.DirSrc.OriginAddress = args.OriginAddress
 	if args.OriginGit.Valid {
 		srv, err := core.CurrentDagqlServer(ctx)
 		if err != nil {

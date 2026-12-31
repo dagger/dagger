@@ -578,6 +578,7 @@ type persistedDirModuleSourcePayload struct {
 	OriginalSourceRootSubpath  string  `json:"originalSourceRootSubpath,omitempty"`
 	OriginRoot                 *string `json:"originRoot,omitempty"`
 	OriginHostPath             string  `json:"originHostPath,omitempty"`
+	OriginAddress              string  `json:"originAddress,omitempty"`
 	OriginalContextDirResultID uint64  `json:"originalContextDirResultID,omitempty"`
 	OriginGitResultID          uint64  `json:"originGitResultID,omitempty"`
 }
@@ -1108,6 +1109,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			OriginalSourceRootSubpath: src.DirSrc.OriginalSourceRootSubpath,
 			OriginRoot:                src.DirSrc.OriginRoot,
 			OriginHostPath:            src.DirSrc.OriginHostPath,
+			OriginAddress:             src.DirSrc.OriginAddress,
 		}
 		if src.DirSrc.OriginalContextDir.Self() != nil {
 			originalContextDirID, err := ref(src.DirSrc.OriginalContextDir, "module source dir original context dir")
@@ -1287,6 +1289,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 			OriginalSourceRootSubpath: persisted.DirSrc.OriginalSourceRootSubpath,
 			OriginRoot:                persisted.DirSrc.OriginRoot,
 			OriginHostPath:            persisted.DirSrc.OriginHostPath,
+			OriginAddress:             persisted.DirSrc.OriginAddress,
 		}
 		if persisted.DirSrc.OriginalContextDirResultID != 0 {
 			originalContextDir, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.DirSrc.OriginalContextDirResultID, "module source dir original context directory")
@@ -2828,6 +2831,10 @@ type DirModuleSource struct {
 	// from its own tree on the host: the tree carries no .git, and contextual
 	// git is the host checkout's repository at this path. See LoadContextGit.
 	OriginHostPath string
+	// OriginAddress is the address of the root of the tree at its commit
+	// (GitModuleSource.TreeAddress), when a git module loaded the directory
+	// from its own tree.
+	OriginAddress string
 	// OriginGit is the contextual git repository of the git module that
 	// loaded the directory from its own tree, which is the directory's own
 	// contextual git: the tree of a git workspace carries no .git.
@@ -2859,7 +2866,8 @@ func (src *ModuleSource) OriginSymbolic() string {
 // match the dependency loaded directly, as those of a module the parent serves
 // do. In a tree read from the host without its .git, it also keeps the tree's
 // host path, or the contextual git of the git module the tree is from, and
-// resolves contextual git from the same repository.
+// resolves contextual git from the same repository. In a git module's tree, it
+// keeps the tree's address too.
 func dirDependencySourceArgs(parentSrc *ModuleSource, depSrcRef string) ([]dagql.NamedInput, error) {
 	depPath := filepath.Join(parentSrc.SourceRootSubpath, depSrcRef)
 	args := []dagql.NamedInput{
@@ -2871,6 +2879,9 @@ func dirDependencySourceArgs(parentSrc *ModuleSource, depSrcRef string) ([]dagql
 	}
 	if parentSrc.DirSrc != nil && parentSrc.DirSrc.OriginHostPath != "" && filepath.IsLocal(depPath) {
 		args = append(args, dagql.NamedInput{Name: "originHostPath", Value: dagql.String(parentSrc.DirSrc.OriginHostPath)})
+	}
+	if parentSrc.DirSrc != nil && parentSrc.DirSrc.OriginAddress != "" && filepath.IsLocal(depPath) {
+		args = append(args, dagql.NamedInput{Name: "originAddress", Value: dagql.String(parentSrc.DirSrc.OriginAddress)})
 	}
 	if parentSrc.DirSrc != nil && parentSrc.DirSrc.OriginGit.Self() != nil && filepath.IsLocal(depPath) {
 		originGitID, err := parentSrc.DirSrc.OriginGit.ID()

@@ -478,6 +478,11 @@ func TestModuleSourceAddress(t *testing.T) {
 		src.Workspace = remoteResult
 		return src
 	}
+	inTreeOf := func(cloneRef, subpath string, selector gitref.SelectorType) *ModuleSource {
+		return &ModuleSource{Kind: ModuleSourceKindDir, SourceRootSubpath: subpath, DirSrc: &DirModuleSource{
+			OriginAddress: git(cloneRef, "module", "main", selector).Git.TreeAddress(),
+		}}
+	}
 	onHost := func(root, subpath string) *ModuleSource {
 		return &ModuleSource{Kind: ModuleSourceKindLocal, SourceRootSubpath: subpath, Local: &LocalModuleSource{ContextDirectoryPath: root}}
 	}
@@ -498,6 +503,11 @@ func TestModuleSourceAddress(t *testing.T) {
 		{"by a Git URL", git("https://token@github.com/acme/repo", "ci", "v1", gitref.GitRefSelector), nil, repo + "#v1:ci"},
 		{"of the workspace's own repository, by its address", git(repo, "ci", lockedTestCommit, gitref.ModuleVersionSelector), remote, "github.com/acme/repo/ci@" + lockedTestCommit},
 
+		{"in the tree of a Git module", inTreeOf(repo, "ci", gitref.NoSelector), local, "github.com/acme/repo/ci@" + lockedTestCommit},
+		{"at the root of the tree", inTreeOf(repo, ".", gitref.ModuleVersionSelector), nil, "github.com/acme/repo@" + lockedTestCommit},
+		{"in the tree of one by a Git URL", inTreeOf("https://token@git.example.com/repo", "ci", gitref.GitRefSelector), local, "https://git.example.com/repo#" + lockedTestCommit + ":ci"},
+		{"at the root of such a tree", inTreeOf("https://git.example.com/repo", ".", gitref.GitRefSelector), local, "https://git.example.com/repo#" + lockedTestCommit},
+
 		{"in the workspace on the host", onHost("/src/repo", "ci/tools"), local, "./ci/tools"},
 		{"in the workspace of a Git ref", ofWorkspace(repo, lockedTestCommit), remote, "./ci/tools"},
 		{"at the workspace's root", onHost("/src/repo", "."), local, "."},
@@ -511,6 +521,25 @@ func TestModuleSourceAddress(t *testing.T) {
 		{"no source", nil, local, ""},
 	} {
 		require.Equal(t, tc.want, tc.src.addressFrom(tc.ws), tc.name)
+	}
+	manifest := git(repo, "ci", lockedTestCommit, gitref.NoSelector)
+	require.Equal(t, manifest.addressFrom(local), inTreeOf(repo, "ci", gitref.NoSelector).addressFrom(local),
+		"a module that a Git module serves has the address of one that it depends on")
+}
+
+// A source that is saved and restored has the address it had.
+func TestModuleSourcePersistsItsAddress(t *testing.T) {
+	t.Parallel()
+	for _, src := range []*ModuleSource{
+		{Kind: ModuleSourceKindGit, SourceRootSubpath: "ci", Git: &GitModuleSource{CloneRef: "https://github.com/acme/repo", RequestedVersion: "v1", Commit: lockedTestCommit}},
+		{Kind: ModuleSourceKindDir, SourceRootSubpath: "ci", DirSrc: &DirModuleSource{OriginAddress: "github.com/acme/repo@" + lockedTestCommit}},
+	} {
+		encoded, err := src.EncodePersistedObject(t.Context(), nil)
+		require.NoError(t, err)
+		decoded, err := (&ModuleSource{}).DecodePersistedObject(t.Context(), nil, encoded.JSON)
+		require.NoError(t, err)
+		require.NotEmpty(t, src.addressFrom(nil))
+		require.Equal(t, src.addressFrom(nil), decoded.(*ModuleSource).addressFrom(nil))
 	}
 }
 

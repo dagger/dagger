@@ -66,9 +66,9 @@ func callerTreeModuleSource(
 	}
 	switch src.Kind {
 	case core.ModuleSourceKindGit:
-		return directoryTreeModuleSource(ctx, dag, src.Git.UnfilteredContextDir, target, &src.Git.CloneRef, treeGit{})
+		return directoryTreeModuleSource(ctx, dag, src.Git.UnfilteredContextDir, target, &src.Git.CloneRef, treeGit{address: src.Git.TreeAddress()})
 	case core.ModuleSourceKindDir:
-		return directoryTreeModuleSource(ctx, dag, src.DirSrc.OriginalContextDir, target, src.DirSrc.OriginRoot, treeGit{hostPath: src.DirSrc.OriginHostPath, repo: src.DirSrc.OriginGit})
+		return directoryTreeModuleSource(ctx, dag, src.DirSrc.OriginalContextDir, target, src.DirSrc.OriginRoot, treeGit{hostPath: src.DirSrc.OriginHostPath, repo: src.DirSrc.OriginGit, address: src.DirSrc.OriginAddress})
 	case core.ModuleSourceKindLocal:
 		return hostTreeModuleSource(ctx, dag, src, target)
 	default:
@@ -79,7 +79,7 @@ func callerTreeModuleSource(
 // directoryTreeModuleSource loads the module at target in tree. The source
 // keeps originRoot, the identity of the caller's tree, so its cache volumes
 // are namespaced like the same module loaded directly. A nil originRoot is a
-// tree without one. git is where the source resolves contextual git from.
+// tree without one. git is what the source keeps of the git the tree is from.
 func directoryTreeModuleSource(
 	ctx context.Context,
 	dag *dagql.Server,
@@ -97,6 +97,9 @@ func directoryTreeModuleSource(
 	}
 	if git.hostPath != "" {
 		args = append(args, dagql.NamedInput{Name: "originHostPath", Value: dagql.String(git.hostPath)})
+	}
+	if git.address != "" {
+		args = append(args, dagql.NamedInput{Name: "originAddress", Value: dagql.String(git.address)})
 	}
 	if git.repo.Self() != nil {
 		repoID, err := git.repo.ID()
@@ -196,11 +199,13 @@ func hostTreeModuleSource(
 	return directoryTreeModuleSource(ctx, dag, tree, target, &localRoot, treeGit{hostPath: root})
 }
 
-// treeGit is where a module loaded from a module's tree resolves contextual
-// git, when the tree carries no .git: the checkout at hostPath on the host,
-// for a tree read from the host, or repo, the contextual git of the git
-// module the tree is from.
+// treeGit is what a module loaded from a module's tree keeps of the git that
+// the tree is from. It resolves contextual git, when the tree carries no .git,
+// in the checkout at hostPath on the host, for a tree read from the host, or in
+// repo, the contextual git of the git module the tree is from. address is that
+// of the tree of a git module, which addresses the modules in it.
 type treeGit struct {
 	hostPath string
 	repo     dagql.ObjectResult[*core.GitRepository]
+	address  string
 }
