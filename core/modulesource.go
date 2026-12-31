@@ -568,6 +568,7 @@ type persistedGitModuleSourcePayload struct {
 	RepoRootPath     string              `json:"repoRootPath,omitempty"`
 	Version          string              `json:"version,omitempty"`
 	VersionQuery     string              `json:"versionQuery,omitempty"`
+	RequestedVersion string              `json:"requestedVersion,omitempty"`
 	Selector         gitref.SelectorType `json:"selector,omitempty"`
 	Commit           string              `json:"commit,omitempty"`
 	Ref              string              `json:"ref,omitempty"`
@@ -1089,6 +1090,7 @@ func (src *ModuleSource) persistedPayload(ref func(res dagql.AnyResult, label st
 			RepoRootPath:     src.Git.RepoRootPath,
 			Version:          src.Git.Version,
 			VersionQuery:     src.Git.VersionQuery,
+			RequestedVersion: src.Git.RequestedVersion,
 			Selector:         src.Git.Selector,
 			Commit:           src.Git.Commit,
 			Ref:              src.Git.Ref,
@@ -1267,6 +1269,7 @@ func (*ModuleSource) DecodePersistedObject(ctx context.Context, dec *dagql.Persi
 			RepoRootPath:     persisted.Git.RepoRootPath,
 			Version:          persisted.Git.Version,
 			VersionQuery:     persisted.Git.VersionQuery,
+			RequestedVersion: persisted.Git.RequestedVersion,
 			Selector:         persisted.Git.Selector,
 			Commit:           persisted.Git.Commit,
 			Ref:              persisted.Git.Ref,
@@ -2754,6 +2757,10 @@ type GitModuleSource struct {
 
 	// The version query used to select Version.
 	VersionQuery string
+
+	// RequestedVersion is the version that the source was asked for by, or the commit where it
+	// was pinned to one, and "" where neither was given.
+	RequestedVersion string
 
 	// Selector preserves whether the source used @ version-query semantics or
 	// literal #ref:subpath Git URL semantics.

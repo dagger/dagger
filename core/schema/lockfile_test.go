@@ -110,6 +110,15 @@ func TestLookupLockForAPI(t *testing.T) {
 		require.Nil(t, lock)
 	})
 
+	t.Run("live lookups use none, whichever lock the context has", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := core.WithWorkspaceLookupLockOverride(withCurrentLockView(context.Background()), workspace.NewLock())
+		lock, err := lookupLockForAPI(dagql.WithLiveLookups(ctx, "run"), nil, operation)
+		require.NoError(t, err)
+		require.Nil(t, lock)
+	})
+
 	t.Run("uses an in-memory overlay lock without a host binding", func(t *testing.T) {
 		t.Parallel()
 

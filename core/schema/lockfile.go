@@ -12,13 +12,20 @@ import (
 const workspaceLockingVersion = "v1.0.0-beta.10"
 
 // lookupLockForAPI enables pinned locking only for API views that support it. It is nil for
-// the others, whose lookups are live whatever a lock says.
+// the others, whose lookups are live whatever a lock says, and where the work that makes the
+// lookup has it made live.
 func lookupLockForAPI(
 	ctx context.Context,
 	query *core.Query,
 	operation string,
 ) (*core.WorkspaceLookupLock, error) {
 	if !core.Supports(ctx, workspaceLockingVersion) || core.WorkspaceLookupLockDisabled(ctx) {
+		return nil, nil
+	}
+	if dagql.LiveLookups(ctx) {
+		// A function that is called for such work can be called for other work too, which
+		// finds in the lock what the function looks up.
+		dagql.MarkWorkspaceLockRead(ctx)
 		return nil, nil
 	}
 

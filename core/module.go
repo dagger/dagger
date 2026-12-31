@@ -1670,6 +1670,11 @@ func (mod *Module) validateObjectFunction(ctx context.Context, obj *ObjectTypeDe
 			return err
 		}
 	}
+	if fn.locked() {
+		if err := mod.validateLockedFunction(obj, fn); err != nil {
+			return err
+		}
+	}
 	depName, err := mod.externalTypeDep(ctx, fn.ReturnType, state)
 	if err != nil {
 		return err

@@ -913,12 +913,17 @@ func (s *moduleSourceSchema) gitModuleSource(
 			RepoRootPath:     parsed.RepoRoot.Root,
 			Version:          cmp.Or(gitRef.Self().Ref.ShortName(), gitRef.Self().Ref.SHA),
 			VersionQuery:     versionQuery,
+			RequestedVersion: parsed.ModVersion,
 			Selector:         parsed.Selector,
 			Commit:           gitRef.Self().Ref.SHA,
 			Ref:              gitRef.Self().Ref.Name,
 			CloneRef:         parsed.SourceCloneRef,
 			ResolvedCloneRef: gitRef.Self().Repo.Self().URL.Value.String(),
 		},
+	}
+
+	if refPin != "" {
+		gitSrc.Git.RequestedVersion = gitSrc.Git.Commit
 	}
 
 	// TODO:(sipsma) support sparse loading of git repos similar to how local dirs are loaded.
@@ -1189,6 +1194,7 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 			ResolvedCloneRef: cloneRef,
 			HTMLRepoURL:      repoURL.HTMLURL(),
 			Version:          cmp.Or(ref.Ref.ShortName(), ref.Ref.SHA),
+			RequestedVersion: ref.Ref.SHA,
 			Commit:           ref.Ref.SHA,
 			Ref:              ref.Ref.Name,
 		}

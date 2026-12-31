@@ -537,6 +537,10 @@ var (
 	_                             = FunctionCachePolicyEnum.AliasViewPrimary("PerSession", FunctionCachePolicyPerSession, LegacyNamesView)
 	FunctionCachePolicyNever      = FunctionCachePolicyEnum.RegisterView("NEVER", CasedNamesView)
 	_                             = FunctionCachePolicyEnum.AliasViewPrimary("Never", FunctionCachePolicyNever, LegacyNamesView)
+	// FunctionCachePolicyLock keeps what the function returned in the lock of the workspace
+	// (see locked_function.go).
+	FunctionCachePolicyLock = FunctionCachePolicyEnum.RegisterView("LOCK", AfterVersion("v1.0.2"),
+		"Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.")
 )
 
 // UnmarshalJSON decodes either spelling of a policy to its value, so values
@@ -2652,6 +2656,11 @@ type FunctionCall struct {
 	// engine-side only like processSpan. A module entrypoint runs such a call
 	// in a new exec each time dagql evaluates it.
 	cacheTTLSeconds int64
+
+	// Locked marks a call of a locked function (FunctionCachePolicyLock). Its receiver is an
+	// object with no fields, whichever one it was called on. It is carried engine-side only
+	// like processSpan.
+	Locked bool `json:"-"`
 
 	// moduleProcess marks a call whose runtime runs the function in a process
 	// that the call starts, as a module entrypoint does. That process serves

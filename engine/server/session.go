@@ -3306,6 +3306,11 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 	}
 	// A module client's calls are made under the function call it answers.
 	ctx = client.fnCall.ContextForRequests(ctx)
+	if client.clientMetadata.SDKEntrypoint {
+		// What the entrypoint looks up is of how the module runs, and not of what its
+		// function does.
+		ctx = dagql.WithoutLiveLookups(ctx)
+	}
 
 	// A module client's typedef constructors name the module's declarations
 	// by the module's rules, even when the client declared a core view of

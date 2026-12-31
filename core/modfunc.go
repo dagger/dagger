@@ -161,6 +161,9 @@ func (fn *ModuleFunction) cacheImplicitInputs() []dagql.ImplicitInput {
 	case FunctionCachePolicyPerSession:
 		implicitInputs = append(implicitInputs, dagql.PerSessionInput)
 	}
+	if fn.mod.Self().hasLockedFunction() {
+		implicitInputs = append(implicitInputs, fn.mod.Self().lockNamespaceImplicitInput())
+	}
 
 	return implicitInputs
 }
@@ -920,6 +923,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	if err := dagql.KeyByLiveLookups(ctx, req); err != nil {
+		return err
+	}
 	return setDeclaredClientsInputs(ctx, fn.mod.Self(), req)
 }
 
@@ -1270,25 +1276,19 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}()
 
+	if fn.metadata.locked() {
+		return fn.callLocked(ctx, &execMD, callInputs)
+	}
+
 	parentJSON, err := moduleFunctionReceiver(ctx, fn.mod, fn.objDef, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	fnCall := newFunctionCall(FunctionCall{
-		Name:      fn.metadata.OriginalName,
 		Parent:    parentJSON,
 		InputArgs: callInputs,
 	})
-	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
-	defer func() { declineReuseOfFailedCall(ctx, fnCall, rerr) }()
-	if fn.objDef != nil {
-		fnCall.ParentName = fn.objDef.OriginalName
-	}
-	fnCall.cacheTTLSeconds = fn.explicitCacheTTLSeconds()
-	if declaresGitClients(curCall) {
-		fnCall.trackBorrowingUnder(ctx)
-	}
 	// Carry the receiver object (with its dagql ID) engine-side so the module can
 	// reach it via Query.currentNode. It rides the fnCall by reference into the
 	// nested client session (ServeHTTPToNestedClient) for both in-process and
@@ -1296,10 +1296,34 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	if obj, ok := opts.ParentTyped.(dagql.AnyObjectResult); ok {
 		fnCall.parentTyped = obj
 	}
+	return fn.run(ctx, &execMD, fnCall)
+}
+
+// run runs the function for fnCall, which has the receiver and the arguments that it is given,
+// as the work of the cached call whose resolver runs under ctx, and returns what it returned.
+func (fn *ModuleFunction) run(ctx context.Context, execMD *engineutil.ExecutionMetadata, fnCall *FunctionCall) (_ dagql.AnyResult, rerr error) {
+	fnCall.Name = fn.metadata.OriginalName
+	fnCall.ResultScope = dagql.CurrentResultScope(ctx)
+	defer func() { declineReuseOfFailedCall(ctx, fnCall, rerr) }()
+	if fn.objDef != nil {
+		fnCall.ParentName = fn.objDef.OriginalName
+	}
+	fnCall.cacheTTLSeconds = fn.explicitCacheTTLSeconds()
+	if declaresGitClients(dagql.CurrentCall(ctx)) {
+		fnCall.trackBorrowingUnder(ctx)
+	}
 	fnCall.runUnder(ctx)
 
+	// What starts the function is of how its module runs, which the lock pins whatever the
+	// lookups of the function are.
+	startCtx := dagql.WithoutLiveLookups(ctx)
+	if fnCall.Locked {
+		fnCall.lookUpLive(ctx)
+		startCtx = dagql.WithoutReadState(startCtx)
+	}
+
 	// hide all this internal plumbing making up the call
-	hideCtx := dagql.WithSkip(ctx)
+	hideCtx := dagql.WithSkip(startCtx)
 
 	runtime, err := fn.loadFunctionRuntime(hideCtx)
 	if err != nil {
@@ -1310,8 +1334,8 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	// work goes through the client of the session that called it, so it can't
 	// finish once that session begins closing. Whatever the runtime is, it
 	// stops then, instead of running on while others wait for it.
-	callCtx, stopCall := engine.StopWhenSessionCloses(ctx)
-	err = runtime.Call(callCtx, &execMD, fnCall, fn.mod)
+	callCtx, stopCall := engine.StopWhenSessionCloses(startCtx)
+	err = runtime.Call(callCtx, execMD, fnCall, fn.mod)
 	stopCall()
 	// What the function's work borrowed of the session's resources, which
 	// its key doesn't name, its result requires.

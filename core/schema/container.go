@@ -1950,6 +1950,10 @@ func (s *containerSchema) withExecDynamicInputs(
 	if err != nil || !nesting {
 		return err
 	}
+	// The command can look things up through the engine, which the exec tells nothing of.
+	if err := dagql.KeyByLiveLookups(ctx, req); err != nil {
+		return err
+	}
 	// Whether the exec is the module process of the call its client runs, and
 	// the call's module, are what the call's own key fixes: no read of the
 	// commit.

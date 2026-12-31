@@ -76,7 +76,13 @@ const workspaceLockInput = "workspaceLock"
 // dagql.WithWorkspaceLockKeyed. It is the lock as the session read it: a lookup that the
 // session itself makes and records, for any call, would otherwise change the key of the
 // session's next call.
+//
+// Where the lookups are made live, the lock pins none of them, and the key names their scope
+// instead (dagql.KeyByLiveLookups).
 func KeyByWorkspaceLock(ctx context.Context, req *dagql.CallRequest) error {
+	if dagql.LiveLookups(ctx) {
+		return dagql.KeyByLiveLookups(ctx, req)
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return err
