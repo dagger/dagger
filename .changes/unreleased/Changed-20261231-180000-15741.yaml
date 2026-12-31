@@ -1,0 +1,9 @@
+kind: Changed
+body: |
+  Fewer commands run again on engines that use the remote cache
+
+  When two runs of a command wrote the same files, what was computed from one run is now also used for the other. The files' modification times don't count. And on an engine that has the cached results of several checks, each check now gets the ones from its own earlier runs first.
+time: 2026-12-31T18:00:00Z
+custom:
+  Author: sipsma
+  PR: "15741"
