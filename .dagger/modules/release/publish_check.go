@@ -444,26 +444,26 @@ git push origin HEAD:main
 	// The registry's storage lives on a cache volume so assertPublishOrder can
 	// read when each engine tag was pushed.
 	env.registryStorage = core.NewCacheVolume("release-registry-storage-" + randomID())
-	env.registrySvc = core.NewContainer().
+	registry := core.NewContainer().
 		From("registry:3").
 		WithMountedCache("/var/lib/registry", env.registryStorage).
 		WithNewFile("/auth/htpasswd", publishCheckRegistryUser+":$2y$05$/iP8ud0Fs8o3NLlElyfVVOp6LesJl3oRLYoc3neArZKWX10OhynSC").
 		WithEnvVariable("REGISTRY_AUTH", "htpasswd").
 		WithEnvVariable("REGISTRY_AUTH_HTPASSWD_REALM", "Registry Realm").
 		WithEnvVariable("REGISTRY_AUTH_HTPASSWD_PATH", "/auth/htpasswd").
-		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		AsService()
+		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp})
+	env.registrySvc = registry.AsService()
 
-	env.motoSvc = core.NewContainer().
+	moto := core.NewContainer().
 		From("motoserver/moto:latest").
-		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+		WithExposedPort(5000, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp})
+	env.motoSvc = moto.AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
-	env.verdaccio = core.NewContainer().
+	verdaccio := core.NewContainer().
 		From("verdaccio/verdaccio:5").
 		WithNewFile("/verdaccio/conf/config.yaml", verdaccioConfig).
-		WithExposedPort(4873, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp}).
-		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+		WithExposedPort(4873, dagger.ContainerWithExposedPortOpts{Protocol: dagger.NetworkProtocolTcp})
+	env.verdaccio = verdaccio.AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
 	keys := core.NewContainer().
 		From("python:3.12-alpine").
@@ -476,11 +476,21 @@ gpg --armor --export > /public.asc
 `})
 	env.mavenKeys = keys
 
-	env.mockSvc = env.newMockServer().AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+	mock := env.newMockServer()
+	env.mockSvc = mock.AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
 
-	// The git repository and the Maven signing key both take a while to make,
-	// and neither needs the other.
+	// The git repository, the Maven signing key and the containers of the
+	// engine and its services all take a while to make, and none needs another.
 	var setup errgroup.Group
+	for _, ctr := range []*dagger.Container{
+		core.NewContainer().From(releaseEngineImage),
+		registry, moto, verdaccio, mock, gitHTTPServer(),
+	} {
+		setup.Go(func() error {
+			_, err := ctr.Sync(ctx)
+			return err
+		})
+	}
 	setup.Go(func() error {
 		commit, err := gitSetup.WithExec([]string{"git", "-C", "/root/repo", "rev-parse", "HEAD"}).Stdout(ctx)
 		if err != nil {
@@ -2331,7 +2341,7 @@ server {
 		fastcgi_param         GIT_HTTP_EXPORT_ALL "";
 		fastcgi_param         GIT_PROJECT_ROOT      /var/www;
 		fastcgi_param         PATH_INFO             /$1;
-		fastcgi_param         SCRIPT_FILENAME       /usr/lib/git-core/git-http-backend;
+		fastcgi_param         SCRIPT_FILENAME       /usr/libexec/git-core/git-http-backend;
 		fastcgi_pass          unix:/var/run/fcgiwrap.socket;
 	}
 }
@@ -2346,21 +2356,20 @@ server {
 		RepoURL:    "http://" + hostname + "/repo",
 	})
 
-	return core.NewContainer().
-		From("nginx").
-		WithExec([]string{"sh", "-lc", `
-set -eux
-apt-get update
-apt-get install -y --no-install-recommends git fcgiwrap spawn-fcgi ca-certificates
-rm -rf /var/lib/apt/lists/*
-test -x /usr/lib/git-core/git-http-backend
-`}).
+	return gitHTTPServer().
 		WithNewFile("/etc/nginx/conf.d/default.conf", config.String()).
 		WithMountedDirectory("/var/www", dir).
 		WithEnvVariable("CACHE_BUSTER", time.Now().Format(time.RFC3339Nano)).
 		WithExposedPort(80).
-		WithEntrypoint([]string{"sh", "-lc", "spawn-fcgi -s /var/run/fcgiwrap.socket -M 766 /usr/sbin/fcgiwrap && exec nginx -g 'daemon off;'"}).
+		WithEntrypoint([]string{"sh", "-lc", "spawn-fcgi -s /var/run/fcgiwrap.socket -M 766 /usr/bin/fcgiwrap && exec nginx -g 'daemon off;'"}).
 		AsService(dagger.ContainerAsServiceOpts{UseEntrypoint: true})
+}
+
+// gitHTTPServer is nginx with what gitSmartHTTPService serves git with.
+func gitHTTPServer() *dagger.Container {
+	return core.NewContainer().
+		From("nginx:alpine").
+		WithExec([]string{"apk", "add", "--no-cache", "fcgiwrap", "git-daemon", "spawn-fcgi"})
 }
 
 func gitUserConfig(ctr *dagger.Container) *dagger.Container {
