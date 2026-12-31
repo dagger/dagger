@@ -1,13 +1,16 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/util/hashutil"
 )
 
@@ -91,6 +94,23 @@ func TestAnSDKValueIsCollectedAsItsResultIs(t *testing.T) {
 		require.NoError(t, tc.typ.CollectContent(ctx, converted, ofResult), tc.name)
 		require.Equal(t, ofResult.Digest(), direct.Digest(), tc.name)
 		digests[tc.name] = direct.Digest().String()
+
+		// What the walk describes of the value (DescribeModuleObject) is the same
+		// too, and describing it changes no digest.
+		describe := func(collect func(*CollectedContent) error) string {
+			content := NewCollectedContent(new(dagql.HeldDigests))
+			content.describer = &contentDescriber{}
+			content.describer.open = &content.describer.root
+			require.NoError(t, collect(content), tc.name)
+			require.Equal(t, direct.Digest(), content.Digest(), "%s: describing changes no digest", tc.name)
+			encoded, err := json.Marshal(content.describer.root.literal())
+			require.NoError(t, err, tc.name)
+			return string(encoded)
+		}
+		require.Equal(t,
+			describe(func(content *CollectedContent) error { return tc.typ.CollectContent(ctx, converted, content) }),
+			describe(func(content *CollectedContent) error { return content.collectSDKResult(r.ctx, tc.typ, tc.value) }),
+			tc.name)
 	}
 	require.Equal(t, digests["object by its result"], digests["object by its ID"])
 	require.NotEqual(t, digests["list"], digests["list with a null string"])
@@ -134,7 +154,7 @@ func TestAnObjectHeldTwiceIsCollectedAsTwoEqualOnesAre(t *testing.T) {
 	collect := func(fields map[string]any) (digest string, places []uint64, uncheckable bool) {
 		t.Helper()
 		content := NewCollectedContent(new(dagql.HeldDigests))
-		content.moduleDigests[mod.Self()] = static
+		content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 		content.held = &heldObjects{}
 		typ := &ModuleObjectType{mod: mod, typeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()}
 		require.NoError(t, typ.CollectContent(r.ctx, r.object(mod, fields), content))
@@ -242,7 +262,7 @@ func TestAnObjectMetAsItsOwnAndAsAnotherModulesIsCollectedAsTwoEqualOnesAre(t *t
 			later := r.publish(r.object(dep, map[string]any{"nested": nested}))
 			receiver := r.object(mod, map[string]any{"first": pair[0], "later": later})
 			content := NewCollectedContent(new(dagql.HeldDigests))
-			content.moduleDigests[mod.Self()] = static
+			content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 			content.held = &heldObjects{}
 			typ := &ModuleObjectType{mod: mod, typeDef: receiver.Self().TypeDef}
 			require.NoError(t, typ.CollectContent(r.ctx, receiver, content))
@@ -252,5 +272,51 @@ func TestAnObjectMetAsItsOwnAndAsAnotherModulesIsCollectedAsTwoEqualOnesAre(t *t
 		}
 		require.NotEqual(t, resultID(t, pair[0]), resultID(t, pair[1]), name)
 		require.Equal(t, collect(pair[1]), collect(pair[0]), name)
+	}
+}
+
+// A walk counts the objects of a module by the digest its codeOf gives the
+// module, wherever it meets them: in the object itself, in an inline object, in
+// the object a field holds, and in one it holds twice, which a walk that keeps
+// the objects it met (CollectedContent.objects) does not walk again. So the
+// objects of a module at two commits are one content where codeOf is the code
+// without the commit (checkObservation.codeWithoutCommit), and two where it is
+// the code at the commit.
+func TestAnObjectIsCollectedByTheCodeItsWalkGivesItsModule(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	installed := map[string]bool{}
+	first, second := r.moduleOf("holder", "one", installed), r.moduleOf("holder", "two", installed)
+	atCommit := map[*Module]digest.Digest{first.Self(): "code at one", second.Self(): "code at two"}
+	withoutCommit := map[*Module]digest.Digest{first.Self(): "code", second.Self(): "code"}
+
+	// the walks of the objects of mod, which one holds, and of an inline one
+	collect := func(mod dagql.ObjectResult[*Module], code map[*Module]digest.Digest, leaveOut bool) [2]string {
+		t.Helper()
+		typ := &ModuleObjectType{mod: mod, typeDef: mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()}
+		walk := func() *CollectedContent {
+			content := NewCollectedContent(new(dagql.HeldDigests))
+			content.codeOf = func(_ context.Context, mod dagql.ObjectResult[*Module]) (digest.Digest, bool, error) {
+				return code[mod.Self()], true, nil
+			}
+			if leaveOut {
+				content.leaveOut = func(context.Context, *call.ID) (digest.Digest, error) { return "stand-in", nil }
+			}
+			return content
+		}
+		inner := r.publish(r.object(mod, map[string]any{"name": "inner"}))
+		held, inline := walk(), walk()
+		require.NoError(t, typ.CollectContent(r.ctx, r.publish(r.object(mod, map[string]any{"left": inner, "right": inner})), held))
+		require.NoError(t, inline.collectSDKResult(r.ctx, typ, map[string]any{"name": "inline"}))
+		return [2]string{held.Digest().String(), inline.Digest().String()}
+	}
+	for _, leaveOut := range []bool{false, true} {
+		withoutCommitAtOne, withoutCommitAtTwo := collect(first, withoutCommit, leaveOut), collect(second, withoutCommit, leaveOut)
+		require.Equal(t, withoutCommitAtOne, withoutCommitAtTwo, "leaving out: %v", leaveOut)
+		atCommitOne, atCommitTwo := collect(first, atCommit, leaveOut), collect(second, atCommit, leaveOut)
+		for i := range atCommitOne {
+			require.NotEqual(t, atCommitOne[i], atCommitTwo[i], "walk %d, leaving out: %v", i, leaveOut)
+			require.NotEqual(t, atCommitOne[i], withoutCommitAtOne[i], "walk %d, leaving out: %v", i, leaveOut)
+		}
 	}
 }

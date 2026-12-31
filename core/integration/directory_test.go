@@ -39,6 +39,562 @@ func TestDirectory(t *testing.T) {
 // File.sync with keyByContent keys a file by its content whatever made it, so
 // what consumes it is cached across recipes that produce the same file. Without
 // the option, a file from an unevaluated directory keeps its recipe as its key.
+func (DirectorySuite) TestSyncKeyByContent(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	// A filtered copy of a command's output. salt changes its recipe and
+	// nothing it holds.
+	dir := func(c *dagger.Client, salt string) *sdkcore.Directory {
+		return sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithEnvVariable("SALT", salt).
+			WithExec([]string{"sh", "-c", "mkdir /out && echo " + seed + " > /out/a && echo " + salt + " > /out/salt"}).
+			Directory("/out").
+			Filter(sdkcore.DirectoryFilterOpts{Include: []string{"a"}})
+	}
+	// Mounts the directory and runs a command, whose output is random, so an
+	// equal output is a cache hit.
+	consume := func(ctx context.Context, t *testctx.T, c *dagger.Client, dir *sdkcore.Directory) string {
+		out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithMountedDirectory("/mnt/dir", dir).
+			WithExec([]string{"sh", "-c", "cat /mnt/dir/a; head -c 16 /dev/urandom | od -An -tx1"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, seed)
+		return out
+	}
+
+	c := connect(ctx, t)
+	one, err := dir(c, "one").Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+	require.NoError(t, err)
+	two, err := dir(c, "two").Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+	require.NoError(t, err)
+	require.Equal(t, consume(ctx, t, c, one), consume(ctx, t, c, two))
+	// Without the key, the same files from another recipe miss.
+	three, err := dir(c, "three").Sync(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, consume(ctx, t, c, one), consume(ctx, t, c, three))
+
+	// Two copies of content-keyed directories are keyed by their arguments,
+	// so the same files copied with other arguments get the key as well.
+	t.Run("a directory keyed by how it was copied", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(src, "a"), []byte(seed+" copied"), 0o600))
+		host := sdkcore.NewQuery(c).Host()
+		copied := func(include string) *sdkcore.Directory {
+			dir, err := host.Directory(t.TempDir()).
+				WithDirectory("/", host.Directory(src), sdkcore.DirectoryWithDirectoryOpts{Include: []string{include}}).
+				Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+			require.NoError(t, err)
+			return dir
+		}
+		require.Equal(t, consume(ctx, t, c, copied("a")), consume(ctx, t, c, copied("*")))
+	})
+}
+
+// A subdirectory reaches only its own files, so a path in it that climbs out
+// of it, or a link that does, reads the subdirectory's own file at that place.
+// Two subdirectories with the same files and different parents share a key
+// when synced by content, so a sync must not change what a read returns: a
+// read through the shared key must not reach the other parent's file.
+func (DirectorySuite) TestSyncKeyByContentReadsStayInTheView(ctx context.Context, t *testctx.T) {
+	// parent is a container whose /out holds app and x. Its app is the same for
+	// every parent: a file, an x, and a link to ../x. The x outside app holds
+	// which parent it is. phase changes the recipe and nothing the recipe makes.
+	parent := func(c *dagger.Client, seed, phase, which string) *sdkcore.Container {
+		return sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithEnvVariable("PHASE", phase).
+			WithExec([]string{"sh", "-c", "mkdir -p /out/app && printf %s " + seed + " > /out/app/same.txt && printf %s view-" + seed + " > /out/app/x && ln -s ../x /out/app/link && printf %s " + which + "-" + seed + " > /out/x"})
+	}
+	// read returns what each read out of dir returns, or its error, and adds
+	// them to report.
+	read := func(ctx context.Context, report *strings.Builder, label string, dir *sdkcore.Directory) (got []string) {
+		for _, path := range []string{"../x", "link"} {
+			out, err := dir.File(path).Contents(ctx)
+			if err != nil {
+				out = "error: " + err.Error()
+			}
+			got = append(got, out)
+			fmt.Fprintf(report, "%-34s File(%q): %s\n", label, path, out)
+		}
+		return got
+	}
+	sync := func(ctx context.Context, t *testctx.T, dir *sdkcore.Directory) *sdkcore.Directory {
+		synced, err := dir.Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		return synced
+	}
+	// check compares the reads of synced directories with the same reads of
+	// directories that were never synced, which another recipe makes, so that
+	// the key can't reach them. Those hold the file in the subdirectory.
+	check := func(t *testctx.T, seed string, report *strings.Builder, keyed, control []string) {
+		t.Helper()
+		t.Log("\n" + report.String())
+		view := "view-" + seed
+		require.Equal(t, []string{view, view, view, view}, control, "a read without a sync must stay in the subdirectory\n"+report.String())
+		require.Equal(t, control, keyed, "a sync must not change what a read returns\n"+report.String())
+	}
+
+	// The subdirectories of two containers, which are keyed by their own
+	// content when synced.
+	t.Run("a subdirectory of a container", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		app := func(phase, which string) *sdkcore.Directory {
+			return parent(c, seed, phase, which).Directory("/out/app")
+		}
+		keyedA := sync(ctx, t, app("keyed", "A"))
+		keyedB := sync(ctx, t, app("keyed", "B"))
+		var report strings.Builder
+		keyed := append(read(ctx, &report, "keyed A /out/app", keyedA), read(ctx, &report, "keyed B /out/app", keyedB)...)
+		control := append(read(ctx, &report, "control A /out/app", app("control", "A")), read(ctx, &report, "control B /out/app", app("control", "B"))...)
+		check(t, seed, &report, keyed, control)
+	})
+
+	// The parents are at the root of their snapshots, as a copy into a new
+	// directory is, and the directory read from each is a selection from it.
+	t.Run("a selection from a keyed root", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		root := func(phase, which string) *sdkcore.Directory {
+			return sdkcore.NewQuery(c).Directory().WithDirectory("/", parent(c, seed, phase, which).Directory("/out"))
+		}
+		keyedA := sync(ctx, t, root("keyed", "A"))
+		keyedB := sync(ctx, t, root("keyed", "B"))
+		var report strings.Builder
+		keyed := append(read(ctx, &report, "keyed A Directory(app)", keyedA.Directory("app")), read(ctx, &report, "keyed B Directory(app)", keyedB.Directory("app"))...)
+		control := append(read(ctx, &report, "control A Directory(app)", root("control", "A").Directory("app")), read(ctx, &report, "control B Directory(app)", root("control", "B").Directory("app"))...)
+		check(t, seed, &report, keyed, control)
+	})
+
+	// A sync gives its key to the result it syncs, which another caller of the
+	// same recipe gets, whether or not it syncs. A's reads go first, to put its
+	// files in the cache under the key. B is synced and not read. Then a chain
+	// of calls with no sync in it, made as B's was, reads B's files.
+	t.Run("the same recipe synced by one caller only", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c := connect(ctx, t)
+		ctrA, ctrB := parent(c, seed, "same", "A"), parent(c, seed, "same", "B")
+		var report strings.Builder
+		synced := read(ctx, &report, "synced A /out/app", sync(ctx, t, ctrA.Directory("/out/app")))
+		sync(ctx, t, ctrB.Directory("/out/app"))
+		unsynced := read(ctx, &report, "unsynced B /out/app", ctrB.Directory("/out/app"))
+		control := read(ctx, &report, "control A /out/app", parent(c, seed, "control", "A").Directory("/out/app"))
+		t.Log("\n" + report.String())
+		view := "view-" + seed
+		require.Equal(t, []string{view, view}, control, "a read without a sync must stay in the subdirectory\n"+report.String())
+		require.Equal(t, control, synced, "a sync must not change what a read returns\n"+report.String())
+		require.Equal(t, control, unsynced, "a read of the same recipe, with no sync in it, must not take another parent's file\n"+report.String())
+	})
+}
+
+// Directory.filter of a directory keyed by its content keys its result by the
+// files it selects without copying them, and by what the copy would be keyed
+// by when it is made: the digest of the files the copy holds. So the filtered
+// directory is one with the same files copied into an empty directory by any
+// other filter, and not one with a directory that selects other files, or the
+// same files with another mode, link target or empty directory. A command is
+// given a random output to tell the directories apart: it is cached by the
+// directory it mounts, so an equal output is a mount of one directory.
+func (DirectorySuite) TestFilterKeyedByTheFilesItSelects(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	write := func(t *testctx.T, root, name, content string, mode os.FileMode) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), mode))
+		require.NoError(t, os.Chmod(filepath.Join(root, name), mode))
+	}
+	tree := func(t *testctx.T, change func(root string)) string {
+		root := t.TempDir()
+		write(t, root, "a.go", seed+" a", 0o644)
+		write(t, root, "a_test.go", seed+" a test", 0o644)
+		write(t, root, "README.md", seed+" readme", 0o644)
+		write(t, root, "run.sh", seed+" run", 0o755)
+		write(t, root, "pkg/x/x.go", seed+" x", 0o644)
+		write(t, root, "pkg/x/x_test.go", seed+" x test", 0o644)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "pkg/empty"), 0o755))
+		require.NoError(t, os.Symlink("pkg/x/x.go", filepath.Join(root, "link")))
+		if change != nil {
+			change(root)
+		}
+		return root
+	}
+	consume := func(ctx context.Context, t *testctx.T, c *dagger.Client, dir *sdkcore.Directory) string {
+		out, err := sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithMountedDirectory("/mnt/dir", dir).
+			WithExec([]string{"sh", "-c", "cd /mnt/dir && find . | sort; head -c 16 /dev/urandom | od -An -tx1"}).
+			Stdout(ctx)
+		require.NoError(t, err)
+		return out
+	}
+	// copied is what Directory.filter stands for: the files copied into an
+	// empty directory, which is keyed by its files once it is synced so.
+	copied := func(ctx context.Context, t *testctx.T, c *dagger.Client, src string, opts sdkcore.DirectoryFilterOpts) *sdkcore.Directory {
+		dir, err := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", sdkcore.NewQuery(c).Host().Directory(src), sdkcore.DirectoryWithDirectoryOpts{Include: opts.Include, Exclude: opts.Exclude}).
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		return dir
+	}
+	filtered := func(c *dagger.Client, src string, opts sdkcore.DirectoryFilterOpts) *sdkcore.Directory {
+		return sdkcore.NewQuery(c).Host().Directory(src).Filter(opts)
+	}
+
+	t.Run("equal selections are one directory, and other selections are not", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := tree(t, nil)
+		// Filters with the same label select the same files.
+		outputs := map[string]string{}
+		for _, tc := range []struct {
+			label string
+			opts  sdkcore.DirectoryFilterOpts
+		}{
+			{"all", sdkcore.DirectoryFilterOpts{}},
+			{"top go", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}}},
+			{"top go", sdkcore.DirectoryFilterOpts{Include: []string{"a.go", "a_test.go"}}},
+			{"a.go", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}, Exclude: []string{"*_test.go"}}},
+			{"a.go", sdkcore.DirectoryFilterOpts{Include: []string{"a.go"}}},
+			{"pkg", sdkcore.DirectoryFilterOpts{Include: []string{"pkg"}}},
+			{"pkg", sdkcore.DirectoryFilterOpts{Exclude: []string{"*.go", "README.md", "run.sh", "link"}}},
+			{"x without tests", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/x/*.go"}, Exclude: []string{"**/*_test.go"}}},
+			{"an empty directory", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/empty"}}},
+			{"a link", sdkcore.DirectoryFilterOpts{Include: []string{"link"}}},
+			{"a script", sdkcore.DirectoryFilterOpts{Include: []string{"run.sh"}}},
+			{"nothing", sdkcore.DirectoryFilterOpts{Include: []string{"missing"}}},
+		} {
+			name := fmt.Sprintf("%s: include %v exclude %v", tc.label, tc.opts.Include, tc.opts.Exclude)
+			// The filter is the copy of the same files into an empty directory.
+			out := consume(ctx, t, c, filtered(c, src, tc.opts))
+			require.Equal(t, consume(ctx, t, c, copied(ctx, t, c, src, tc.opts)), out, name)
+			// And it is the directory of every filter that selects the same
+			// files, and not of one that selects others.
+			for label, other := range outputs {
+				require.Equal(t, label == tc.label, other == out, "%s and %s", label, name)
+			}
+			if prev, ok := outputs[tc.label]; ok {
+				require.Equal(t, prev, out, name)
+			}
+			outputs[tc.label] = out
+		}
+	})
+
+	t.Run("a change of what is selected changes the directory", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		opts := sdkcore.DirectoryFilterOpts{Include: []string{"pkg/**", "link", "run.sh"}, Exclude: []string{"**/*_test.go"}}
+		base := consume(ctx, t, c, filtered(c, tree(t, nil), opts))
+		for _, tc := range []struct {
+			name     string
+			change   func(root string)
+			selected bool
+		}{
+			{"content of a selected file", func(root string) { write(t, root, "pkg/x/x.go", seed+" changed", 0o644) }, true},
+			{"mode of a selected file", func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "run.sh"), 0o700)) }, true},
+			{"mode of a directory above a selected file", func(root string) { require.NoError(t, os.Chmod(filepath.Join(root, "pkg/x"), 0o700)) }, true},
+			{"an empty directory added", func(root string) { require.NoError(t, os.Mkdir(filepath.Join(root, "pkg/x/new"), 0o755)) }, true},
+			{"target of a selected link", func(root string) {
+				require.NoError(t, os.Remove(filepath.Join(root, "link")))
+				require.NoError(t, os.Symlink("pkg/empty", filepath.Join(root, "link")))
+			}, true},
+			{"content of an excluded file", func(root string) { write(t, root, "pkg/x/x_test.go", seed+" changed", 0o644) }, false},
+			{"content of a file outside the include", func(root string) { write(t, root, "README.md", seed+" changed", 0o644) }, false},
+			{"a file added outside the include", func(root string) { write(t, root, "extra.txt", seed, 0o644) }, false},
+		} {
+			got := consume(ctx, t, c, filtered(c, tree(t, tc.change), opts))
+			if tc.selected {
+				require.NotEqual(t, base, got, tc.name)
+			} else {
+				require.Equal(t, base, got, tc.name)
+			}
+		}
+	})
+
+	t.Run("a directory selected from below the root", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		src := tree(t, nil)
+		opts := sdkcore.DirectoryFilterOpts{Include: []string{"x/*.go", "empty"}}
+		below := sdkcore.NewQuery(c).Host().Directory(src).Directory("pkg")
+		viaCopy, err := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", below, sdkcore.DirectoryWithDirectoryOpts{Include: opts.Include, Exclude: opts.Exclude}).
+			Sync(ctx, sdkcore.DirectorySyncOpts{KeyByContent: true})
+		require.NoError(t, err)
+		require.Equal(t, consume(ctx, t, c, viaCopy), consume(ctx, t, c, below.Filter(opts)))
+	})
+}
+
+// A filter keyed by the files it selects makes no copy of them until they are
+// read. The copy is a result of the engine's cache with a snapshot of its own,
+// which has no storage record before it is made. An engine of the test's own
+// shows only its results.
+func (DirectorySuite) TestFilterMakesItsCopyWhenRead(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	engineSvc, endpoint, err := startTunnelURL(ctx, sdkcore.NewQuery(c), devEngineContainerAsService(devEngineContainer(c)), 0, "tcp")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = engineSvc.Stop(ctx) })
+	ec, err := dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+	require.NoError(t, err)
+	t.Cleanup(func() { ec.Close() })
+
+	src := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(src, "a"), []byte(rand.Text()), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "b"), []byte(rand.Text()), 0o600))
+
+	// copies is how many copies of directories have a snapshot: the results of
+	// withDirectory that have a storage record, which the cache lists in
+	// recordTypes. The disk a snapshot uses is no measure of it, as it depends on
+	// the filesystem: the entry of a copy showed none on XFS.
+	copies := func() int {
+		res, err := testutil.QueryWithClient[struct {
+			Engine struct {
+				LocalCache struct {
+					EntrySet struct {
+						Entries []struct {
+							Description string
+							RecordTypes []string
+						}
+					}
+				}
+			}
+		}](ec, t, `{ engine { localCache { entrySet { entries { description recordTypes } } } } }`, nil)
+		require.NoError(t, err)
+		n := 0
+		for _, entry := range res.Engine.LocalCache.EntrySet.Entries {
+			if entry.Description == "withDirectory" && len(entry.RecordTypes) > 0 {
+				n++
+			}
+		}
+		return n
+	}
+	host := sdkcore.NewQuery(ec).Host().Directory(src)
+
+	// A filter that applies .gitignore rules reads files, so the filter makes
+	// its copy: the measure sees a copy that is made.
+	eager := host.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"a"}, Gitignore: true})
+	_, err = eager.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, copies(), "a filter with .gitignore rules did not make its copy")
+
+	lazy := host.Filter(sdkcore.DirectoryFilterOpts{Include: []string{"b"}})
+	_, err = lazy.ID(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, copies(), "the filter made its copy before its files were read")
+
+	entries, err := lazy.Entries(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, entries)
+	require.Equal(t, 2, copies(), "the copy was not made when its files were read")
+
+	// The digest of a directory keyed by its files is the key it already has,
+	// so reading it makes no copy, and it is what the digest of the copy is.
+	// The engine's entries are read three times here and no more: a version of
+	// this test that read them after every digest ran its engine out of memory.
+	tree := t.TempDir()
+	write := func(name, content string, mode os.FileMode) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(tree, name)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(tree, name), []byte(content), mode))
+		require.NoError(t, os.Chmod(filepath.Join(tree, name), mode))
+	}
+	seed := rand.Text()
+	write("a.go", seed+" a", 0o644)
+	write("a_test.go", seed+" a test", 0o644)
+	write("run.sh", seed+" run", 0o755)
+	write("pkg/x/x.go", seed+" x", 0o644)
+	require.NoError(t, os.MkdirAll(filepath.Join(tree, "pkg/empty"), 0o755))
+	require.NoError(t, os.Symlink("pkg/x/x.go", filepath.Join(tree, "link")))
+	root := sdkcore.NewQuery(ec).Host().Directory(tree)
+
+	filters := []struct {
+		name string
+		opts sdkcore.DirectoryFilterOpts
+	}{
+		{"everything", sdkcore.DirectoryFilterOpts{}},
+		{"go files", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}}},
+		{"go files without tests", sdkcore.DirectoryFilterOpts{Include: []string{"*.go"}, Exclude: []string{"*_test.go"}}},
+		{"a tree", sdkcore.DirectoryFilterOpts{Include: []string{"pkg"}}},
+		{"an empty directory", sdkcore.DirectoryFilterOpts{Include: []string{"pkg/empty"}}},
+		{"a link", sdkcore.DirectoryFilterOpts{Include: []string{"link"}}},
+		{"a script", sdkcore.DirectoryFilterOpts{Include: []string{"run.sh"}}},
+		{"nothing", sdkcore.DirectoryFilterOpts{Include: []string{"missing"}}},
+	}
+	lazies := make([]*sdkcore.Directory, len(filters))
+	digests := make([]string, len(filters))
+	for i, tc := range filters {
+		lazies[i] = root.Filter(tc.opts)
+		digests[i], err = lazies[i].Digest(ctx)
+		require.NoError(t, err, tc.name)
+	}
+	require.Equal(t, 2, copies(), "the digest of a filter made its copy")
+
+	// The same files copied into an empty directory by another call, which has
+	// no digest of its own recorded, so its digest is that of its snapshot.
+	for i, tc := range filters {
+		want, err := sdkcore.NewQuery(ec).Directory().WithDirectory("/", lazies[i]).Digest(ctx)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, want, digests[i], tc.name)
+	}
+	copied := copies()
+	require.Greater(t, copied, 2, "the digests of the copies did not evaluate them")
+
+	// A directory keyed by the copy that made it has no digest of its tree
+	// recorded, so its digest is that of its snapshot, which is evaluated.
+	other := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(other, "c"), []byte(rand.Text()), 0o600))
+	merged := host.WithDirectory("/more", sdkcore.NewQuery(ec).Host().Directory(other))
+	_, err = merged.ID(ctx)
+	require.NoError(t, err)
+	mergedDigest, err := merged.Digest(ctx)
+	require.NoError(t, err)
+	require.Regexp(t, `^sha256:[0-9a-f]{64}$`, mergedDigest)
+	require.Greater(t, copies(), copied, "the digest of the merged directory did not evaluate it")
+}
+
+// A hard link in a directory imported with .gitignore rules is a file with the
+// content of the file it links to, whichever of the two the import copies. When
+// the sync does not find the link's source, it gives the link a digest of its
+// attributes alone, so two checkouts' links with the same attributes have one
+// digest. A filter keyed by the files it selects must still give the bytes of
+// its own import's link.
+func (DirectorySuite) TestFilterOfAHardLink(ctx context.Context, t *testctx.T) {
+	// 16 bytes, so two checkouts differ in the content of their files and in no
+	// other attribute.
+	text := func() string { return rand.Text()[:16] }
+	checkout := func(t *testctx.T) (root, sub string) {
+		root = t.TempDir()
+		sub = filepath.Join(root, "sub")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+		require.NoError(t, os.MkdirAll(sub, 0o755))
+		return root, sub
+	}
+	write := func(t *testctx.T, path, content string) {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	// checkAt reads the file at path of imported as a filter selects it and as a
+	// copy of it, and compares what each holds with want. The import is synced
+	// first: an eager copy of it makes the digest of a link from its content,
+	// which hides the link's.
+	checkAt := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, path, want string) {
+		imported, err := imported.Sync(ctx)
+		require.NoError(t, err)
+		filter := imported.Filter(sdkcore.DirectoryFilterOpts{Include: []string{path}})
+		got, err := filter.File(path).Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "the filter")
+		copied := sdkcore.NewQuery(c).Directory().
+			WithDirectory("/", imported, sdkcore.DirectoryWithDirectoryOpts{Include: []string{path}})
+		got, err = copied.File(path).Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "the copy")
+	}
+	check := func(ctx context.Context, t *testctx.T, c *dagger.Client, imported *sdkcore.Directory, want string) {
+		checkAt(ctx, t, c, imported, "b", want)
+	}
+
+	t.Run("a link to a file the import copies", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for range 2 {
+			_, sub := checkout(t)
+			content := text()
+			write(t, filepath.Join(sub, "a"), content)
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+
+	// The sync gives the link the name of its source from the root of the
+	// repository, sub/a, and the import has the source as a. A file or a link
+	// the import has at sub/a is not the source, and is not what the link's
+	// digest comes from.
+	for _, other := range []struct {
+		name string
+		make func(t *testctx.T, path string)
+	}{
+		{"a file", func(t *testctx.T, path string) { write(t, path, "the same in both") }},
+		{"a symlink", func(t *testctx.T, path string) { require.NoError(t, os.Symlink("nowhere", path)) }},
+	} {
+		t.Run("a link to a file the import copies, with "+other.name+" at the name the sync gives it", func(ctx context.Context, t *testctx.T) {
+			c := connect(ctx, t)
+			for range 2 {
+				_, sub := checkout(t)
+				content := text()
+				write(t, filepath.Join(sub, "a"), content)
+				require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+				require.NoError(t, os.MkdirAll(filepath.Join(sub, "sub"), 0o755))
+				other.make(t, filepath.Join(sub, "sub", "a"))
+				imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+				check(ctx, t, c, imported, content)
+			}
+		})
+	}
+
+	// A link whose source is outside the directory the import copies. The
+	// import's include pattern is the directory's name, and a name with a glob
+	// character in it matches other directories too: sub* matches sub!, which
+	// sorts before it, so the sync gives the link the name sub!/a of its source.
+	// The import has an ordinary file of that name below it, which is not the
+	// source.
+	t.Run("a link to a file outside the import that its include pattern matches, with a file at the name the sync gives it", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+			sibling := filepath.Join(root, "sub!")
+			sub := filepath.Join(root, "sub*")
+			require.NoError(t, os.MkdirAll(sibling, 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(sub, "sub!"), 0o755))
+			content := text()
+			write(t, filepath.Join(sibling, "a"), content)
+			require.NoError(t, os.Link(filepath.Join(sibling, "a"), filepath.Join(sub, "b")))
+			write(t, filepath.Join(sub, "sub!", "a"), "the same in both")
+			// a file of its own tells the two checkouts' imports apart
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+
+	// A directory beside the import whose name begins with the import's, as sub*x
+	// does with sub*, and that the include pattern matches too. The copy takes
+	// nothing from it, so what the sync records of it must not be taken for what
+	// the import holds: the sibling's link b to the import's a is not the
+	// import's x/b.
+	t.Run("a sibling whose name begins with the import's, linked to a file of the import", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o755))
+			sub := filepath.Join(root, "sub*")
+			sibling := filepath.Join(root, "sub*x")
+			require.NoError(t, os.MkdirAll(filepath.Join(sub, "x"), 0o755))
+			require.NoError(t, os.MkdirAll(sibling, 0o755))
+			write(t, filepath.Join(sub, "a"), "the same in both")
+			content := text()
+			write(t, filepath.Join(sub, "x", "b"), content)
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sibling, "b")))
+			// a file of its own tells the two checkouts' imports apart
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true})
+			checkAt(ctx, t, c, imported, "x/b", content)
+		}
+	})
+
+	t.Run("a link to a file the import leaves out", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		for i := range 2 {
+			root, sub := checkout(t)
+			content := text()
+			write(t, filepath.Join(sub, "a"), content)
+			// The first import takes a into the mirror of the directory.
+			_, err := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true}).Sync(ctx)
+			require.NoError(t, err)
+			// The second leaves a out, and takes b, a link to it. A file of its
+			// own tells the two checkouts' imports apart.
+			require.NoError(t, os.Link(filepath.Join(sub, "a"), filepath.Join(sub, "b")))
+			write(t, filepath.Join(sub, fmt.Sprintf("marker-%d", i)), "")
+			write(t, filepath.Join(root, ".gitignore"), "sub/a\n")
+			imported := sdkcore.NewQuery(c).Host().Directory(sub, sdkcore.HostDirectoryOpts{Gitignore: true, NoCache: true})
+			check(ctx, t, c, imported, content)
+		}
+	})
+}
+
 func (DirectorySuite) TestFileSyncKeyByContent(ctx context.Context, t *testctx.T) {
 	seed := rand.Text()
 	// A command's output. salt changes its recipe and nothing it writes.

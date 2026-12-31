@@ -13,6 +13,7 @@ var persistedObjectFamilies = []dagql.PersistedObjectFamily{
 	// Filesystems and resources.
 	{Name: "core.Container", Typed: (*Container)(nil), Visitor: persistedContainerVisitor, Transfer: foreignFamilyCodec("Container")},
 	{Name: "core.Directory", Typed: (*Directory)(nil), Visitor: persistedDirectoryVisitor, Transfer: foreignFamilyCodec("Directory")},
+	{Name: "core.ObservedDirectory", Typed: (*ObservedDirectory)(nil), Visitor: persistedObservedDirectoryVisitor},
 	{Name: "core.File", Typed: (*File)(nil), Visitor: persistedFileVisitor, Transfer: foreignFamilyCodec("File")},
 	{Name: "core.Service", Typed: (*Service)(nil), Visitor: persistedServiceVisitor},
 	{Name: "core.Volume", Typed: (*Volume)(nil), Visitor: persistedVolumeVisitor},

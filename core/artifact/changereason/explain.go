@@ -134,6 +134,14 @@ func (r *reasons) objects(d recipediff.Difference, fact Facts) {
 		return
 	}
 	switch BaseType(d.Type) {
+	case "ObservedDirectory":
+		if d.Unread {
+			r.add(reasonNamed, unreadReason)
+			return
+		}
+		// A client can't read one, so the engine says what differs.
+		fact.Paths = d.Paths
+		fallthrough
 	case "Directory":
 		choices := workspacePaths(fact.Paths, r.changed)
 		if len(choices) == 0 {
@@ -407,6 +415,12 @@ func holder(d recipediff.Difference) (recipediff.Step, bool) {
 	}
 	return d.Path[len(d.Path)-1], true
 }
+
+// unreadReason is the reason for a check whose observed directory differs when
+// the engine has no recorded reads of the check to compare: what the check
+// reads of the files that changed is not known, and the reason does not say
+// that it reads them.
+const unreadReason = "no recorded reads are available for this comparison"
 
 // somethingChangedReason is the start of the reason for a difference that has
 // no name the reader knows.

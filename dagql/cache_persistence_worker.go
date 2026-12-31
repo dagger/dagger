@@ -33,6 +33,12 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 	// it.
 	c.persistKept = snapshot.next
 	step := c.lockGraphAs(ctx, "dagql.persist")
+	for name, drop := range snapshot.goneObservedLists {
+		// A list dropped again since is still the next save's to see to.
+		if c.observedListsDropped[name] == drop {
+			deleteCounted(c.observedListsDropped, name, &c.graphSlack.observedListsDropped)
+		}
+	}
 	c.persistedResults = len(snapshot.next.entries)
 	c.persistedWritten = snapshot.written
 	c.unlockGraphAs(step)
@@ -215,6 +221,7 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}{
 			{"result_snapshot_links", q.DeleteMirrorResultSnapshotLinks},
 			{"persisted_edges", q.DeleteMirrorPersistedEdge},
+			{"result_observed_records", q.DeleteMirrorResultObserved},
 			{"result_deps", q.DeleteMirrorResultDeps},
 			{"result_output_eq_classes", q.DeleteMirrorResultOutputEqClasses},
 			{"result_records", q.DeleteMirrorResultRecord},
@@ -223,6 +230,11 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			if err := del.fn(ctx, id); err != nil {
 				return fmt.Errorf("delete %s of result %d: %w", del.table, id, err)
 			}
+		}
+	}
+	for name := range snapshot.goneObservedLists {
+		if err := q.DeleteMirrorObservedList(ctx, name.String()); err != nil {
+			return fmt.Errorf("delete observed_list %s: %w", name, err)
 		}
 	}
 	for _, id := range snapshot.goneTerms {
@@ -362,6 +374,23 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 			for _, row := range result.outputEqClasses {
 				if err := q.InsertMirrorResultOutputEqClass(ctx, row); err != nil {
 					return fmt.Errorf("insert result_output_eq_class (%d,%d): %w", row.ResultID, row.EqClassID, err)
+				}
+			}
+		}
+		if result.write&persistWriteObserved != 0 {
+			if result.held {
+				if err := q.DeleteMirrorResultObserved(ctx, id); err != nil {
+					return fmt.Errorf("delete result_observed_records of result %d: %w", id, err)
+				}
+			}
+			if result.observed != nil {
+				if err := q.InsertMirrorResultObserved(ctx, *result.observed); err != nil {
+					return fmt.Errorf("insert result_observed_records %d: %w", id, err)
+				}
+			}
+			for _, list := range result.observedLists {
+				if err := q.InsertMirrorObservedList(ctx, list); err != nil {
+					return fmt.Errorf("insert observed_list %s: %w", list.Digest, err)
 				}
 			}
 		}

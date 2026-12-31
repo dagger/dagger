@@ -480,6 +480,39 @@ class Container extends Client\AbstractObject implements Client\IdAble, Exportab
     }
 
     /**
+     * Retrieves this container plus an observed directory mounted at the given path.
+     *
+     * Only the processes of an exec can read the mount: reading a path in it through the container is an error, and so is running a service with it, other than a terminal. What an exec writes to it is discarded.
+     *
+     * The result of an exec also serves the same exec over another directory, if everything the exec read of this one is the same there. A check that passed likewise stays passed while everything its work read is the same.
+     *
+     * Neither happens while a service runs in the session, as the service may tell a run what the mount doesn't show: no earlier result is then taken for another directory, and what runs then is never taken for another directory later.
+     *
+     * Only what is read through the mount counts. What an exec or a check learns of the directory another way is not seen, and can leave a stale result in place. Avoid:
+     *
+     * - a cache volume that another exec fills from files this one doesn't read, such as node_modules installed from a lockfile. A cache whose entries are found by reading the files they were made from, as Go's module and build caches are, is safe.
+     *
+     * - a service of another session, reached by its full domain name or through the host.
+     */
+    public function withMountedObservedDirectory(
+        string $path,
+        ObservedDirectory $source,
+        ?string $owner = '',
+        ?bool $expand = false,
+    ): Container {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('withMountedObservedDirectory');
+        $innerQueryBuilder->setArgument('path', $path);
+        $innerQueryBuilder->setArgument('source', $source);
+        if (null !== $owner) {
+        $innerQueryBuilder->setArgument('owner', $owner);
+        }
+        if (null !== $expand) {
+        $innerQueryBuilder->setArgument('expand', $expand);
+        }
+        return new \Dagger\Container($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
+    }
+
+    /**
      * Retrieves this container plus a file mounted at the given path.
      */
     public function withMountedFile(

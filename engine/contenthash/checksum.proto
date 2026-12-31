@@ -18,6 +18,13 @@ message CacheRecord {
 	string digest = 1 [(gogoproto.customtype) = "github.com/opencontainers/go-digest.Digest", (gogoproto.nullable) = false];
 	CacheRecordType type = 2;
 	string linkname = 3;
+	// content_hashed says that the digest of a file covers the file's content,
+	// or the digest of a symlink its target, which the engine read, or which a
+	// sync hashed as it wrote the entry. A file or symlink record without it has
+	// a digest that nothing says covers the content: a sync leaves one for a
+	// hard link whose source it did not find, with a digest of the link's
+	// attributes, and an engine saved every record so before this field.
+	bool content_hashed = 4;
 }
 
 message CacheRecordWithPath {

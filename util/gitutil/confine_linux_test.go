@@ -133,10 +133,18 @@ func TestLauncherViews(t *testing.T) {
 				return run(dir, "/usr/bin/git", args...)
 			}
 
-			// A path to write to can be written to.
+			// A path to write to can be written to, with the modes that a process
+			// in a container writes, though the engine's own umask is 0.
+			engineUmask := syscall.Umask(0)
+			defer syscall.Umask(engineUmask)
 			out, err := git(writable, "init", "-q")
 			require.NoError(t, err, out)
 			require.DirExists(t, filepath.Join(writable, ".git"))
+			for name, mode := range map[string]os.FileMode{".git": 0o755, ".git/HEAD": 0o644} {
+				info, err := os.Stat(filepath.Join(writable, name))
+				require.NoError(t, err)
+				require.Equal(t, mode, info.Mode().Perm(), name)
+			}
 
 			// A path to read from can be read, and nothing is written to it.
 			out, err = git(readOnly, "hash-object", "file")

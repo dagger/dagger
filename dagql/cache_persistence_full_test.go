@@ -27,6 +27,8 @@ var persistCompareTables = []string{
 	"read_term_inputs",
 	"result_output_eq_classes",
 	"result_deps",
+	"result_observed_records",
+	"observed_lists",
 	"persisted_edges",
 	"result_snapshot_links",
 	"snapshot_content_links",

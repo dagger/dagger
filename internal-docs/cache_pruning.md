@@ -400,7 +400,7 @@ weighted, to the bytes that the call frames, the cached values and the engine's
 snapshot metadata count for themselves:
 
 ```text
-estimated bytes = 764*R + 68*T + 4*C + 85*D + 21*E + F + P + O + S + U + L + I + X
+estimated bytes = 764*R + 68*T + 4*C + 85*D + 21*E + F + P + O + S + U + L + I + V + X
 ```
 
 Where:
@@ -426,6 +426,9 @@ Where:
   passes carry from one to the next takes (below)
 - `I` is the read index bytes: what the index of the module functions' reads holds
   (`dagql/cache_reads.go`)
+- `V` is the observed record bytes: what the records of what an exec read of the
+  directories it observed take, and the lists of paths that records share
+  (below)
 - `X` is the external bytes: what the engine holds in memory for its snapshots,
   outside the cache (below)
 
@@ -1075,6 +1078,72 @@ removable bytes are at the maximum removes nothing when the memo puts the
 estimate over it. A pass that plans from the estimate is owed the memo's bytes
 like any other bytes of the estimate, and removes the results it can.
 
+### Observed Record Bytes
+
+A result whose run read paths of the directories it only observed keeps a record
+of them (`ObservedRecord`, `dagql/cache_observed.go`): a later call that is the
+same but for those directories reuses the result when the paths hold what they
+held. The records are in four maps on the cache: `observedByResult` holds each
+result's record (`observedEntry`), `observedByKey` indexes, under a key, at most
+`maxObservedRecords` of the results a lookup may find, each with as many spares
+(the other results of the same record, one of which takes its place when it
+goes), `observedLists` holds the
+lists of paths that records name, each once, and `observedListsDropped` holds the
+lists that a save still has to delete from the database. Many records name the
+same list, as every check of one package does, so the lists are most of what the
+records name and a list is counted once.
+
+`V` is made of two parts:
+
+- **What the records and lists take.** The cache adds an entry's bytes when it
+  holds the entry (`holdObservedLocked`) and takes them away when it drops it
+  (`dropObservedLocked`, which a result's removal calls), and the same for a list
+  when the first record that names it comes and when the last goes
+  (`Cache.observedBytes`, guarded by `egraphMu`, as the maps are). An entry is its
+  struct, its record and the arrays and strings of the record, the saved form of
+  the record and its place in the index of its key (`observedEntryBytes`). A list
+  is its struct, its three arrays of paths with each path's string, and its
+  saved form (`observedListBytes`). Each is the heap the allocator gives the
+  object (`heapmodel.AllocBytes`), computed once, when the cache holds it, and
+  kept on the entry or the list so that dropping it gives back what was added.
+- **The three maps at their lengths, and the names to delete.**
+  `heapmodel.MapLayout.Bytes` of `observedByResult`, `observedByKey` and
+  `observedLists`, as the usage maps are counted, and nothing for a map that holds
+  nothing. `observedListsDropped` is counted by its names, `observedDroppedKeyBytes`
+  each (twice a slot, which is what the model's tables of a few hundred names take
+  of each; the string of the key, which the record that held it counted, is not
+  counted again), because the removal of a result can add a name to it, and the credit
+  of a prune must be able to take that out as an exact amount (below). All four
+  maps are among the graph's maps that a prune rebuilds (`Map slack` below, and the
+  rebuild section above), so they come back to their lengths after a prune.
+
+A prune that removes a result is credited with its record and each list that no
+other record names, less `observedDroppedKeyBytes` for each such list, which the
+removal may add to the names a save still has to delete
+(`paidObservedBytesLocked`, in `pruneDirectBytesLocked`). A list that two records
+name is credited to neither, as a frame that two results hold is, and stays
+counted until the last record goes.
+
+The maps are not credited. The estimate counts them at their lengths, so a
+removal lowers the estimate by a step of the model only where the length crosses
+the size of a table, and a prune prices every candidate before it removes any.
+A step credited to each candidate would be credited once for every result, and
+the prune would stop short of its target. Without it, the credit of any set of
+results is at most what the estimate falls by when they are removed, in any
+order.
+
+The credit of a list is a frame's: `directResultBytes` is fixed for each result
+when the snapshot is taken, so a list that several candidates name is credited to
+none of them, even when the plan removes all of them. `RemovableBytes`, the
+plan's whole credit, therefore leaves out the bytes of each list whose records
+the plan removes together, and a plan can remove a little more than its target.
+What it leaves out is at most the bytes of the lists, which follow the distinct
+sets of paths and not the number of records: 200 lists took 2.1 MB at any number
+of records in the heap test, which is 3% of the term at 20,000 records.
+
+The sessions' services have their own small map (`sessionServices`), which is
+not counted: it has an entry for each session that has a service running.
+
 ### Limits From The Engine's Memory
 
 When an operator sets neither `gc.dagqlCache.maxEstimatedBytes` nor
@@ -1510,10 +1579,11 @@ at its length (`rebuildGraphMaps`, `dagql/cache_graph_rebuild.go`):
   for each prune. It can also leave a map whose copy would free a table, when the
   model's tables for the length plus the deletions fall short of twice those for the
   length.
-- **Which maps.** `resultsByID` and `persistedEdgesByResult`, and the read index's
-  maps (`plansByBucket`, `plans` and `terms`, and the `termsByKey`, `termsByResult`
-  and `termsBySlot` indexes). `graphMaps` lists them. The sets inside the indexes
-  are left as they are.
+- **Which maps.** `resultsByID` and `persistedEdgesByResult`, the four maps of the
+  observed records (`observedByResult`, `observedByKey`, `observedLists` and
+  `observedListsDropped`), and the read index's maps (`plansByBucket`, `plans` and
+  `terms`, and the `termsByKey`, `termsByResult` and `termsBySlot` indexes).
+  `graphMaps` lists them. The sets inside the indexes are left as they are.
 - **When it runs.** At the end of a metadata prune that removed roots and of a disk
   prune that removed entries, before the metadata prune measures what it freed.
   A prune that removes nothing rebuilds nothing, nor does one whose removal loop
@@ -1573,7 +1643,7 @@ estimate it shows. The read index bytes (`I`) have no gauge of their own:
   `_digests` and `_edges`, which the weights multiply;
 - the byte terms `dagger_dagql_cache_metadata_offer_owner_bytes`,
   `_payload_bytes`, `_frame_bytes`, `_state_bytes`, `_usage_bytes`,
-  `_usage_chain_bytes` and `_external_bytes`;
+  `_usage_chain_bytes`, `_observed_bytes` and `_external_bytes`;
 - the state term by structure, `dagger_dagql_cache_metadata_state_structure_bytes{structure="..."}`
   for `result_snapshots`, `result_lazy` and `row_complete_parts`, as the last
   pass that visited every result found them; `_state_refresh_unix_seconds`, when

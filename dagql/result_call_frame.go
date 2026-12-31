@@ -307,6 +307,11 @@ type ResultCall struct {
 	// nothing by it.
 	ContentAlone bool `json:"contentAlone,omitempty"`
 
+	// Trivial is set where the call only takes a part out of its receiver
+	// (FieldSpec.Trivial), as reading a module object's field does. It travels
+	// with the frame as FollowsFromInputs does, and enters no digest.
+	Trivial bool `json:"trivial,omitempty"`
+
 	// ContentPreferred is the content-preferred digest an engine computed
 	// for this frame, with the recipe digest of the frame it computed it for.
 	// A clone writes it (cloneWith): from the frame's own memo once it has
@@ -505,6 +510,7 @@ func (frame *ResultCall) cloneWith(memo *resultCallCloneMemo) *ResultCall {
 		// A pure function of the recipe, as ProfileSkip is.
 		FollowsFromInputs: frame.FollowsFromInputs,
 		ContentAlone:      frame.ContentAlone,
+		Trivial:           frame.Trivial,
 		// Immutable once set, so the clone shares it.
 		ContentPreferred: frame.carriedContentPreferred(),
 	}
@@ -556,6 +562,7 @@ func (frame *ResultCall) fork() *ResultCall {
 		// immutable.
 		ContentAlone:     frame.ContentAlone,
 		ContentPreferred: frame.contentName(),
+		Trivial:          frame.Trivial,
 	}
 	// What the fork allocated is its spine and four slices. The rest of it is
 	// the nodes it shares with the source, which the record of them counts for
@@ -1210,13 +1217,26 @@ func (frame *ResultCall) derivedRecipeDigest() (digest.Digest, bool, error) {
 // digest over refDigest's own rules exactly recipe identity where they agree
 // with the recipe's.
 func (frame *ResultCall) DigestWithInputs(refDigest func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
-	return frame.digestWithInputsAndModule(refDigest, refDigest)
+	return frame.digestWithInputsLeaving(refDigest, nil)
+}
+
+// digestWithInputsLeaving is DigestWithInputs without the implicit inputs that
+// leaveOut names: their bytes are left out of the hash, so a frame that has
+// none of them, or whose leaveOut names none, hashes as DigestWithInputs does.
+func (frame *ResultCall) digestWithInputsLeaving(refDigest func(*ResultCallRef) (digest.Digest, error), leaveOut func(name string) bool) (digest.Digest, error) {
+	return frame.digestInputsFor(refDigest, refDigest, leaveOut)
 }
 
 // digestWithInputsAndModule is DigestWithInputs with the module the call runs
 // taken by moduleDigestOf, whether it is the call's Module or an argument
 // (ResultCallArg.Code).
 func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf func(*ResultCallRef) (digest.Digest, error)) (digest.Digest, error) {
+	return frame.digestInputsFor(refDigest, moduleDigestOf, nil)
+}
+
+// digestInputsFor is DigestWithInputs with the module the call runs taken by
+// moduleDigestOf, and without the implicit inputs that leaveOut names.
+func (frame *ResultCall) digestInputsFor(refDigest, moduleDigestOf func(*ResultCallRef) (digest.Digest, error), leaveOut func(name string) bool) (digest.Digest, error) {
 	field, err := resultCallIdentityField(frame)
 	if err != nil {
 		return "", err
@@ -1264,7 +1284,7 @@ func (frame *ResultCall) digestWithInputsAndModule(refDigest, moduleDigestOf fun
 
 	for _, input := range frame.ImplicitInputs {
 		input = redactedCallArgForDigest(input)
-		if input == nil {
+		if input == nil || leaveOut != nil && leaveOut(input.Name) {
 			continue
 		}
 		nextH, err := appendResultCallArgBytes(input, h, refDigest, moduleDigestOf)

@@ -642,3 +642,25 @@ func TestImplicitInputsAreMarked(t *testing.T) {
 	require.Equal(t, "path", diff.Differences[0].Arg)
 	require.False(t, diff.Differences[0].Implicit)
 }
+
+// An implicit input that records leave out is still in the cache's key for a
+// call, so two calls that differ in it make two results. Only the cache says
+// when two results are the same: the walk reports the input as the difference.
+func TestInputsLeftOutOfRecordsAreADifference(t *testing.T) {
+	const leftOut = "testLeftOutInput"
+	dagql.LeaveOutOfRecords(leftOut)
+
+	c := newCache()
+	root := func(kind string) uint64 {
+		frame := field("Docs", "docs", nil, str("path", "a"))
+		frame.ImplicitInputs = []*dagql.ResultCallArg{str(leftOut, kind)}
+		return c.add(frame)
+	}
+	diff := compare(t, c, root("host"), root("git"))
+	require.False(t, diff.Same)
+	require.Len(t, diff.Differences, 1)
+	d := diff.Differences[0]
+	require.Equal(t, recipediff.Value, d.Kind)
+	require.Equal(t, leftOut, d.Arg)
+	require.True(t, d.Implicit)
+}

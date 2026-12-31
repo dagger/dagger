@@ -43,6 +43,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 		readTermInputRows       []persistdb.MirrorReadTermInput
 		resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass
 		persistedEdgeRows       []persistdb.MirrorPersistedEdge
+		resultObservedRows      []persistdb.MirrorResultObserved
+		observedListRows        []persistdb.MirrorObservedList
 		resultDepRows           []persistdb.MirrorResultDep
 		resultSnapshotRows      []persistdb.MirrorResultSnapshotLink
 		snapshotContentRows     []persistdb.MirrorSnapshotContentLink
@@ -64,6 +66,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	listMirrorRows(lists, listCtx, "read_term_inputs", &readTermInputRows, q.ListMirrorReadTermInputs)
 	listMirrorRows(lists, listCtx, "result_output_eq_classes", &resultOutputEqClassRows, q.ListMirrorResultOutputEqClasses)
 	listMirrorRows(lists, listCtx, "persisted_edges", &persistedEdgeRows, q.ListMirrorPersistedEdges)
+	listMirrorRows(lists, listCtx, "result_observed_records", &resultObservedRows, q.ListMirrorResultObserved)
+	listMirrorRows(lists, listCtx, "observed_lists", &observedListRows, q.ListMirrorObservedLists)
 	listMirrorRows(lists, listCtx, "result_deps", &resultDepRows, q.ListMirrorResultDeps)
 	listMirrorRows(lists, listCtx, "result_snapshot_links", &resultSnapshotRows, q.ListMirrorResultSnapshotLinks)
 	listMirrorRows(lists, listCtx, "snapshot_content_links", &snapshotContentRows, q.ListMirrorSnapshotContentLinks)
@@ -109,6 +113,8 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 				eagerDecodeResultIDs = append(eagerDecodeResultIDs, resultID)
 			}
 		}
+
+		c.installObservedLocked(observedListRows, resultObservedRows)
 
 		for _, row := range persistedEdgeRows {
 			if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
@@ -178,7 +184,7 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// with it, so what the restore's own work changes from here on, such as
 	// an offer it settles, is written then.
 	kept := keptFromImportedRows(c.persistSeed, resultRows, eqClassRows, eqClassDigestRows, termRows, termInputRows,
-		resultOutputEqClassRows, persistedEdgeRows, resultDepRows, resultSnapshotRows,
+		resultOutputEqClassRows, persistedEdgeRows, resultObservedRows, resultDepRows, resultSnapshotRows,
 		readPlanRows, readPlanSlotRows, readTermRows, readTermInputRows, readPlans)
 	c.deriveRestoredRecipes()
 	for _, resultID := range eagerDecodeResultIDs {

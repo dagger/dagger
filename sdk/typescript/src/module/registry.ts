@@ -46,6 +46,15 @@ export type ArgumentOptions = {
    * This should only be used for Directory types.
    */
   ignore?: string[]
+
+  /**
+   * Marks a check's argument that takes an enclosing collection only so that
+   * the checks of its items can share work, such as one build of all of them.
+   *
+   * The argument is left out of what identifies the check's run, so the
+   * check's result must not depend on which items the collection holds.
+   */
+  batch?: boolean
 }
 
 export type FunctionOptions = {

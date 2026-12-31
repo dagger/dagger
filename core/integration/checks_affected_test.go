@@ -11,6 +11,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"testing"
@@ -634,6 +635,271 @@ func (ChecksAffectedSuite) TestSinceGitRefWorkspace(ctx context.Context, t *test
 		require.NoError(t, err)
 		require.Contains(t, out, `"nowhere" is not a commit, branch or tag of this repository`)
 	})
+}
+
+// observedChecksListing is what `dagger check -l` listed of the check of
+// observedChecksModule: whether it did.
+type observedChecksListing struct {
+	listed bool
+}
+
+// observedChecksStep is what one commit of a Git workspace did to the check of
+// observedChecksModule, on an engine.
+type observedChecksStep struct {
+	// ran is whether the check's body ran, execRan whether its exec ran and
+	// was not answered with what an earlier run printed, and printed is what the
+	// body recorded of it.
+	ran, execRan bool
+	printed      string
+	// span is what the cache decided for the call of the check's body.
+	span span
+	// since is the listing with --since the commit before, and changed the one
+	// with --changed a path of the commit's edit.
+	since, changed observedChecksListing
+}
+
+// observedChecksRun runs the check at each of the tags' commits in turn, on the
+// engine of h, and lists the checks affected by what each commit edited, with
+// --since the commit before and with --changed the path in changed.
+func observedChecksRun(ctx context.Context, t *testctx.T, h *moduleReadReuse, tags []string, changed map[string]string) map[string]observedChecksStep {
+	t.Helper()
+	list := func(tag string, flags ...string) observedChecksListing {
+		t.Helper()
+		run := h.client.
+			WithEnvVariable("CACHEBUSTER", rand.Text()).
+			WithExec(append([]string{"/bin/dagger", "check", "-l", "-W", h.repo + "@" + h.sha[tag]}, flags...), core.ContainerWithExecOpts{
+				DisableDaggerInDagger: true,
+			})
+		out, err := run.Stdout(ctx)
+		require.NoError(t, err)
+		info, err := run.Stderr(ctx)
+		require.NoError(t, err)
+		t.Logf("dagger check -l -W <%s> %s\n%s\n%s", tag, strings.Join(flags, " "), info, out)
+		// The calls a listing makes are not those of the next command.
+		h.settle()
+		return observedChecksListing{listed: strings.Contains(out, "probe")}
+	}
+
+	steps := map[string]observedChecksStep{}
+	var recorded []string
+	for i, tag := range tags {
+		step := observedChecksStep{}
+		spans := h.checkOn(tag, "probe", "Observed", "__check_probe")
+		step.span = spans["Observed.__check_probe"]
+		log, _ := h.callOn("Observed", nil, tag, "runs", "--at="+rand.Text())
+		var lines []string
+		if log != "" {
+			lines = strings.Split(log, "\n")
+		}
+		require.GreaterOrEqual(t, len(lines), len(recorded), "the log lost lines at %s", tag)
+		require.LessOrEqual(t, len(lines), len(recorded)+1, "the body ran twice at %s", tag)
+		if step.ran = len(lines) > len(recorded); step.ran {
+			step.printed = lines[len(lines)-1]
+			// A line is the file the exec read and a number that is new each time it
+			// ran.
+			step.execRan = len(recorded) == 0 || strings.Fields(step.printed)[1] != strings.Fields(recorded[len(recorded)-1])[1]
+		}
+		recorded = lines
+		t.Logf("%s: body ran %t, exec ran %t, printed %q; the check's call: outcome %s, route %q", tag, step.ran, step.execRan, step.printed,
+			step.span.Attrs["dagger.io/cache.outcome"], step.span.Attrs["dagger.io/cache.hit.route"])
+		if i > 0 {
+			step.since = list(tag, "--since="+h.sha[tags[i-1]])
+			step.changed = list(tag, "--changed", changed[tag])
+		}
+		steps[tag] = step
+	}
+	return steps
+}
+
+// observedChecksSettled runs observedChecksRun on an engine of its own and
+// returns once the engine has observed every exec of the check completely. That
+// is the premise of the test: the engine keeps no record of an exec that it
+// reports as observed incompletely (see observationSink), so the next commit
+// runs the exec and lists its check, as it should. Where the engine reports
+// one, the run starts again on another engine, with a module of a new nonce, up
+// to observationAttempts times. A failed assertion of the run never starts
+// again.
+func observedChecksSettled(ctx context.Context, t *testctx.T, c *dagger.Client, tags []string, changed map[string]string) (*moduleReadReuse, map[string]observedChecksStep) {
+	t.Helper()
+	var reported int
+	for n := 1; n <= observationAttempts; n++ {
+		h := newModuleReadReuse(ctx, t, c, withObservedChecks)
+		steps := observedChecksRun(ctx, t, h, tags, changed)
+		if reported = h.incomplete(); reported == 0 {
+			return h, steps
+		}
+		t.Logf("attempt %d of %d: the engine observed %d exec(s) incompletely, so the test starts again", n, observationAttempts, reported)
+	}
+	require.Fail(t, "the engine observed an exec incompletely in every attempt", "%d attempts, the last reported %d", observationAttempts, reported)
+	return nil, nil
+}
+
+// A check that read an observed directory is answered at another commit of a
+// Git workspace as long as what it read there is the same, and the listing of
+// the checks a commit affects never leaves out one that read what the commit
+// edited.
+//
+// The commits are: o1 adds the workspace; o2 edits a file outside input, which
+// nothing reads; o3 edits input/read, which the exec reads; o4 edits
+// input/unread, which the check's directory holds and its exec doesn't read.
+// One engine meets the four commits in turn. A second engine meets o1, o3 and
+// o4, so it never serves the check at o2, and must run and list o3 and o4 as
+// the first does.
+//
+// At o4 the module's code is the same as at o3, and so is what the exec read, so
+// the record of the run at o3 holds, and answers the check without running its
+// body. The record is found by a key that leaves out the commit: a run in a Git
+// workspace loads the module from Git, and the listing loads it from a directory,
+// which has no commit, and where a check's directory differs the listing says
+// which of its files the check read only from the record of a run of the check.
+// Were the commit in the key, the listing would find no record, and list the
+// check at o4 with "no recorded reads are available for this comparison".
+func (ChecksAffectedSuite) TestObservedChecksAcrossCommitsOfAGitWorkspace(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	changed := map[string]string{"o2": "notes/unrelated.md", "o3": "input/read", "o4": "input/unread"}
+	executed := func(t *testctx.T, s span) {
+		t.Helper()
+		require.Equal(t, "executed", s.Attrs["dagger.io/cache.outcome"], s.Name)
+	}
+
+	h, steps := observedChecksSettled(ctx, t, c, []string{"o1", "o2", "o3", "o4"}, changed)
+
+	t.Run("the first commit", func(ctx context.Context, t *testctx.T) {
+		step := steps["o1"]
+		require.True(t, step.ran, "the body ran")
+		require.True(t, step.execRan, "its exec ran")
+		require.Equal(t, "one", strings.Fields(step.printed)[0])
+		h.ranKept(t, step.span)
+	})
+
+	t.Run("an edit outside what the check read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o2"]
+		require.False(t, step.ran, "the body was answered, so it recorded nothing")
+		require.False(t, step.execRan, "and its exec did not run")
+		h.answeredByReplayedRecord(t, step.span)
+		require.False(t, step.since.listed, "--since: the check read nothing that changed")
+		require.False(t, step.changed.listed, "--changed: the path is not one it read")
+	})
+
+	t.Run("an edit of the file the exec read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o3"]
+		require.True(t, step.ran, "the body ran")
+		require.True(t, step.execRan, "its exec ran again")
+		require.Equal(t, "two", strings.Fields(step.printed)[0])
+		executed(t, step.span)
+		require.True(t, step.since.listed, "--since: the check read the file")
+		require.True(t, step.changed.listed, "--changed: the file is one it read")
+	})
+
+	t.Run("an edit of a file of the directory that the exec did not read", func(ctx context.Context, t *testctx.T) {
+		step := steps["o4"]
+		require.False(t, step.ran, "the body was answered by the record of its run at o3: its module's code and what it read of its directory are the same")
+		require.False(t, step.execRan, "so its exec did not run")
+		// The call is not a hit of the cache: it ran, and its pass is the record's.
+		executed(t, step.span)
+		require.False(t, step.since.listed, "--since: the check read none of what changed")
+		require.False(t, step.changed.listed, "--changed: the path is not one it read")
+	})
+
+	t.Run("an engine that served no commit says the same", func(ctx context.Context, t *testctx.T) {
+		_, again := observedChecksSettled(ctx, t, c, []string{"o1", "o3", "o4"}, changed)
+		for _, tag := range []string{"o3", "o4"} {
+			require.Equal(t, steps[tag].ran, again[tag].ran, tag)
+			require.Equal(t, steps[tag].execRan, again[tag].execRan, tag)
+			require.Equal(t, steps[tag].since, again[tag].since, "%s: --since", tag)
+			require.Equal(t, steps[tag].changed, again[tag].changed, "%s: --changed", tag)
+		}
+	})
+}
+
+// besideChecks are the checks of observedBesideChecksModule: probe reads only its
+// observed directory, context first reads the module's own files, and the others
+// first read what lies beside the module.
+var besideChecks = []string{"probe", "served", "context", "ref", "refAgain"}
+
+// besideStep is what one commit of a Git workspace did to the checks of
+// observedBesideChecksModule, on an engine: whether each check's body ran, and the
+// span of the call of each, which says what the cache decided for it.
+type besideStep struct {
+	ran  map[string]bool
+	span map[string]span
+}
+
+// besideChecksRun runs the checks at each commit of h's workspace in turn.
+func besideChecksRun(t *testctx.T, h *moduleReadReuse, tags []string) map[string]besideStep {
+	t.Helper()
+	runsOf := func(lines []string, check string) (n int) {
+		for _, line := range lines {
+			if strings.HasPrefix(line, check+" ") {
+				n++
+			}
+		}
+		return n
+	}
+	steps := map[string]besideStep{}
+	var recorded []string
+	for _, tag := range tags {
+		step := besideStep{ran: map[string]bool{}, span: map[string]span{}}
+		for _, check := range besideChecks {
+			step.span[check] = h.checkOn(tag, check, "Observed", "__check_"+check)["Observed.__check_"+check]
+		}
+		log, _ := h.callOn("Observed", nil, tag, "runs", "--at="+rand.Text())
+		var lines []string
+		if log != "" {
+			lines = strings.Split(log, "\n")
+		}
+		require.GreaterOrEqual(t, len(lines), len(recorded), "the log lost lines at %s", tag)
+		for _, check := range besideChecks {
+			ran := runsOf(lines, check) - runsOf(recorded, check)
+			require.LessOrEqual(t, ran, 1, "%s's body ran twice at %s", check, tag)
+			step.ran[check] = ran == 1
+			t.Logf("%s: %s's body ran %t (outcome %s, route %q)", tag, check, step.ran[check],
+				step.span[check].Attrs["dagger.io/cache.outcome"], step.span[check].Attrs["dagger.io/cache.hit.route"])
+		}
+		t.Logf("%s: the checks recorded %q", tag, lines[len(recorded):])
+		recorded = lines
+		steps[tag] = step
+	}
+	return steps
+}
+
+// A record of a check's run says what the run read of the observed directories
+// it was given, and it answers the check at another commit where they hold the
+// same files. A check that reads what lies beside its module in the tree it is
+// loaded from reads what the commit decides, and the record says nothing of it, so
+// the record does not answer the check at a commit that edited what it read.
+//
+// v2 edits input/unread, which the exec of every check does not read, and the
+// module that served serves. The checks that read nothing beside their module,
+// probe and context, which reads the module's own files, are answered at v2, by a
+// record of their run at v1, which shows that records answer there. The checks that
+// serve a module and read the module's Git ref run again, and so does refAgain,
+// whose ref is the one that ref made, which the cache answered.
+func (ChecksAffectedSuite) TestObservedCheckThatReadsBesideItsModuleRunsAtAnotherCommit(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	var h *moduleReadReuse
+	var steps map[string]besideStep
+	for n := 1; ; n++ {
+		h = newModuleReadReuse(ctx, t, c, withChecksBeside)
+		steps = besideChecksRun(t, h, []string{"v1", "v2"})
+		reported := h.incomplete()
+		if reported == 0 {
+			break
+		}
+		// The engine keeps no record of an exec that it observed incompletely, so
+		// no check could be answered at v2 (see observedChecksSettled).
+		t.Logf("attempt %d of %d: the engine observed %d exec(s) incompletely, so the test starts again", n, observationAttempts, reported)
+		require.Less(t, n, observationAttempts, "the engine observed an exec incompletely in every attempt")
+	}
+
+	for _, check := range besideChecks {
+		require.True(t, steps["v1"].ran[check], "%s's body ran at v1", check)
+	}
+	require.False(t, steps["v2"].ran["probe"], "probe's body was answered at v2, as the record of its run at v1 holds for the directory it was given")
+	require.False(t, steps["v2"].ran["context"], "context's body was answered at v2: the module's context directory holds the module's own files, which v2 did not edit")
+	require.True(t, steps["v2"].ran["served"], "served's body ran at v2: it served a module that v2 edited, which the record of its run at v1 does not hold")
+	require.True(t, steps["v2"].ran["ref"], "ref's body ran at v2: it read the commit of the module's Git ref, which is v2's and not v1's")
+	require.True(t, steps["v2"].ran["refAgain"], "refAgain's body ran at v2: it read the Git ref that ref's call made, which the cache answered, and it is v2's and not v1's")
 }
 
 // A CI checkout is a shallow clone. Its changes are read as those of any
@@ -1426,6 +1692,223 @@ func (ChecksAffectedSuite) TestHeldFiles(ctx context.Context, t *testctx.T) {
 		require.Regexp(t, `verifyReader.*OK`, run)
 		require.NotContains(t, run, "verifyApp")
 	})
+}
+
+// shelvesWorkspace is affectedWorkspace with a module whose collection of books
+// holds one directory of pages for all of them, and whose books each keep only
+// their own: a book has a check, and so does the chapter it keeps in a field,
+// which keeps only the chapter's pages.
+// Each check records its runs, in a cache volume of the test's own. The pages
+// are a filtered read, which an edited workspace tells by its files too.
+// The module declares engineVersion, and bookArgs is the arguments of a book's
+// check, in Dang.
+func shelvesWorkspace(t testing.TB, c *dagger.Client, engineVersion, bookArgs string) *core.Container {
+	t.Helper()
+	nonce := rand.Text()
+	record := func(line string) string {
+		return fmt.Sprintf(`container.from(%q).
+      withMountedCache("/runs", cacheVolume(%q)).
+      withEnvVariable("AT", currentTimestamp).
+      withExec(["sh", "-c", "echo " + %s + " >> /runs/log"]).
+      sync`, alpineImage, "shelves-"+nonce, line)
+	}
+	return affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", `[modules.shelves]
+source = "./shelves-module"
+`).
+		WithNewFile("shelves-module/dagger-module.toml", "name = \"shelves\"\nengineVersion = \""+engineVersion+"\"\n[runtime]\nsource = \"dang\"\n").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  books(ws: Workspace!): Books! { Books(names: ["a", "b"], pages: ws.directory("books", include: ["**"])) }
+  """A collection the books are not in."""
+  notes: Notes! { Notes(names: ["n"]) }
+  """Lists the checks that ran, one line each time."""
+  runs(at: String!): String! {
+    container.from("`+alpineImage+`").
+      withMountedCache("/runs", cacheVolume("shelves-`+nonce+`")).
+      withEnvVariable("AT", at).
+      withExec(["sh", "-c", "sort /runs/log"]).
+      stdout
+  }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
+}
+type Books @collection {
+  pub names: [String!]! @keys
+  pub pages: Directory!
+  book(name: String!): Book! @get {
+    Book(name: name, pages: pages.directory(name), chapter: Chapter(name: name, pages: pages.directory(name + "/chapter")))
+  }
+}
+type Book {
+  pub name: String!
+  pub pages: Directory!
+  pub chapter: Chapter!
+  """Reads a book."""
+  pub verifyBook`+bookArgs+`: Void @check {
+    pages.file("page.md").contents
+    `+record(`"book-" + name`)+`
+    null
+  }
+}
+type Chapter {
+  pub name: String!
+  pub pages: Directory!
+  """Reads a chapter."""
+  pub verifyChapter: Void @check {
+    pages.file("page.md").contents
+    `+record(`"chapter-" + name`)+`
+    null
+  }
+}`).
+		WithNewFile("books/a/page.md", "a").
+		WithNewFile("books/a/chapter/page.md", "a1").
+		WithNewFile("books/b/page.md", "b").
+		WithNewFile("books/b/chapter/page.md", "b1").
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "shelves"})
+}
+
+// A collection's item, and an object the item keeps, are told by what they hold:
+// an edit affects the checks of those that hold what it edits, not another
+// item's, nor those of a kept object that holds none of it, and only the
+// affected checks run again.
+func (ChecksAffectedSuite) TestItemsKeyedByContent(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c, "v1.0.0-beta.22", "")
+	chapterEdited := base.WithNewFile("books/a/chapter/page.md", "edited")
+	bookEdited := base.WithNewFile("books/a/page.md", "edited")
+
+	// The book keeps its chapter's pages too, so both of its checks are
+	// affected by an edit of those, and neither of the other book's.
+	out, info := affectedList(ctx, t, chapterEdited, "--uncommitted", "--shelves-book=a", "--shelves-book=b")
+	require.Contains(t, info, "2 of 4 checks are affected by 1 changed file")
+	require.Contains(t, out, "shelves-book=a")
+	require.NotContains(t, out, "shelves-book=b")
+
+	// The chapter keeps nothing of the book's own page. Without picks, the
+	// same holds.
+	for _, picks := range [][]string{{"--shelves-book=a", "--shelves-book=b"}, nil} {
+		out, info = affectedList(ctx, t, bookEdited, append([]string{"--uncommitted"}, picks...)...)
+		require.Contains(t, info, "1 of 4 checks are affected by 1 changed file")
+		require.NotContains(t, out, "chapter.verifyChapter")
+		require.NotContains(t, out, "shelves-book=b")
+	}
+
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, bookEdited)
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+}
+
+// A listing plans checks in the engine's copy of the commit, which has no file
+// Git ignores. A check run after it reads the checkout's files, those too.
+func (ChecksAffectedSuite) TestCheckAfterListing(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	toml := func(name string) string {
+		return "name = \"" + name + "\"\nengineVersion = \"v1.0.0-beta.22\"\n[runtime]\nsource = \"dang\"\n"
+	}
+	base := affectedWorkspace(t, c).
+		WithNewFile("dagger.toml", "[modules.reader]\nsource = \"./reader-module\"\n").
+		WithNewFile("stamp-module/dagger-module.toml", toml("stamp")).
+		WithNewFile("stamp-module/main.dang", `type Stamp {
+  pub read(config: File! @defaultPath(path: "/config.log")): String! { config.contents }
+}`).
+		WithNewFile("reader-module/dagger-module.toml", toml("reader")+"[[dependencies]]\nname = \"stamp\"\nsource = \"../stamp-module\"\n").
+		WithNewFile("reader-module/main.dang", `type Reader {
+  """Reads a file Git ignores, through a dependency's default."""
+  pub verify: Void @check {
+    container.from("`+alpineImage+`").withExec(["test", stamp.read, "=", "live"]).sync
+    null
+  }
+}`).
+		WithExec([]string{"git", "add", "."}).
+		WithExec([]string{"git", "commit", "-m", "reader"}).
+		WithNewFile("config.log", "live")
+
+	affectedList(ctx, t, base.WithNewFile("README.md", "edited"), "--uncommitted")
+	out, err := base.
+		WithExec([]string{"git", "commit", "--allow-empty", "-m", "moved"}).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
+// checkShelves runs every check of a shelvesWorkspace.
+func checkShelves(ctx context.Context, t *testctx.T, ctr *core.Container) {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	t.Logf("dagger check\n%s", out)
+}
+
+// shelvesRuns is the checks of a shelvesWorkspace that have run, one for each
+// time.
+func shelvesRuns(ctx context.Context, t *testctx.T, ctr *core.Container) []string {
+	t.Helper()
+	out, err := ctr.
+		WithEnvVariable("CACHE_BUST", rand.Text()).
+		With(daggerNonNestedExec("call", "shelves", "runs", "--at="+rand.Text())).
+		Stdout(ctx)
+	require.NoError(t, err)
+	return strings.Fields(out)
+}
+
+// The collection a check takes as @batch is no part of what tells its run: an
+// edit of what one item holds changes the collection every check takes, and
+// runs only that item's checks again.
+func (ChecksAffectedSuite) TestBatchArgument(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	base := shelvesWorkspace(t, c, "v1.0.2", "(books: Books! @batch)")
+
+	checkShelves(ctx, t, base)
+	require.Equal(t, []string{"book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+	checkShelves(ctx, t, base.WithNewFile("books/a/page.md", "edited"))
+	require.Equal(t, []string{"book-a", "book-a", "book-b", "chapter-a", "chapter-b"}, shelvesRuns(ctx, t, base))
+
+	// Any other argument is part of what tells a run, so it takes no @batch,
+	// and neither does a collection the check is not in.
+	for _, tc := range []struct{ args, err string }{
+		{"(title: String! @batch)", "@batch is only for a check's required argument of a collection"},
+		{"(notes: Notes! @batch)", "@batch takes a collection that encloses the check"},
+	} {
+		out, err := shelvesWorkspace(t, c, "v1.0.2", tc.args).
+			With(daggerNonNestedExecFail("--progress=report", "check")).
+			CombinedOutput(ctx)
+		require.NoError(t, err)
+		require.Contains(t, out, tc.err)
+	}
+	// Nor is it enough that the check's object is reached nowhere else: here it
+	// takes a name to reach at all, so Notes does not enclose it.
+	out, err := shelvesWorkspace(t, c, "v1.0.2", "").
+		WithNewFile("shelves-module/main.dang", `type Shelves {
+  book(title: String!): Book! { Book(name: title) }
+  notes: Notes! { Notes(names: ["n"]) }
+}
+type Notes @collection {
+  pub names: [String!]! @keys
+  note(name: String!): Note! @get { Note(name: name) }
+}
+type Note {
+  pub name: String!
+}
+type Book {
+  pub name: String!
+  """Reads a book."""
+  pub verifyBook(notes: Notes! @batch): Void @check { null }
+}`).
+		With(daggerNonNestedExecFail("--progress=report", "check")).
+		CombinedOutput(ctx)
+	require.NoError(t, err)
+	require.Contains(t, out, "Book is not reached through Notes")
 }
 
 // groupedWorkspace is affectedWorkspace with a module that has a collection of

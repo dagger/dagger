@@ -3,8 +3,9 @@
 //
 // A recipe is the DAG of calls that made a result. The walk reads the calls of
 // results the cache already holds, and what the cache knows about how they
-// relate. It never loads or evaluates a result, and it reports no value an
-// input was given, only its name and kind.
+// relate. It never evaluates a result, and it reports no value an input was
+// given, only its name and kind. It loads none either, but for what the
+// Source loads to describe an object of a module's type (Result.Described).
 package recipediff
 
 import (
@@ -33,13 +34,13 @@ type Result struct {
 	// Lazy reports that reading the result's content would run the calls that
 	// make it.
 	Lazy bool
-	// Stored reads what the result holds, for an object of a module's own type
-	// that the cache holds decoded. It is nil unless the object's content digest
-	// is made of that alone (dagql.ResultCall.IdentifiedByContentAlone): the walk compares
-	// such objects by it. It returns nil where the cache does not hold the value,
-	// or holds a shape of it that the walk does not read. It never loads, decodes
-	// or evaluates anything.
-	Stored func() *Stored
+	// Described describes what the content digest of an object of a module's
+	// own type is made of, as a call whose arguments are the object's fields
+	// (core.DescribeModuleObject): the walk compares such objects by it. It is
+	// nil unless the object's content digest is made of that alone
+	// (dagql.ResultCall.IdentifiedByContentAlone), and returns nil where the
+	// object cannot be described. It evaluates nothing.
+	Described func() *dagql.ResultCall
 }
 
 // Source is the cache as the walk reads it.
@@ -97,6 +98,14 @@ type Difference struct {
 	// Lazy reports that one of the two still has deferred work, so that
 	// reading it could run what makes it. There are no handles then.
 	Lazy bool `json:"lazy,omitempty"`
+	// Paths are what differs between two objects a client can't read, filled
+	// in by whoever asked for the walk.
+	Paths []string `json:"paths,omitempty"`
+	// Unread reports that the objects are observed directories of two checks,
+	// and that no recorded run of the first could be used for the first
+	// directory, so that which of the paths that differ the check reads is not
+	// known and Paths is empty. It is filled in by whoever asked for the walk.
+	Unread bool `json:"unread,omitempty"`
 
 	// For Value: the argument, with a list index or field name where the value
 	// is inside one, and the kind of value each side gave it ("absent" when a
@@ -306,8 +315,8 @@ func (w *Walker) compare(a, b node) (*outcome, error) {
 		// Where objects of a module's own type are identified by what they hold
 		// alone, that is where two of them differ. Their calls are walked only
 		// when that says nothing: it is the same, or is not read here.
-		if stored := w.compareStored(a, b); stored != nil {
-			out = stored
+		if described := w.compareDescribed(a, b); described != nil {
+			out = described
 			break
 		}
 		var err error
@@ -600,6 +609,9 @@ func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge stri
 // the argument's name, with where in it the value is; edge says what the
 // argument is.
 func (n *frameDiff) compareLiterals(a, b *dagql.ResultCallLiteral, name, edge string) error {
+	if n.field {
+		return n.compareFieldValues(a, b, name)
+	}
 	if a != nil && b != nil && a.Kind == b.Kind {
 		switch a.Kind {
 		case dagql.ResultCallLiteralKindResultRef:

@@ -322,6 +322,22 @@ defmodule Dagger.Directory do
   end
 
   @doc """
+  Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+
+  The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+  """
+  @spec observed(t()) :: Dagger.ObservedDirectory.t()
+  def observed(%__MODULE__{} = directory) do
+    query_builder =
+      directory.query_builder |> QB.select("observed")
+
+    %Dagger.ObservedDirectory{
+      query_builder: query_builder,
+      client: directory.client
+    }
+  end
+
+  @doc """
   Searches for content matching the given regular expression or literal string.
 
   Uses Rust regex syntax; escape literal ., [, ], {, }, | with backslashes.
@@ -406,10 +422,13 @@ defmodule Dagger.Directory do
   @doc """
   Force evaluation in the engine.
   """
-  @spec sync(t()) :: {:ok, Dagger.Directory.t()} | {:error, term()}
-  def sync(%__MODULE__{} = directory) do
+  @spec sync(t(), [{:key_by_content, boolean() | nil}]) ::
+          {:ok, Dagger.Directory.t()} | {:error, term()}
+  def sync(%__MODULE__{} = directory, optional_args \\ []) do
     query_builder =
-      directory.query_builder |> QB.select("sync")
+      directory.query_builder
+      |> QB.select("sync")
+      |> QB.maybe_put_arg("keyByContent", optional_args[:key_by_content])
 
     with {:ok, id} <- Client.execute(directory.client, query_builder) do
       {:ok,

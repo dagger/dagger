@@ -45,7 +45,7 @@ func TestAWorkspaceThatAReceiverHoldsIsCollectedByWhatItReads(t *testing.T) {
 			fields[fmt.Sprintf("ws%d", i)] = encoded
 		}
 		content := NewCollectedContent(new(dagql.HeldDigests))
-		content.moduleDigests[mod.Self()] = static
+		content.moduleDigests[mod.Self()] = scopedModule{digest: static}
 		if places {
 			content.held = &heldObjects{}
 		}

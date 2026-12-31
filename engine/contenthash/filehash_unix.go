@@ -44,3 +44,18 @@ func setUnixOpt(path string, fi os.FileInfo, stat *fstypes.Stat) error {
 	}
 	return nil
 }
+
+// pathHasCountedXattr reports whether the entry at path has an extended
+// attribute the digest of its header counts.
+func pathHasCountedXattr(path string) (bool, error) {
+	attrs, err := sysx.LListxattr(path)
+	if err != nil {
+		return false, err
+	}
+	for _, attr := range attrs {
+		if xattrCounted(attr) {
+			return true, nil
+		}
+	}
+	return false, nil
+}

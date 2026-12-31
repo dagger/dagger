@@ -490,6 +490,7 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"beforeStateBytes", report.Before.StateBytes,
 		"beforeUsageBytes", report.Before.UsageBytes,
 		"beforeUsageChainBytes", report.Before.UsageChainBytes,
+		"beforeObservedBytes", report.Before.ObservedBytes,
 		"beforeExternalBytes", report.Before.ExternalBytes,
 		"afterPruneEstimatedBytes", report.AfterPrune.EstimatedBytes,
 		"afterPruneResults", report.AfterPrune.ResultCount,
@@ -503,6 +504,7 @@ func metadataPruneLog(ctx context.Context, report CacheMetadataPruneReport, err 
 		"afterPruneStateBytes", report.AfterPrune.StateBytes,
 		"afterPruneUsageBytes", report.AfterPrune.UsageBytes,
 		"afterPruneUsageChainBytes", report.AfterPrune.UsageChainBytes,
+		"afterPruneObservedBytes", report.AfterPrune.ObservedBytes,
 		"afterPruneExternalBytes", report.AfterPrune.ExternalBytes,
 		"candidateCount", report.CandidateCount,
 		"removableBytes", report.RemovableBytes,
@@ -926,7 +928,7 @@ func (c *Cache) snapshotPruneStateLocked(
 			// The usage maps' bytes are exact, so the entry's credit holds them
 			// whether or not this snapshot charged it.
 			charge += res.usageMapsBytes()
-			direct := directResultBytes + charge + res.payloadBytes.Load() + res.paidFrameBytes()
+			direct := directResultBytes + charge + res.payloadBytes.Load() + res.paidFrameBytes() + c.paidObservedBytesLocked(res)
 			snapshotResult.directResultBytes = direct
 			snapshotResult.entry.SizeBytes = direct
 		} else {

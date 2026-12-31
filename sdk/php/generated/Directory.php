@@ -25,11 +25,25 @@ class Directory extends Client\AbstractObject implements Client\IdAble, Exportab
     /**
      * Force evaluation in the engine.
      */
-    public function sync(): Directory
+    public function sync(?bool $keyByContent = null): Directory
     {
         $leafQueryBuilder = new \Dagger\Client\QueryBuilder('sync');
+        if (null !== $keyByContent) {
+        $leafQueryBuilder->setArgument('keyByContent', $keyByContent);
+        }
         $id = $this->queryLeaf($leafQueryBuilder, 'sync');
         return $this->client->loadObjectFromId(\Dagger\Directory::class, new \Dagger\Id((string)$id), 'Directory');
+    }
+
+    /**
+     * Returns this directory as one that can only be mounted (Container.withMountedObservedDirectory), so that the engine can record what is read of it.
+     *
+     * The result of an exec that mounts it also serves the same exec over another directory, if everything the exec read is the same there.
+     */
+    public function observed(): ObservedDirectory
+    {
+        $innerQueryBuilder = new \Dagger\Client\QueryBuilder('observed');
+        return new \Dagger\ObservedDirectory($this->client, $this->queryBuilderChain->chain($innerQueryBuilder));
     }
 
     /**

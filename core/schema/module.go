@@ -57,6 +57,9 @@ func typeDefNamingView(ctx context.Context) call.View {
 
 var _ SchemaResolvers = &moduleSchema{}
 
+// batchArgVersion is the first version with @batch arguments.
+const batchArgVersion = "v1.0.2"
+
 var moduleDirectives = []dagql.DirectiveSpec{
 	{
 		Name:        "collection",
@@ -169,6 +172,17 @@ var moduleDirectives = []dagql.DirectiveSpec{
 		Locations: []dagql.DirectiveLocation{
 			dagql.DirectiveLocationArgumentDefinition,
 		},
+	},
+	{
+		Name: "batch",
+		Description: dagql.FormatDescription(
+			`Marks a check's argument that takes an enclosing collection only so that the checks of its items can share work, such as one build of all of them.`,
+			`The argument is left out of what identifies the check's run, so the check's result must not depend on which items the collection holds.`),
+		Args: dagql.NewInputSpecs(),
+		Locations: []dagql.DirectiveLocation{
+			dagql.DirectiveLocationArgumentDefinition,
+		},
+		ViewFilter: AfterVersion(batchArgVersion),
 	},
 	{
 		Name:        "check",
@@ -572,6 +586,11 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 				dagql.Arg("ignore").Doc(`Patterns to ignore when loading the contextual argument value.`),
 				dagql.Arg("sourceMap").Doc(`The source map for the argument definition.`),
 				dagql.Arg("deprecated").Doc(`If deprecated, the reason or migration path.`),
+				// Named so that batch comes after it, which keeps the position
+				// of each argument for SDKs that pass them by position.
+				dagql.Arg("defaultAddress"),
+				dagql.Arg("batch").View(AfterVersion(batchArgVersion)).
+					Doc(`Marks a check's required argument of an enclosing collection as one the check takes only to share work with its other items. It is left out of what identifies the check's run, so the result must not depend on which items it holds.`),
 			),
 
 		dagql.Func("withCachePolicy", s.functionWithCachePolicy).FollowsFromInputs().
@@ -609,6 +628,10 @@ func (s *moduleSchema) Install(dag *dagql.Server) {
 		dagql.Func("typeDef", s.functionArgTypeDef).
 			DoNotCache("simple field selection").
 			Doc(`The type of the argument.`),
+		dagql.Func("batch", s.functionArgBatch).
+			View(AfterVersion(batchArgVersion)).
+			DoNotCache("simple field selection").
+			Doc(`Whether the argument is left out of what identifies a check's run, which takes it only to share work.`),
 	}.Install(dag)
 
 	dagql.Fields[*core.FunctionCallArgValue]{}.Install(dag)
@@ -840,6 +863,7 @@ func (s *moduleSchema) functionArg(ctx context.Context, _ *core.Query, args stru
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	Batch          bool `default:"false"`
 }) (*core.FunctionArg, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -856,6 +880,7 @@ func (s *moduleSchema) functionArg(ctx context.Context, _ *core.Query, args stru
 		}
 	}
 	arg := core.NamerFromContext(ctx).NewFunctionArg(args.Name, typeDef, args.Description, args.DefaultValue, args.DefaultPath, args.DefaultAddress, args.Ignore, args.Deprecated)
+	arg.Batch = args.Batch
 	sourceMap, err := s.loadSourceMapResult(ctx, args.SourceMap)
 	if err != nil {
 		return nil, err
@@ -876,6 +901,7 @@ func (s *moduleSchema) internalFunctionArg(ctx context.Context, _ *core.Query, a
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	Batch          bool `default:"false"`
 }) (*core.FunctionArg, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -901,6 +927,7 @@ func (s *moduleSchema) internalFunctionArg(ctx context.Context, _ *core.Query, a
 		Ignore:         args.Ignore,
 		Deprecated:     args.Deprecated,
 		OriginalName:   args.Name,
+		Batch:          args.Batch,
 	}
 	sourceMap, err := s.loadSourceMapResult(ctx, args.SourceMap)
 	if err != nil {
@@ -1780,6 +1807,9 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 	Ignore         []string  `default:"[]"`
 	SourceMap      dagql.Optional[core.SourceMapID]
 	Deprecated     *string
+	// Unset unless the caller sets it, so no client sends it to an engine
+	// without it.
+	Batch dagql.Optional[dagql.Boolean]
 }) (*core.Function, error) {
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -1864,11 +1894,16 @@ func (s *moduleSchema) functionWithArg(ctx context.Context, fn *core.Function, a
 			{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(args.Ignore...))},
 			{Name: "sourceMap", Value: optID(sourceMap)},
 			{Name: "deprecated", Value: optString(args.Deprecated)},
+			{Name: "batch", Value: dagql.Boolean(args.Batch.Valid && args.Batch.Value.Bool())},
 		},
 	}); err != nil {
 		return nil, err
 	}
 	return fn.WithArg(arg), nil
+}
+
+func (s *moduleSchema) functionArgBatch(_ context.Context, arg *core.FunctionArg, _ struct{}) (dagql.Boolean, error) {
+	return dagql.Boolean(arg.Batch), nil
 }
 
 func (s *moduleSchema) functionWithArgResult(ctx context.Context, fn *core.Function, args struct {
@@ -2357,6 +2392,10 @@ func (s *moduleSchema) moduleServe(ctx context.Context, modMeta dagql.ObjectResu
 }) (dagql.Nullable[core.Void], error) {
 	void := dagql.Null[core.Void]()
 
+	// What the module does once served is decided by files beside the module
+	// that serves it, which no key of the work counts (markReadsModuleTree).
+	markReadsModuleTree(ctx)
+
 	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return void, err
@@ -2389,6 +2428,8 @@ type serveModuleArgs struct {
 // engine-side instead, leaving one call that is legitimate from a module.
 func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args serveModuleArgs) (dagql.Nullable[core.Void], error) {
 	void := dagql.Null[core.Void]()
+
+	markReadsModuleTree(ctx)
 
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -2475,6 +2516,17 @@ func (s *moduleSchema) serveModule(ctx context.Context, self *core.Query, args s
 	}
 	reportServe(ctx, mod, replayable)
 	return void, nil
+}
+
+// markReadsModuleTree says that the work of the call under ctx reads the tree
+// that its module is loaded from, beside the module's own files: it serves a
+// module of that tree, or reads the module's Git ref, whose tree is the commit's.
+// The module's own files, and so its digest, don't hold what lies beside them,
+// and a record of what the work read of its observed directories says nothing of
+// it (dagql.MarkReadsContext): no record of such a run answers a run at another
+// commit, where what lies beside the module may be other.
+func markReadsModuleTree(ctx context.Context) {
+	dagql.MarkReadsContext(ctx)
 }
 
 // reportServe says what a call of serveModule did, for the plan of the function
@@ -2960,6 +3012,7 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 				defaultPath    string
 				defaultAddress string
 				ignore         []string
+				batch          bool
 				resolvedSpec   dagql.InputSpec
 			)
 			if fieldSpec, ok := queryObjType.FieldSpec(introspectionField.Name, dag.View); ok {
@@ -2967,6 +3020,8 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 					resolvedSpec = argSpec
 					for _, directive := range argSpec.Directives {
 						switch directive.Name {
+						case "batch":
+							batch = true
 						case "defaultPath":
 							if arg := directive.Arguments.ForName("path"); arg != nil && arg.Value != nil {
 								defaultPath = arg.Value.Raw
@@ -3003,6 +3058,7 @@ func currentQueryTypeDef(ctx context.Context, dag *dagql.Server) (dagql.ObjectRe
 					{Name: "defaultAddress", Value: dagql.String(defaultAddress)},
 					{Name: "ignore", Value: dagql.ArrayInput[dagql.String](dagql.NewStringArray(ignore...))},
 					{Name: "deprecated", Value: core.OptString(introspectionArg.DeprecationReason)},
+					{Name: "batch", Value: dagql.Boolean(batch)},
 				},
 			}); err != nil {
 				return dagql.ObjectResult[*core.TypeDef]{}, err
@@ -3244,6 +3300,12 @@ func (s *moduleSchema) currentModuleGitRef(
 	_ *core.CurrentModule,
 	args currentModuleNamingArgs,
 ) (inst dagql.Nullable[dagql.ObjectResult[*core.GitRef]], _ error) {
+	// The ref's tree is the whole repository at the commit, which is more than
+	// the module's own files (markReadsModuleTree). A later call that the cache
+	// answers with this ref doesn't run this resolver, so the ref says it too.
+	markReadsModuleTree(ctx)
+	dagql.MarkResultReadsContext(ctx)
+
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, fmt.Errorf("failed to get dag server: %w", err)
@@ -3665,39 +3727,9 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if !parentMod.Self().Source.Valid {
 		return inst, fmt.Errorf("failed to get source implementation digest for module: no module source available")
 	}
-	src := parentMod.Self().Source.Value.Self()
-	// What no revision decides, then the revision: StaticImplementationDigest
-	// keys the module without the second.
-	implementationInputs, err := parentMod.Self().ImplementationInputs(ctx)
+	scope, err := parentMod.Self().ImplementationScope(ctx)
 	if err != nil {
 		return inst, err
-	}
-	scopedDigestInputs := append([]string{"Module._implementationScoped"}, implementationInputs...)
-	// A git module's code can serve modules beside it in its repository, which
-	// its own files do not cover; its commit covers the whole tree.
-	var changedWorkspace *core.Workspace
-	if src.Kind == core.ModuleSourceKindGit && src.Git != nil {
-		scopedDigestInputs = append(scopedDigestInputs, "gitCommit:"+src.Git.Commit)
-		// Loaded through a workspace, it serves from the workspace's tree, which
-		// can carry edits or mounts on top of the commit; the workspace's
-		// content identity covers them. Any overlay counts as an edit, even one
-		// that changes nothing; a workspace without one keeps the commit's key.
-		if ws := src.Workspace.Self(); ws != nil {
-			_, edited := ws.OverlayChanges()
-			if _, mounted := ws.MountsDir(); edited || mounted {
-				changedWorkspace = ws
-			}
-		}
-	}
-	// A module served from a git workspace module's tree resolves contextual
-	// git to that module's repository, at a commit its own files do not cover.
-	if src.Kind == core.ModuleSourceKindDir && src.DirSrc != nil {
-		if repo := src.DirSrc.OriginGit.Self(); repo != nil && repo.Remote != nil && repo.Remote.Head != nil {
-			scopedDigestInputs = append(scopedDigestInputs, "originGitCommit:"+repo.Remote.Head.SHA)
-		}
-	}
-	if origin := parentMod.Self().OriginInput(); origin != "" {
-		scopedDigestInputs = append(scopedDigestInputs, origin)
 	}
 	dag, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3708,14 +3740,6 @@ func (s *moduleSchema) moduleImplementationScoped(
 		return inst, err
 	}
 	return inst.WithDigestOver(ctx, func(digests dagql.InputDigests) (digest.Digest, error) {
-		identity, ok, err := changedWorkspace.ContentIdentity(ctx, digests)
-		if err != nil {
-			return "", fmt.Errorf("failed to get git module workspace identity: %w", err)
-		}
-		inputs := slices.Clone(scopedDigestInputs)
-		if ok {
-			inputs = append(inputs, "workspace:"+identity.String())
-		}
-		return hashutil.HashStrings(inputs...), nil
+		return scope.Digest(ctx, digests, true)
 	}, call.ExtraDigestLabelLookupOnly)
 }

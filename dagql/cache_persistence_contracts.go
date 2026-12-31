@@ -3,6 +3,8 @@ package dagql
 import (
 	"fmt"
 
+	"github.com/opencontainers/go-digest"
+
 	persistdb "github.com/dagger/dagger/dagql/persistdb"
 )
 
@@ -53,6 +55,8 @@ type persistResultSnapshot struct {
 	row                   persistdb.MirrorResult
 	resultDeps            []persistdb.MirrorResultDep
 	outputEqClasses       []persistdb.MirrorResultOutputEqClass
+	observed              *persistdb.MirrorResultObserved
+	observedLists         []persistdb.MirrorObservedList
 	edge                  *persistdb.MirrorPersistedEdge
 	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
 	write                 persistEntryWrites
@@ -78,6 +82,7 @@ const (
 	persistWriteRecord
 	persistWriteDeps
 	persistWriteClasses
+	persistWriteObserved
 	persistWriteEdge
 )
 
@@ -109,15 +114,19 @@ type persistStateSnapshot struct {
 	// readTerms, readPlans and readSlots are the read index a save writes
 	// (assembleReads), and what the database holds of it that the store no
 	// longer keeps.
-	readTerms             []persistReadTermSnapshot
-	readPlans             []persistdb.MirrorReadPlan
-	readSlots             []persistdb.MirrorReadPlanSlot
-	goneReadTerms         []int64
-	goneReadPlans         []string
-	goneReadSlots         []persistReadSlotKey
-	goneResults           []int64
-	goneTerms             []int64
-	goneClasses           []int64
+	readTerms     []persistReadTermSnapshot
+	readPlans     []persistdb.MirrorReadPlan
+	readSlots     []persistdb.MirrorReadPlanSlot
+	goneReadTerms []int64
+	goneReadPlans []string
+	goneReadSlots []persistReadSlotKey
+	goneResults   []int64
+	goneTerms     []int64
+	goneClasses   []int64
+	// goneObservedLists are the lists the cache dropped
+	// (Cache.observedListsDropped), which go before the save writes the lists
+	// its records name.
+	goneObservedLists     map[digest.Digest]uint64
 	snapshotContentLinks  []persistdb.MirrorSnapshotContentLink
 	snapshotContentHashes []persistdb.MirrorSnapshotContentHash
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex

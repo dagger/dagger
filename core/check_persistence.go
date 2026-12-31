@@ -19,6 +19,7 @@ type persistedCheck struct {
 	Unaddressed     uint64                `json:"unaddressed,omitempty"`
 	Receiver        uint64                `json:"receiver,omitempty"`
 	Workspace       uint64                `json:"workspace,omitempty"`
+	Module          uint64                `json:"module,omitempty"`
 	Function        string                `json:"function,omitempty"`
 	Address         string                `json:"address,omitempty"`
 	CollectionItem  bool                  `json:"collectionItem,omitempty"`
@@ -47,6 +48,7 @@ var persistedCheckVisitor = persistedStructVisitor("", func(p *persistedCheck, w
 		{"unaddressed", &p.Unaddressed},
 		{"receiver", &p.Receiver},
 		{"workspace", &p.Workspace},
+		{"module", &p.Module},
 		{"error", &p.Error},
 	} {
 		if err := w.child(ref.field, ref.id); err != nil {
@@ -101,6 +103,11 @@ func (c *Check) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncod
 	}
 	if c.Workspace.Self() != nil {
 		if payload.Workspace, err = encodePersistedObjectRef(enc, c.Workspace, "check workspace"); err != nil {
+			return dagql.PersistedObjectEncoding{}, err
+		}
+	}
+	if c.Module.Self() != nil {
+		if payload.Module, err = encodePersistedObjectRef(enc, c.Module, "check module"); err != nil {
 			return dagql.PersistedObjectEncoding{}, err
 		}
 	}
@@ -282,6 +289,9 @@ func (*Check) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecod
 		return nil, err
 	}
 	if c.Workspace, err = loadPersistedObjectResultByResultID[*Workspace](ctx, dec, payload.Workspace, "check workspace"); err != nil {
+		return nil, err
+	}
+	if c.Module, err = loadPersistedObjectResultByResultID[*Module](ctx, dec, payload.Module, "check module"); err != nil {
 		return nil, err
 	}
 	if payload.Report != 0 {

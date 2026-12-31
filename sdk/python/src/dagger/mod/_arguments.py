@@ -30,6 +30,22 @@ class Name:
 
 
 @dataclasses.dataclass(slots=True, frozen=True)
+class Batch:
+    """Take an enclosing collection only so that its items' checks share work.
+
+    Only applies to a check's required argument of a collection type. The
+    argument is left out of what identifies the check's run, so the check's
+    result must not depend on which items the collection holds.
+
+    Example usage::
+
+        @function
+        @check
+        def verify(self, packages: Annotated[Packages, Batch()]) -> None: ...
+    """
+
+
+@dataclasses.dataclass(slots=True, frozen=True)
 class DefaultAddress:
     """If the argument is omitted, load it from the given container address.
 
@@ -140,6 +156,7 @@ class Parameter:
     default_address: str | None = None
     default_value: dagger.JSON | None = None
     deprecated: str | None = None
+    batch: bool = False
 
     conv: dataclasses.InitVar[JsonConverter]
 

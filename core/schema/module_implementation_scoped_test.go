@@ -136,7 +136,14 @@ func TestModuleImplementationScopedKeysGitModulesOnTheirCommit(t *testing.T) {
 	t.Cleanup(func() { _ = cache.ReleaseSession(context.Background(), session) })
 	ctx = engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: session, SessionID: session})
 
-	scopedDigest := func(name string, src *core.ModuleSource) (scoped, source digest.Digest) {
+	// scopedDigests are the digests of one module: its scoped module, its source's
+	// implementation, and its scope without the revision (static), and whether the
+	// scope names a revision (atRevision).
+	type scopedDigests struct {
+		scoped, source, static digest.Digest
+		atRevision             bool
+	}
+	scopedDigest := func(name string, src *core.ModuleSource) (digests scopedDigests) {
 		t.Helper()
 		dir := &core.Directory{}
 		dirRes, err := dagql.NewObjectResultForCall(dir, dag, implementationScopedTestSyntheticCall(name+"-dir", dir))
@@ -158,11 +165,19 @@ func TestModuleImplementationScopedKeysGitModulesOnTheirCommit(t *testing.T) {
 		require.NoError(t, err)
 		scopedRes, err := core.ImplementationScopedModule(ctx, attached.(dagql.ObjectResult[*core.Module]))
 		require.NoError(t, err)
-		scoped, err = scopedRes.ContentPreferredDigest(ctx)
+		digests.scoped, err = scopedRes.ContentPreferredDigest(ctx)
 		require.NoError(t, err)
-		source, err = src.SourceImplementationDigest(ctx)
+		digests.source, err = src.SourceImplementationDigest(ctx)
 		require.NoError(t, err)
-		return scoped, source
+		scope, err := mod.ImplementationScope(ctx)
+		require.NoError(t, err)
+		digests.static, err = scope.Digest(ctx, new(dagql.HeldDigests), false)
+		require.NoError(t, err)
+		revised, err := scope.Digest(ctx, new(dagql.HeldDigests), true)
+		require.NoError(t, err)
+		require.Equal(t, digests.scoped, revised, "the digest of the scope is the module's")
+		digests.atRevision = scope.AtRevision()
+		return digests
 	}
 	gitAt := func(commit string) *core.ModuleSource {
 		return &core.ModuleSource{
@@ -171,24 +186,33 @@ func TestModuleImplementationScopedKeysGitModulesOnTheirCommit(t *testing.T) {
 		}
 	}
 
-	first, firstSource := scopedDigest("git-first", gitAt("1111111111111111111111111111111111111111"))
-	again, _ := scopedDigest("git-first-again", gitAt("1111111111111111111111111111111111111111"))
-	second, secondSource := scopedDigest("git-second", gitAt("2222222222222222222222222222222222222222"))
-	require.Equal(t, firstSource, secondSource, "the two commits hold the same module files")
-	require.Equal(t, first, again)
-	require.NotEqual(t, first, second)
+	first := scopedDigest("git-first", gitAt("1111111111111111111111111111111111111111"))
+	again := scopedDigest("git-first-again", gitAt("1111111111111111111111111111111111111111"))
+	second := scopedDigest("git-second", gitAt("2222222222222222222222222222222222222222"))
+	require.Equal(t, first.source, second.source, "the two commits hold the same module files")
+	require.Equal(t, first.scoped, again.scoped)
+	require.NotEqual(t, first.scoped, second.scoped)
+	require.True(t, first.atRevision)
 
-	dir, dirSource := scopedDigest("dir", &core.ModuleSource{Kind: core.ModuleSourceKindDir})
-	require.Equal(t, hashutil.HashStrings("Module._implementationScoped", dirSource.String()), dir)
+	dir := scopedDigest("dir", &core.ModuleSource{Kind: core.ModuleSourceKindDir})
+	require.Equal(t, hashutil.HashStrings("Module._implementationScoped", dir.source.String()), dir.scoped)
+	require.False(t, dir.atRevision, "a module loaded from a directory has no commit")
+
+	// Without the commit, the module of one source is one at any two commits, and
+	// is the module loaded from a directory, which a record of a run at a commit
+	// is found by from the listing of the checks a commit affects.
+	require.Equal(t, first.static, second.static)
+	require.Equal(t, dir.scoped, first.static)
+	require.Equal(t, dir.scoped, dir.static)
 
 	dirAt := func(root string) *core.ModuleSource {
 		return &core.ModuleSource{Kind: core.ModuleSourceKindDir, DirSrc: &core.DirModuleSource{OriginRoot: &root}}
 	}
-	fromGit, fromGitSource := scopedDigest("dir-from-git", dirAt("github.com/org/repo"))
-	fromLocal, _ := scopedDigest("dir-from-local", dirAt(""))
-	require.Equal(t, dirSource, fromGitSource, "the origin is not part of the module's files")
-	require.NotEqual(t, dir, fromGit)
-	require.NotEqual(t, fromGit, fromLocal)
+	fromGit := scopedDigest("dir-from-git", dirAt("github.com/org/repo"))
+	fromLocal := scopedDigest("dir-from-local", dirAt(""))
+	require.Equal(t, dir.source, fromGit.source, "the origin is not part of the module's files")
+	require.NotEqual(t, dir.scoped, fromGit.scoped)
+	require.NotEqual(t, fromGit.scoped, fromLocal.scoped)
 }
 
 // The versions of a Dang module come from a dang.toml that need not be in its

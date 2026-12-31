@@ -114,6 +114,16 @@ type MirrorResultDep struct {
 	DepResultID    int64
 }
 
+type MirrorResultObserved struct {
+	ResultID int64
+	Record   []byte
+}
+
+type MirrorObservedList struct {
+	Digest string
+	Paths  []byte
+}
+
 type MirrorPersistedEdge struct {
 	ResultID          int64
 	CreatedAtUnixNano int64
@@ -167,6 +177,8 @@ const (
 	mirrorInsertReadTermInput
 	mirrorInsertResultOutputEqClass
 	mirrorInsertResultDep
+	mirrorInsertResultObserved
+	mirrorInsertObservedList
 	mirrorInsertPersistedEdge
 	mirrorInsertResultSnapshotLink
 	mirrorInsertSnapshotContentLink
@@ -185,6 +197,8 @@ const (
 	mirrorDeleteReadTermInputs
 	mirrorDeleteResultOutputEqClasses
 	mirrorDeleteResultDeps
+	mirrorDeleteResultObserved
+	mirrorDeleteObservedList
 	mirrorDeletePersistedEdge
 	mirrorDeleteResultSnapshotLinks
 	mirrorWrites
@@ -203,6 +217,8 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorInsertReadTermInput:          insertMirrorReadTermInput,
 	mirrorInsertResultOutputEqClass:    insertMirrorResultOutputEqClass,
 	mirrorInsertResultDep:              insertMirrorResultDep,
+	mirrorInsertResultObserved:         insertMirrorResultObserved,
+	mirrorInsertObservedList:           insertMirrorObservedList,
 	mirrorInsertPersistedEdge:          insertMirrorPersistedEdge,
 	mirrorInsertResultSnapshotLink:     insertMirrorResultSnapshotLink,
 	mirrorInsertSnapshotContentLink:    insertMirrorSnapshotContentLink,
@@ -221,6 +237,8 @@ var mirrorWriteSQL = [mirrorWrites]string{
 	mirrorDeleteReadTermInputs:         `DELETE FROM read_term_inputs WHERE read_term_id = ?`,
 	mirrorDeleteResultOutputEqClasses:  `DELETE FROM result_output_eq_classes WHERE result_id = ?`,
 	mirrorDeleteResultDeps:             `DELETE FROM result_deps WHERE parent_result_id = ?`,
+	mirrorDeleteResultObserved:         `DELETE FROM result_observed_records WHERE result_id = ?`,
+	mirrorDeleteObservedList:           `DELETE FROM observed_lists WHERE digest = ?`,
 	mirrorDeletePersistedEdge:          `DELETE FROM persisted_edges WHERE result_id = ?`,
 	mirrorDeleteResultSnapshotLinks:    `DELETE FROM result_snapshot_links WHERE result_id = ?`,
 }
@@ -323,6 +341,10 @@ func (q *Queries) DeleteMirrorResultOutputEqClasses(ctx context.Context, resultI
 
 func (q *Queries) DeleteMirrorResultDeps(ctx context.Context, parentResultID int64) error {
 	return q.execWrite(ctx, mirrorDeleteResultDeps, parentResultID)
+}
+
+func (q *Queries) DeleteMirrorResultObserved(ctx context.Context, resultID int64) error {
+	return q.execWrite(ctx, mirrorDeleteResultObserved, resultID)
 }
 
 func (q *Queries) DeleteMirrorPersistedEdge(ctx context.Context, resultID int64) error {
@@ -489,6 +511,27 @@ func (q *Queries) InsertMirrorResultDep(ctx context.Context, arg MirrorResultDep
 	return q.execWrite(ctx, mirrorInsertResultDep, arg.ParentResultID, arg.DepResultID)
 }
 
+const insertMirrorResultObserved = `
+INSERT INTO result_observed_records (result_id, record) VALUES (?, ?)
+`
+
+func (q *Queries) InsertMirrorResultObserved(ctx context.Context, arg MirrorResultObserved) error {
+	return q.execWrite(ctx, mirrorInsertResultObserved, arg.ResultID, arg.Record)
+}
+
+// A list the database holds already is the one its digest names.
+const insertMirrorObservedList = `
+INSERT OR IGNORE INTO observed_lists (digest, paths) VALUES (?, ?)
+`
+
+func (q *Queries) InsertMirrorObservedList(ctx context.Context, arg MirrorObservedList) error {
+	return q.execWrite(ctx, mirrorInsertObservedList, arg.Digest, arg.Paths)
+}
+
+func (q *Queries) DeleteMirrorObservedList(ctx context.Context, digest string) error {
+	return q.execWrite(ctx, mirrorDeleteObservedList, digest)
+}
+
 const insertMirrorPersistedEdge = `
 INSERT INTO persisted_edges (result_id, created_at_unix_nano, expires_at_unix, unpruneable) VALUES (?, ?, ?, ?)
 `
@@ -619,6 +662,48 @@ func (q *Queries) ListMirrorEqClasses(ctx context.Context) ([]MirrorEqClass, err
 	for rows.Next() {
 		var row MirrorEqClass
 		if err := rows.Scan(&row.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorResultObserved = `
+SELECT result_id, record FROM result_observed_records ORDER BY result_id
+`
+
+func (q *Queries) ListMirrorResultObserved(ctx context.Context) ([]MirrorResultObserved, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorResultObserved)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorResultObserved
+	for rows.Next() {
+		var row MirrorResultObserved
+		if err := rows.Scan(&row.ResultID, &row.Record); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+const listMirrorObservedLists = `
+SELECT digest, paths FROM observed_lists
+`
+
+func (q *Queries) ListMirrorObservedLists(ctx context.Context) ([]MirrorObservedList, error) {
+	rows, err := q.db.QueryContext(ctx, listMirrorObservedLists)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MirrorObservedList
+	for rows.Next() {
+		var row MirrorObservedList
+		if err := rows.Scan(&row.Digest, &row.Paths); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

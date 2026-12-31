@@ -2,14 +2,55 @@ package core
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
 	"gotest.tools/v3/assert"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 )
+
+// A part of a walk is walked as its whole is: each field of the whole but the
+// hash it accumulates is carried into a part, so that a walk that leaves
+// observed directories out, counts a module's code as it says, holds the places
+// it meets or describes what it hashes does the same inside each object it walks.
+func TestCollectedContentPartKeepsTheWalk(t *testing.T) {
+	t.Parallel()
+
+	// A field added to CollectedContent is carried into part, or is left out on
+	// purpose, as the hash and the digest are, and this count says so.
+	assert.Equal(t, reflect.TypeFor[CollectedContent]().NumField(), 9)
+
+	content := NewCollectedContent(new(dagql.HeldDigests))
+	content.held = &heldObjects{}
+	content.leaveOut = func(context.Context, *call.ID) (digest.Digest, error) { return "stand-in", nil }
+	content.describer = &contentDescriber{}
+	content.codeOf = func(context.Context, dagql.ObjectResult[*Module]) (digest.Digest, bool, error) {
+		return "code", true, nil
+	}
+
+	part := content.part()
+	assert.Assert(t, part.digests == content.digests)
+	assert.Assert(t, part.held == content.held)
+	assert.Assert(t, part.describer == content.describer)
+	assert.Assert(t, part.leaveOut != nil, "a part leaves observed directories out too")
+	standIn, err := part.leaveOut(t.Context(), nil)
+	assert.NilError(t, err)
+	assert.Equal(t, standIn, digest.Digest("stand-in"))
+	assert.Assert(t, part.codeOf != nil, "a part counts a module's code as its whole does")
+	code, own, err := part.codeOf(t.Context(), dagql.ObjectResult[*Module]{})
+	assert.NilError(t, err)
+	assert.Assert(t, own)
+	assert.Equal(t, code, digest.Digest("code"))
+	// What one part collects is what the others and the whole have collected.
+	part.objects[collectedObject{typeName: "T"}] = objectContent{digest: "collected"}
+	assert.Equal(t, content.objects[collectedObject{typeName: "T"}].digest, digest.Digest("collected"))
+	part.moduleDigests[nil] = scopedModule{digest: "scoped"}
+	assert.Equal(t, content.moduleDigests[nil].digest, digest.Digest("scoped"))
+}
 
 func TestCollectedContentCollectUnknownAnyResult(t *testing.T) {
 	t.Parallel()
@@ -105,6 +146,31 @@ func TestCollectContentIdentifiesObjects(t *testing.T) {
 	}
 	fields := map[string]any{"subnet": 89}
 	nested := map[string]any{"child": map[string]any{"n": 1}}
+
+	// A type with one field, tags, an optional list of strings.
+	text := newTypeDefAttachedResult(t, ctx, cache, dag, "text", (&TypeDef{}).WithKind(TypeDefKindString))
+	tags := (&TypeDef{}).WithListTypeDef(newTypeDefAttachedResult(t, ctx, cache, dag, "tags-list",
+		&ListTypeDef{ElementTypeDef: text})).WithOptional(true)
+	tagsDef := NewObjectTypeDef("Tagged", "", nil)
+	tagsDef.Fields = append(tagsDef.Fields, newTypeDefDetachedResult(t, dag, "tags-field",
+		NewFieldTypeDef("tags", newTypeDefAttachedResult(t, ctx, cache, dag, "tags-type", tags), "", nil)))
+	tagged := &ModuleObjectType{mod: mod, typeDef: tagsDef}
+
+	// Values that hold nothing are still different values.
+	for name, tc := range map[string]struct {
+		typ  *ModuleObjectType
+		a, b map[string]any
+	}{
+		"a null list and an empty one": {tagged,
+			map[string]any{"tags": nil}, map[string]any{"tags": []any{}}},
+		"a private empty list and an empty object": {typ(mod, "EngineDev"),
+			map[string]any{"state": []any{}}, map[string]any{"state": map[string]any{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Assert(t, digestOf(t, tc.typ, tc.a) != digestOf(t, tc.typ, tc.b))
+			assert.Equal(t, digestOf(t, tc.typ, tc.a), digestOf(t, tc.typ, tc.a))
+		})
+	}
 
 	for name, tc := range map[string]struct {
 		a, b       *ModuleObjectType

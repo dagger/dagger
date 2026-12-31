@@ -206,10 +206,22 @@ func (c *Cache) maybeResetEgraphLocked() {
 	c.resultsByID = nil
 	c.lackingParts = nil
 	c.awaitingFiles = nil
-	// persistedEdgesByResult is not released here, so it keeps its count: the
-	// edges of the results that left are deleted from it, and the map still
-	// holds the tables it grew to.
-	c.graphSlack = graphMapSlack{persistedEdgesByResult: c.graphSlack.persistedEdgesByResult}
+	c.observedByResult = nil
+	c.observedByKey = nil
+	for name, list := range c.observedLists {
+		if list.captured.Load() {
+			c.dropObservedListLocked(name)
+		}
+	}
+	c.observedLists = nil
+	c.observedBytes = 0
+	// persistedEdgesByResult and observedListsDropped are not released here, so
+	// they keep their counts: the keys of what left are deleted from them, and
+	// each map still holds the tables it grew to.
+	c.graphSlack = graphMapSlack{
+		persistedEdgesByResult: c.graphSlack.persistedEdgesByResult,
+		observedListsDropped:   c.graphSlack.observedListsDropped,
+	}
 	c.resultPayloadBytes.Store(0)
 	c.resultFrameBytes.Store(0)
 	c.resetChargesLocked()

@@ -12,3 +12,7 @@ import (
 func setUnixOpt(_ string, _ os.FileInfo, _ *fstypes.Stat) error {
 	return nil
 }
+
+func pathHasCountedXattr(_ string) (bool, error) {
+	return false, nil
+}

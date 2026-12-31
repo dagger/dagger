@@ -15,30 +15,41 @@ import (
 // runFunction runs the author function only when a check result is
 // requested. It selects the check's hidden run field, which is cached like
 // the function itself, so an unchanged check is a cache hit. It runs in ctx as
-// it is: Check.sync binds the caller's workspace first.
+// it is: Check.sync binds the caller's workspace and module load first.
 func (c *Check) runFunction(ctx context.Context) error {
-	ctx = dagql.WithResultScope(ctx, c.ResultScope())
-	receiver := c.Receiver.Self()
-	srv, err := dagqlServerForModule(ctx, receiver.Module)
+	ctx, srv, receiver, run, err := c.runSelection(ctx)
 	if err != nil {
 		return err
 	}
+	var result dagql.AnyResult
+	return srv.Select(ctx, receiver, &result, run)
+}
+
+// runSelection is the selection that runs the check's function, with the
+// context and server it is made in, and the receiver to make it on: the check's
+// own, or that receiver bound to the module load that ctx holds (see
+// planningServer).
+func (c *Check) runSelection(ctx context.Context) (context.Context, *dagql.Server, dagql.ObjectResult[*ModuleObject], dagql.Selector, error) {
+	var none dagql.Selector
+	var noReceiver dagql.ObjectResult[*ModuleObject]
+	ctx = dagql.WithResultScope(ctx, c.ResultScope())
+	receiver := c.Receiver.Self()
+	srv, bound, err := planningServer(ctx, c.Receiver)
+	if err != nil {
+		return nil, nil, noReceiver, none, err
+	}
 	if _, ok := receiver.TypeDef.FunctionByName(c.Function); !ok {
-		return fmt.Errorf("check function %q is missing", c.Function)
+		return nil, nil, noReceiver, none, fmt.Errorf("check function %q is missing", c.Function)
 	}
 	args := make([]dagql.NamedInput, 0, len(c.Inputs))
 	for _, input := range c.Inputs {
 		value, ok := input.Value.(dagql.Input)
 		if !ok {
-			return fmt.Errorf("check %q argument %q is %T, not an input", c.Function, input.Name, input.Value)
+			return nil, nil, noReceiver, none, fmt.Errorf("check %q argument %q is %T, not an input", c.Function, input.Name, input.Value)
 		}
 		args = append(args, dagql.NamedInput{Name: input.Name, Value: value})
 	}
-	var result dagql.AnyResult
-	return srv.Select(ctx, c.Receiver, &result, dagql.Selector{
-		Field: checkRunFieldName(c.Function),
-		Args:  args,
-	})
+	return ctx, srv, bound, dagql.Selector{Field: checkRunFieldName(c.Function), Args: args}, nil
 }
 
 // FunctionBodyFields are the fields of mod's API that run fn's body as it is
@@ -108,6 +119,14 @@ func (c *Check) AttachDependencyResults(ctx context.Context, _ dagql.AnyResult, 
 			return nil, err
 		}
 		c.Workspace = result.(dagql.ObjectResult[*Workspace])
+		owned = append(owned, result)
+	}
+	if c.Module.Self() != nil {
+		result, err := attach(c.Module)
+		if err != nil {
+			return nil, err
+		}
+		c.Module = result.(dagql.ObjectResult[*Module])
 		owned = append(owned, result)
 	}
 	if c.Report.Valid {

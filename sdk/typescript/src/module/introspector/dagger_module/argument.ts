@@ -28,6 +28,7 @@ export class DaggerArgument extends Locatable {
   public defaultPath?: string
   public defaultAddress?: string
   public ignore?: string[]
+  public batch?: boolean
   public defaultValue?: any
 
   private symbol: ts.Symbol
@@ -67,6 +68,7 @@ export class DaggerArgument extends Locatable {
 
     if (decoratorArguments) {
       this.ignore = decoratorArguments.ignore
+      this.batch = decoratorArguments.batch
       this.defaultPath = decoratorArguments.defaultPath
       this.defaultAddress = decoratorArguments.defaultAddress
 
@@ -164,6 +166,7 @@ export class DaggerArgument extends Locatable {
       defaultPath: this.defaultPath,
       defaultAddress: this.defaultAddress,
       ignore: this.ignore,
+      batch: this.batch,
     }
   }
 }

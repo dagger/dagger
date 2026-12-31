@@ -103,6 +103,7 @@ type keptEntry struct {
 	recordInputs uint64
 	deps         uint64
 	classes      uint64
+	observed     uint64
 	edge         uint64
 	recordWrites uint32
 }
@@ -287,6 +288,7 @@ func keptFromImportedRows(
 	termInputRows []persistdb.MirrorTermInput,
 	resultOutputEqClassRows []persistdb.MirrorResultOutputEqClass,
 	persistedEdgeRows []persistdb.MirrorPersistedEdge,
+	resultObservedRows []persistdb.MirrorResultObserved,
 	resultDepRows []persistdb.MirrorResultDep,
 	resultSnapshotRows []persistdb.MirrorResultSnapshotLink,
 	readPlanRows []persistdb.MirrorReadPlan,
@@ -298,7 +300,7 @@ func keptFromImportedRows(
 	var kept persistKept
 	kept.entries = make([]keptEntry, len(resultRows))
 	type entryPrints struct {
-		deps, classes, edge, links rowsPrint
+		deps, classes, observed, edge, links rowsPrint
 	}
 	prints := make([]entryPrints, len(resultRows))
 	// at returns the prints of the entry numbered id, or nil when resultRows
@@ -333,6 +335,11 @@ func keptFromImportedRows(
 			p.classes.add(rowPrint(seed, row))
 		}
 	}
+	for _, row := range resultObservedRows {
+		if p := at(row.ResultID); p != nil {
+			p.observed.add(rowPrint(seed, string(row.Record)))
+		}
+	}
 	for _, row := range persistedEdgeRows {
 		if p := at(row.ResultID); p != nil {
 			p.edge.add(rowPrint(seed, row))
@@ -351,17 +358,27 @@ func keptFromImportedRows(
 		e.recordWrites = resultRows[i].recordWrites
 		e.deps = p.deps.value(seed)
 		e.classes = p.classes.value(seed)
+		e.observed = p.observed.value(seed)
 		e.edge = p.edge.value(seed)
 	}
 
-	kept.terms = make([]keptUnit, len(termRows))
+	kept.terms = keptTermsFromImportedRows(seed, termRows, termInputRows)
+	kept.classes = keptClassesFromImportedRows(seed, eqClassRows, eqClassDigestRows)
+	keptReadsFromImportedRows(seed, &kept, readPlanRows, readPlans, readSlotRows, readTermRows, readTermInputRows)
+	return kept
+}
+
+// keptTermsFromImportedRows is the fingerprint of each term's row and inputs as
+// the database holds them, sorted by number.
+func keptTermsFromImportedRows(seed maphash.Seed, termRows []persistdb.MirrorTerm, termInputRows []persistdb.MirrorTermInput) []keptUnit {
+	terms := make([]keptUnit, len(termRows))
 	termInputs := make([]rowsPrint, len(termRows))
 	for i, row := range termRows {
-		kept.terms[i].id = uint64(row.ID)
+		terms[i].id = uint64(row.ID)
 	}
-	slices.SortFunc(kept.terms, func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) })
+	slices.SortFunc(terms, func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) })
 	termAt := func(id int64) int {
-		i, found := slices.BinarySearchFunc(kept.terms, uint64(id), func(u keptUnit, id uint64) int { return cmp.Compare(u.id, id) })
+		i, found := slices.BinarySearchFunc(terms, uint64(id), func(u keptUnit, id uint64) int { return cmp.Compare(u.id, id) })
 		if !found {
 			return -1
 		}
@@ -374,24 +391,28 @@ func keptFromImportedRows(
 	}
 	for _, row := range termRows {
 		i := termAt(row.ID)
-		kept.terms[i].fp = termPrint(seed, keptTermRow{SelfDigest: row.SelfDigest, OutputEqClassID: row.OutputEqClassID, CanDiffer: row.CanDiffer}, termInputs[i])
+		terms[i].fp = termPrint(seed, keptTermRow{SelfDigest: row.SelfDigest, OutputEqClassID: row.OutputEqClassID, CanDiffer: row.CanDiffer}, termInputs[i])
 	}
+	return terms
+}
 
-	kept.classes = make([]keptUnit, len(eqClassRows))
+// keptClassesFromImportedRows is the fingerprint of each class's digests as
+// the database holds them, sorted by number.
+func keptClassesFromImportedRows(seed maphash.Seed, eqClassRows []persistdb.MirrorEqClass, eqClassDigestRows []persistdb.MirrorEqClassDigest) []keptUnit {
+	classes := make([]keptUnit, len(eqClassRows))
 	classDigests := make([]rowsPrint, len(eqClassRows))
 	for i, row := range eqClassRows {
-		kept.classes[i].id = uint64(row.ID)
+		classes[i].id = uint64(row.ID)
 	}
-	slices.SortFunc(kept.classes, func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) })
+	slices.SortFunc(classes, func(a, b keptUnit) int { return cmp.Compare(a.id, b.id) })
 	for _, row := range eqClassDigestRows {
-		i, found := slices.BinarySearchFunc(kept.classes, uint64(row.EqClassID), func(u keptUnit, id uint64) int { return cmp.Compare(u.id, id) })
+		i, found := slices.BinarySearchFunc(classes, uint64(row.EqClassID), func(u keptUnit, id uint64) int { return cmp.Compare(u.id, id) })
 		if found {
 			classDigests[i].add(rowPrint(seed, row))
 		}
 	}
-	for i := range kept.classes {
-		kept.classes[i].fp = classDigests[i].value(seed)
+	for i := range classes {
+		classes[i].fp = classDigests[i].value(seed)
 	}
-	keptReadsFromImportedRows(seed, &kept, readPlanRows, readPlans, readSlotRows, readTermRows, readTermInputRows)
-	return kept
+	return classes
 }

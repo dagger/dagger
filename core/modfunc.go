@@ -920,6 +920,15 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	// The kind of source the module reads its context from keys every call of
+	// it: a function reads that context through its own contextual arguments
+	// and through the functions it calls (see contextKindInput).
+	if kind := contextKind(fn.mod.Self()); kind != "" {
+		if err := req.SetImplicitInput(ctx, contextKindInput, dagql.NewString(kind)); err != nil {
+			return err
+		}
+	}
+
 	return setDeclaredClientsInputs(ctx, fn.mod.Self(), req)
 }
 
@@ -1290,6 +1299,12 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}
 	fnCall.runUnder(ctx)
 
+	ctx, observation, err := observeFunctionCall(ctx, curCall, fnCall)
+	if err != nil {
+		return nil, err
+	}
+	defer observation.release()
+
 	// hide all this internal plumbing making up the call
 	hideCtx := dagql.WithSkip(ctx)
 
@@ -1344,6 +1359,8 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 	}
 
 	declineOwnerSecretReuse(ctx, fnCall, returnValue)
+	observation.record(ctx)
+
 	return returnValue, nil
 }
 
@@ -1695,6 +1712,9 @@ func (fn *ModuleFunction) loadContextualArg(
 	if arg.DefaultPath == "" {
 		return nil, fmt.Errorf("argument %q is not a contextual argument", arg.OriginalName)
 	}
+	// A call made by the work of a check reads the module's context here, which
+	// the check's key does not hold.
+	dagql.MarkReadsContext(ctx)
 
 	switch arg.TypeDef.Self().AsObject.Value.Self().Name {
 	case "Directory":
