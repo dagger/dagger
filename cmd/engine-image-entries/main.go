@@ -220,9 +220,11 @@ func run(ctx context.Context, sdks []string, sdkDigests string, seeds, entrypoin
 // queryFunc runs a query with its variables in a session, into data.
 type queryFunc = func(query string, vars map[string]any, data any) error
 
-// session opens a session of the engine: its queries, and what closes it.
+// session opens a session of the engine: its queries, and what closes it. It
+// writes no progress, which nobody reads: a query that fails says why in its
+// error, and the engine has its own log.
 func session(ctx context.Context) (queryFunc, func() error, error) {
-	client, err := dagger.Connect(ctx, dagger.WithLogOutput(os.Stderr))
+	client, err := dagger.Connect(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
