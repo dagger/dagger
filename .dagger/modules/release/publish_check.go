@@ -2130,15 +2130,21 @@ check_platform_counts() {
 		return fmt.Errorf("check engine registry manifests: %w", err)
 	}
 
-	engineBinaries := craneCtr.
+	// crane writes an image's newest layers first, so GNU tar has the engine,
+	// which is in the last ones, long before the export would end. It stops at
+	// the first match, and crane then stops pulling the layers below.
+	engineBinaries := publishCheckTools("crane", "gnutar").
+		WithServiceBinding(publishCheckRegistryHost, env.registrySvc).
+		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
+		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-export-password-"+randomID(), publishCheckRegistryPass)).
+		WithEnvVariable("RELEASE_TAG", env.releaseTag).
 		WithExec([]string{"sh", "-ec", `
 set -eu
 	crane auth login registry.localhost:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
 	mkdir -p /tmp/engine-binaries
 	engine_binary() {
-		crane export --insecure --platform "$1" "registry.localhost:5000/dagger/engine:$2" - | tar -xOf - usr/local/bin/dagger-engine > "/tmp/engine-binaries/$3"
+		crane export --insecure --platform "$1" "registry.localhost:5000/dagger/engine:$2" - | tar --occurrence=1 -xOf - usr/local/bin/dagger-engine > "/tmp/engine-binaries/$3"
 	}
-	# Each export flattens a whole engine image, so run them side by side.
 	engine_binary linux/amd64 "$RELEASE_TAG" default-linux-amd64 & amd64=$!
 	engine_binary linux/arm64 "$RELEASE_TAG" default-linux-arm64 & arm64=$!
 	engine_binary linux/amd64 "$RELEASE_TAG-gpu" gpu-linux-amd64 & gpu=$!
