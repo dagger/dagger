@@ -57,8 +57,10 @@ type PathExistsFunc func(ctx context.Context, path string) (parentDir string, ex
 //
 // After the boundary is known, ConfigFile is the nearest dagger.toml
 // walking upward from cwd, stopping at the workspace root. LockFile is the
-// canonical dagger.lock write target. Legacy .dagger/lock files influence the
-// selected canonical sibling path when no dagger.lock exists.
+// nearest existing dagger.lock, or the canonical dagger.lock sibling of the
+// selected config when none exists. A workspace with neither an existing lock
+// nor a dagger.toml has no LockFile, so a call from a repository with no
+// Dagger files never creates one there.
 func Detect(
 	ctx context.Context,
 	pathExists PathExistsFunc,
@@ -136,16 +138,20 @@ func DetectInRoot(
 		}
 		canonicalLockDir := filepath.Dir(legacyLockDirRel)
 		lockFile = filepath.Join(canonicalLockDir, LockFileName)
-	} else {
+	} else if configFile != "" {
 		lockDirRel := lockFileFallbackDir(configFile)
 		lockFile = filepath.Join(lockDirRel, LockFileName)
+	}
+
+	if lockFile != "" {
+		lockFile = cleanRelPath(lockFile)
 	}
 
 	return &Workspace{
 		Root:       root,
 		Cwd:        cwdRel,
 		ConfigFile: configFile,
-		LockFile:   cleanRelPath(lockFile),
+		LockFile:   lockFile,
 	}, nil
 }
 

@@ -722,6 +722,9 @@ func (s *workspaceSchema) lockEntries(
 			return nil, fmt.Errorf("workspace client context: %w", err)
 		}
 	}
+	if ws.LockFile == "" {
+		return nil, nil
+	}
 	lock, err := s.readWorkspaceLockForOverlay(operationCtx, ws)
 	if err != nil {
 		return nil, err

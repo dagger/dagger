@@ -201,6 +201,10 @@ func doctorWorkspaceFiles(ctx context.Context, report *doctorReport, ws *workspa
 		}
 		report.result(ctx, "Workspace config", ws.ConfigFile+" is loadable", err, len(warnings) > 0)
 	}
+	if ws.LockFile == "" {
+		report.result(ctx, "Lockfile", "", errors.New("no dagger.lock found"), true)
+		return
+	}
 	lockPath := filepath.Join(ws.Root, ws.LockFile)
 	data, err := readFile(lockPath)
 	if errors.Is(err, os.ErrNotExist) {
