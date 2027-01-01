@@ -1,0 +1,6 @@
+kind: Fixed
+body: Custom CA certificates now get Linux paths in `image+kubectl://` engine pods when the CLI runs on Windows.
+time: 2027-01-01T18:01:45.000000000+05:30
+custom:
+    Author: raus7n
+    PR: "15750"
