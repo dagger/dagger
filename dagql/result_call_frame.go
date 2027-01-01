@@ -2045,6 +2045,29 @@ func (c *Cache) resultCallByResultID(resultID sharedResultID) *ResultCall {
 	return res.loadResultCall()
 }
 
+// ReceiverCall is the recorded call that made the result that frame was called
+// on, read from the record: no result is loaded. It is nil when frame has no
+// receiver or the cache no longer holds it. The call is shared, so the caller
+// must not change it.
+func (c *Cache) ReceiverCall(frame *ResultCall) *ResultCall {
+	return c.RefCall(frame.Receiver)
+}
+
+// RefCall is the recorded call that made the result that ref names, a receiver
+// or an argument of a recorded call. It is as ReceiverCall is otherwise.
+func (c *Cache) RefCall(ref *ResultCallRef) *ResultCall {
+	switch {
+	case ref == nil:
+		return nil
+	case ref.Call != nil:
+		return ref.Call
+	}
+	if call := ref.loadSharedCall(); call != nil {
+		return call
+	}
+	return c.resultCallByResultID(sharedResultID(ref.ResultID))
+}
+
 func (frame *ResultCall) recipeIDWithVisiting(ctx context.Context, c *Cache, visiting map[sharedResultID]struct{}, memo *recipeIDMemo, valueOverride digest.Digest) (*call.ID, error) {
 	if frame == nil {
 		return nil, fmt.Errorf("rebuild recipe ID: nil frame")

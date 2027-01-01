@@ -94,7 +94,7 @@ func TestReflectedScalarGettersKeepValuesAndTracing(t *testing.T) {
 // telemetry when it caches, marked so that it reports without a span of its
 // own, because the remote cache learns calls only from what telemetry reports.
 // One that doesn't cache never reaches it, and an ordinary field's call is
-// unmarked.
+// unmarked, unless its selector asks for no span (Selector.NoTelemetry).
 func TestNoTelemetryFieldReportsOnlyWhenItCaches(t *testing.T) {
 	ctx := cacheTestContext(t.Context())
 	c, err := NewCache(ctx, "", nil, nil)
@@ -110,7 +110,7 @@ func TestNoTelemetryFieldReportsOnlyWhenItCaches(t *testing.T) {
 	hiddenCached.Spec.NoTelemetry = true
 	hiddenUncached := Func("hiddenUncached", one).DoNotCache("not worth keeping")
 	hiddenUncached.Spec.NoTelemetry = true
-	Fields[cacheTestQuery]{hiddenCached, hiddenUncached, Func("shown", one)}.Install(srv)
+	Fields[cacheTestQuery]{hiddenCached, hiddenUncached, Func("shown", one), Func("hiddenBySelector", one)}.Install(srv)
 	ctx = srvToContext(ctx, srv)
 
 	var mu sync.Mutex
@@ -121,10 +121,10 @@ func TestNoTelemetryFieldReportsOnlyWhenItCaches(t *testing.T) {
 		marked[req.Field] = req.NoTelemetry
 		return ctx, func(AnyResult, bool, *error) {}
 	})
-	for _, field := range []string{"hiddenCached", "hiddenUncached", "shown"} {
+	for _, sel := range []Selector{{Field: "hiddenCached"}, {Field: "hiddenUncached"}, {Field: "shown"}, {Field: "hiddenBySelector", NoTelemetry: true}} {
 		var out Int
-		require.NoError(t, srv.Select(ctx, srv.Root(), &out, Selector{Field: field}), field)
+		require.NoError(t, srv.Select(ctx, srv.Root(), &out, sel), sel.Field)
 	}
-	require.Equal(t, map[string]bool{"hiddenCached": true, "shown": false}, marked,
+	require.Equal(t, map[string]bool{"hiddenCached": true, "shown": false, "hiddenBySelector": true}, marked,
 		"a cached call of a field that shows no span reaches telemetry, marked; one that doesn't cache doesn't reach it")
 }

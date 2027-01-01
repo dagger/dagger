@@ -2156,6 +2156,14 @@ func selectorFromLoadedCall(ctx context.Context, frame *ResultCall, baseObj AnyO
 	}, nil
 }
 
+// SelectorFromCall is the selector that makes the call of frame again on
+// baseObj, with the arguments that frame records and no others. An argument
+// left to its default stays left to it: a dynamic input can tell the two
+// apart. A volatile argument isn't recorded, so the caller passes it on.
+func SelectorFromCall(ctx context.Context, frame *ResultCall, baseObj AnyObjectResult) (Selector, error) {
+	return selectorFromLoadedCall(ctx, frame, baseObj, nil, nil)
+}
+
 // Select evaluates a series of chained field selections starting from the
 // given object and assigns the final result value into dest.
 //
@@ -2613,7 +2621,9 @@ func resultPath(ctx context.Context, self AnyObjectResult) (ast.Path, bool) {
 		if field == "" {
 			return nil, false
 		}
-		steps = append(steps, step{field: field, nth: cur.Nth})
+		if !standsForReceiver(cur) {
+			steps = append(steps, step{field: field, nth: cur.Nth})
+		}
 		if cur.Receiver == nil {
 			break
 		}
@@ -3107,6 +3117,12 @@ type Selector struct {
 	// against them has no need of: the miss carries the digest, which a record
 	// holds or does not.
 	ReadVerifyManifest bool
+
+	// NoTelemetry shows no span for this call, as FieldSpec.NoTelemetry does
+	// for every call of a field: a caller's own span stands for it. The call
+	// still reports its cache decision. Like ReadVerifyNoExec it is copied
+	// onto the call's request only, so the calls that run under it show.
+	NoTelemetry bool
 }
 
 func (sel Selector) String() string {

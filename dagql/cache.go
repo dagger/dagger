@@ -1572,7 +1572,10 @@ func (c *Cache) captureSessionLazySpanContext(ctx context.Context, sessionID str
 	if shared == nil || shared.id == 0 {
 		return
 	}
-	spanCtx := trace.SpanContextFromContext(ctx)
+	// The span that the resumed work and its logs will show under, which is
+	// never a profiling span: a call that shows no span, made inside a
+	// resolver, runs under the resolver's call_exec span.
+	spanCtx := UserFacingSpanContext(ctx)
 	if !spanCtx.IsValid() {
 		return
 	}
@@ -1582,6 +1585,7 @@ func (c *Cache) captureSessionLazySpanContext(ctx context.Context, sessionID str
 	// a capture under a call's own span replaces it.
 	own, _ := ownCallSpan(ctx, CurrentCall(ctx))
 	provisional := !own.IsValid() || own.SpanID() != spanCtx.SpanID()
+	under := stoodFor(shared)
 
 	wcprof.Lock(ctx, &c.sessionMu, sessionsLockIdent)
 	// A detached writer arriving after release must not recreate the session
@@ -1597,12 +1601,23 @@ func (c *Cache) captureSessionLazySpanContext(ctx context.Context, sessionID str
 	if c.sessionLazySpansBySession[sessionID] == nil {
 		c.sessionLazySpansBySession[sessionID] = make(map[sharedResultID]trace.SpanContext)
 	}
+	c.recordSessionLazySpanLocked(sessionID, shared.id, spanCtx, provisional)
+	if under != 0 {
+		c.recordSessionLazySpanLocked(sessionID, under, spanCtx, provisional)
+	}
+	c.sessionMu.Unlock()
+}
+
+// recordSessionLazySpanLocked records spanCtx as the span of the result's
+// pending work in the session, unless the session has one that stands. Caller
+// must hold sessionMu.
+func (c *Cache) recordSessionLazySpanLocked(sessionID string, resultID sharedResultID, spanCtx trace.SpanContext, provisional bool) {
 	spans := c.sessionLazySpansBySession[sessionID]
-	_, exists := spans[shared.id]
-	_, wasProvisional := c.sessionLazySpansProvisional[sessionID][shared.id]
+	_, exists := spans[resultID]
+	_, wasProvisional := c.sessionLazySpansProvisional[sessionID][resultID]
 	switch {
 	case !exists:
-		spans[shared.id] = spanCtx
+		spans[resultID] = spanCtx
 		if provisional {
 			if c.sessionLazySpansProvisional == nil {
 				c.sessionLazySpansProvisional = make(map[string]map[sharedResultID]struct{})
@@ -1610,13 +1625,12 @@ func (c *Cache) captureSessionLazySpanContext(ctx context.Context, sessionID str
 			if c.sessionLazySpansProvisional[sessionID] == nil {
 				c.sessionLazySpansProvisional[sessionID] = make(map[sharedResultID]struct{})
 			}
-			c.sessionLazySpansProvisional[sessionID][shared.id] = struct{}{}
+			c.sessionLazySpansProvisional[sessionID][resultID] = struct{}{}
 		}
 	case wasProvisional && !provisional:
-		spans[shared.id] = spanCtx
-		delete(c.sessionLazySpansProvisional[sessionID], shared.id)
+		spans[resultID] = spanCtx
+		delete(c.sessionLazySpansProvisional[sessionID], resultID)
 	}
-	c.sessionMu.Unlock()
 }
 
 func (c *Cache) sessionLazySpanContext(ctx context.Context, sessionID string, resultID sharedResultID) (trace.SpanContext, bool) {
@@ -1709,7 +1723,7 @@ func (c *Cache) captureSessionResultInstallSpan(ctx context.Context, sessionID s
 	if shared == nil || shared.id == 0 {
 		return
 	}
-	spanCtx := trace.SpanContextFromContext(ctx)
+	spanCtx := UserFacingSpanContext(ctx)
 	if !spanCtx.IsValid() {
 		return
 	}
@@ -1725,6 +1739,9 @@ func (c *Cache) captureSessionResultInstallSpan(ctx context.Context, sessionID s
 	call := CurrentCall(ctx)
 	ownsClosure := call != nil && call.Module != nil
 	c.recordSessionResultInstallSpanLocked(ctx, sessionID, shared.id, spanCtx, ownsClosure)
+	if under := stoodFor(shared); under != 0 {
+		c.recordSessionResultInstallSpanLocked(ctx, sessionID, under, spanCtx, false)
+	}
 }
 
 // sessionResultInstallSpan is one recorded install site for a result in a
@@ -7961,6 +7978,7 @@ func (c *Cache) GetOrInitCall(
 		// So does every call of a tainted session (cache_mixed_run.go), so that
 		// the service keeps nothing of it.
 		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
+		report.answeredFromCache.Store(cr.answeredFromCache)
 	}
 	var hit *CacheDecision
 	if callErr == nil {
@@ -9138,7 +9156,10 @@ func (c *Cache) wait(
 	// that joined the call never ran it: it reads the mark of the call it makes
 	// itself once released (getOrInitCallTakingOver).
 	if !joined {
-		defer func() { cr.reuseDeclined = oc.persistDecline.isReuseDeclined() }()
+		defer func() {
+			cr.reuseDeclined = oc.persistDecline.isReuseDeclined()
+			cr.answeredFromCache = oc.persistDecline.isAnsweredFromCache()
+		}()
 	}
 	var (
 		completionErr error

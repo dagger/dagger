@@ -828,6 +828,7 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		AuthoredArgs:              slices.Clone(frameArgs),
 		ReadMetadata:              field.Spec.ReadMetadata,
 		ReadVerifyNoExec:          sel.ReadVerifyNoExec,
+		NoTelemetry:               sel.NoTelemetry,
 		readMarks:                 marks,
 		TTL:                       field.Spec.TTL,
 		DoNotCache:                field.Spec.DoNotCache != "",
@@ -950,8 +951,9 @@ func (r ObjectResult[T]) call(
 	// A call of a field that shows no span reaches telemetry when it caches,
 	// to report its cache decision, which the remote cache can't learn from
 	// any other source: it knows only the calls telemetry reports.
-	if s.telemetry != nil && (!field.Spec.NoTelemetry || !req.DoNotCache) {
-		req.NoTelemetry = field.Spec.NoTelemetry
+	noTelemetry := field.Spec.NoTelemetry || req.NoTelemetry
+	if s.telemetry != nil && (!noTelemetry || !req.DoNotCache) {
+		req.NoTelemetry = noTelemetry
 		prevSpan := trace.SpanContextFromContext(ctx)
 		if wcprof.Enabled(ctx) {
 			// the call's native op ends after the telemetry below completes
