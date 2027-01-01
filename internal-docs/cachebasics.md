@@ -317,7 +317,8 @@ Examples show up in query/module provenance and persistence helper code.
 
 ## TTL
 
-TTL is currently mainly used for function caching, but in the new dagql cache it is a general mechanism on `CallRequest`.
+TTL is a general mechanism on `CallRequest`, mainly used for function caching: a call
+with one is answered with its result for so many seconds after the run that made it.
 
 The important subtlety:
 
@@ -325,6 +326,49 @@ The important subtlety:
 - TTL does not guarantee retention until the TTL
 
 In other words, TTL affects cache-hit eligibility and persisted-edge expiry. It does not mean "this result must be kept alive until then no matter what."
+
+### How long the result of a call stands
+
+A result stands no longer than what it was made from, so a call with no TTL stops
+being answered with its result once the first of the results that its resolver's calls
+gave it expires (`ongoingCall.candidateExpiryUnix`). A hit gives its caller what is left
+of its time, and doesn't renew it. An example: `check` calls `version`, which has a TTL
+of an hour and ran 50 minutes ago. The result of `check` stands for 10 minutes.
+
+| The call | Until when its result stands |
+|---|---|
+| has a TTL | its TTL from the end of its run, whatever it was made from |
+| has none | the earliest expiry of what its calls returned, or for good |
+| either, and its resolver called `ExpireBy` | that time at the latest |
+
+What a run leaves out of its reads limits nothing (`WithoutWorldReads`), and nor does a
+`WorldNeutral` field, whose inputs decide what it returns.
+
+### A call that returns an entry which stands longer
+
+A call can return an entry that the cache already held, as a function that returns a
+directory does. The entry can stand longer than the call: the function has a TTL and
+the directory has none. The expiry is then the call's own, and not the entry's, which
+other calls return as well:
+
+- publication doesn't teach the entry the call's key, since the graph keeps no time
+  for a key. The remote cache is told that the call declined reuse, and is given the
+  binding below, which has a time;
+- the call is bound to the entry until the call expires (`dagql/cache_call_bindings.go`).
+  The binding is a read record with no step to read again, saved with the entry. A
+  lookup looks for it once the key finds no entry. It is by the key alone, so two calls
+  whose inputs are found to be equal later each keep what they returned. Once it has
+  expired the call runs, even where another of its digests or its term would find it an
+  entry, which can be the same one (`lookupMatchForRequestLocked`);
+- the entry's retention edge lasts as long as the last of the calls that need it
+  (`latestExpiryUnix`).
+
+A call with a TTL can also be answered with an entry that stands longer, as one that
+says itself what the content of its result is. It is bound to that entry in the same way.
+
+A read record has an expiry too, for the same reason: a call that another call's record
+answers stands as long as the first of the record and its target
+(`ReadRecord.ExpiresAtUnix`). A record is sent and saved with its expiry.
 
 ## Concurrency key
 
@@ -348,6 +392,222 @@ The call key alone isn't enough, because the output of a run goes to the client 
 made the run. Two clients that each load a module call its functions with one key and
 two recipes. Each runs its own call, so it shows what the function prints. The run
 that ends last takes the entry of the other.
+
+### Calls of one session in different worlds
+
+A resolver can read more than its call's key names: the workspace bound into the
+context it runs in, or the files of the client that workspace is on. That is the
+call's world, and calls of one session with one key can have different ones. For
+example, two workspaces can hold the same check, and the labels of both run one
+`Check.__run`, each with its own workspace bound.
+
+A call runs in an execution scope: its session, and its world there
+(`dagql/cache_execution_scope.go`). The engine names the world
+(`WithExecutionWorld`, `Server.executionWorld`) from the bound workspace with its
+edits, the nearest client that is not a module, a module below it that declared a
+workspace of its own, the client that host reads go through, and how many times
+those clients exported a workspace. The
+cache adds the scope the context has for keys per client
+(`WithPerClientCacheScope`), which work that refreshes or replaces the
+workspace's lock sets. Names are compared only within one session. The cache asks for the name of each
+call that misses, before it looks for a run to join.
+
+Calls of different worlds still share a run, since most runs read nothing of
+theirs, and they share its failure too, as calls of one session always did. That
+ends when the run's resolver first reads something of its world
+(`runFacts.observe`):
+
+- the run releases the callers of other scopes (its foreign waiters) at once,
+  those of other sessions included, and each makes the call itself, in a run of
+  its own scope;
+- a caller of another scope that arrives later doesn't join the run. It starts
+  one beside it, which the later callers of its own scope join;
+- callers of the run's own scope keep joining it.
+
+A read that has another answer for each call (`readPerCall`) ends more: the run releases
+every caller that joined it, those of its own scope too, and no later one joins it.
+
+What the workspace's lock says is the exception, for a run of a module function
+(`dagql/cache_lock_waiters.go`). Two sessions of one checkout have the same lock, so the
+run keeps the callers of other scopes when it reads the lock, and each caller compares
+what the run read with its own lock:
+
+- a caller whose lock pins something else for a lookup of the run is released as the run
+  makes the lookup;
+- when the run ends, any other caller has the run's result if the run's read record
+  answers its call too, with nothing run for it (`takeByReads`). It makes the call itself
+  if not.
+
+The comparison at the end is the one that decides. A caller's session can pin something
+after the caller compared it, a run that a record answered made no lookup to compare, and
+a function that the run called has a record of its own. Which file the lock was read from
+says none of that.
+
+The run of a call with a TTL keeps every caller, and none of them compares anything: its
+author says how long its result stands, whatever it read. A failure is no result. When a
+run that read something of its world fails, it releases the callers of other scopes that
+it still has, and each makes the call itself.
+
+A join of another world that would close a cycle is refused, and doesn't fail, unless the
+call is made by its own run (see [Cycles between sessions](#cycles-between-sessions)).
+
+### What a run reads of its world
+
+What a resolver reads of its world is noted on the facts of its run, by kind
+(`dagql/cache_world_reads.go`):
+
+- `readExternal`: something outside the engine that can change at any time, as
+  the commit a Git branch is at;
+- `readBinding`: the workspace that the context binds, or the client is at. Work
+  that is given its workspace by a run, as a check's label gives it, covers the
+  read for that run (`WithWorkspaceBound`);
+- `readHost`: goes with a read of what a client of the session has, as a file on its
+  host. The session itself can change it, by an export;
+- `readUnverifiable`: goes with a read that no later call can make again and
+  compare;
+- `readPerCall`: a read with another answer for each call, as the time has;
+- `readLock`: which answer the lock of the workspace pins for a lookup, or that it pins
+  none yet. A run whose key names the lock, as that of an entrypoint's runtime does,
+  covers the read for its work (`WithWorkspaceLockKeyed`, `core.KeyByWorkspaceLock`);
+- `readStandsAlone`: the use of a result that declined reuse.
+
+A read is noted as it is made. A field that is keyed to its session, or not
+cached, says what a call of it tells its caller (`Field.World`,
+`ReadMetadata.World`), and a test of the core schema fails for one that doesn't:
+
+| Role | The caller is told | Example |
+|---|---|---|
+| `WorldExternal` | that the call read the world | a file of a workspace on a host |
+| `WorldUnverifiable` | that, and that nothing can compare it | the time, an agent's state |
+| `WorldInherited` | what the resolver, and the calls it makes, read | a Git branch, `Check.sync`, a module function |
+| `WorldByPolicy` | what a `WorldUnverifiable` field tells, and what a `WorldInherited` one does | a function with `+cache="session"` or `"never"` |
+| `WorldNeutral` | nothing | a registry login, a publish, a getter |
+
+`AmbientHandle`, `PinCaller`, `ClientEffect`, `HandleIdentity` and `CallIdentity`
+imply a role. A call that is keyed to neither its session nor itself says, by
+that, that its inputs decide what it returns, so its field tells nothing and its
+caller is told what its resolver read. So a file of a workspace that holds its own
+content is no read of the world, and a file of one on a host is.
+
+A call that reads back what the run itself did tells it nothing, whatever the field's
+role (`Field.ReadsOwnWork`). The host of a module function's process is the container
+that the function runs in, so `Host.file` and `CurrentModule.workdir` are no reads of
+the world to the function (`core.ReadsOwnContainer`). To a function that it calls, and that
+reads the same host, they are.
+
+Where the field can't say, the engine notes the read where it makes it
+(`MarkExternalRead`, `MarkUnverifiableRead`, `MarkLiveRead`, `MarkBindingRead`):
+
+- the listing of a remote Git repository, the workspace lock's pin of one of its
+  refs, and the refs of a scoped checkout. The branch of a local repository is no
+  read of the world, so the fields of a repository inherit;
+- which remote a Git URL without a scheme names, since each candidate is tried. A
+  whole URL names its remote, and nothing is read to make its repository;
+- an HTTP fetch that no checksum names, and one that the origin may refuse whatever
+  its checksum: with an `authHeader`, a service host, or a URL that has userinfo or a
+  query (`core.HTTPURLMayAuthorize`);
+- each read of a client's host (`engineutil.Client`), an `env://` setting included;
+- the conversation of an agent, which keys the call that reads it
+  (`agentConversationCacheKey`);
+- the lock of the workspace, by a lookup that it can pin (`core.NoteWorkspaceLookup`): the
+  tag of a container image, a ref of a Git remote, or a module's vanity URL. A field that
+  speaks for its call doesn't speak for this, since what is told is not that the lookup
+  was made but which answer the workspace has for it;
+- the bound workspace (`core.WorkspaceFromContext`), and the client's own.
+
+A resolver can leave out what says nothing of its result:
+
+- `WithoutWorldReads`: reads that decide only whether it may go on, as a listing that
+  checks access does, or that return what its key names, as the full name of a ref
+  whose commit the caller gave, or the body that a checksum names;
+- `WithRepeatableReads`: that a read is unverifiable, where a later call of the
+  resolver's own field makes it again, as a file of a workspace reads its host;
+- `WithKeyedReads`: the same for the planning of a call, whose key has what it read, as
+  the files on a host that a function is given by default. They are read for each call,
+  which says nothing of the run that makes the call either.
+
+A result that stands alone (`DeclineReuse`) is never left out: a call that uses one
+stands alone too. A resolver whose reason is in its caller's key and not in its own
+calls `KeepToCaller`, which says nothing to the caller. The runtime of a module that
+was built from more of a commit than the module fixes is kept to the function call
+that it was built for, whose key names the commit.
+
+What the session loads once and keeps, as a client's workspace, its modules and its
+lock, is no read of the function that needed it first (`WithoutReadState`).
+
+A failure is an observation, and nothing speaks for it: no TTL keeps one, and a read
+that said nothing of a result can be what the call failed for. So a call that read the
+world and failed tells its caller that it did, with `readUnverifiable`, whatever its
+field says and whatever it left out. The run counts its reads (`worldReadCount`), so
+that a call which is not cached, or whose planning fails, is told apart from what its
+caller had read before. A run that makes do without the failure of a call under
+`WithoutWorldReads` is noted as if it had left nothing out. Under
+`WithRepeatableReads` it is not: the failure is found out again with the read.
+
+These are not noted yet: what a registry has at the tag of a container image, and the
+redirect of a module's vanity URL. A call that looks up either is told apart by what the
+workspace's lock pins for it only.
+
+What a run read goes up to the run that made the call, when the call returns or
+fails, and on from there. A call with a TTL stops it, all but
+`readStandsAlone`. What planning a call reads, such as the default of an argument
+that comes from a path, is the caller's. What a nested client of a module function
+reads is the function's (`RunContext`), and what lazy work or an exec's own nested
+client reads is nobody's.
+
+The session keeps what the run of each call that is keyed to it read, by the key of
+the call (`sessionReads`), and a later call of the session that is answered with
+the result is told the same. The entry doesn't keep it: calls of other keys can return
+the same entry, in this session and in others, that read nothing. A hit on any other
+result tells its caller nothing.
+
+The reads decide who may join a run while it goes on (above), and which calls its
+result answers once it has ended (below).
+
+### A result that its call's key does not name
+
+The key of a call finds its result for every call that has the key, in every
+session. That is right only if the key names all that the run read. A run that read
+its world has a result for the scope it ran in (`dagql/cache_scoped_results.go`,
+`CallRequest.keptToScope`), so publication says nothing of the key to the result:
+
+- The session keeps the result under the key and the world of the run
+  (`Cache.scopedAnswers`), so a call made again in that scope is answered with it
+  (hit route `scope`). A call of another session, or of another world of the same
+  one, runs.
+- The entry is stored under a recipe of its own, with an input that no other run
+  has (`scopedResultFrame`), and is taught neither the call's key nor its term. It
+  keeps its content digest, so calls on two results with one content are still
+  answered with each other's. The remote cache is told that the call declined reuse.
+- No later session would find the entry by the key, so it gets a retention edge only
+  if the function left a record that finds it (`ongoingCall.findable`).
+
+What the run read decides which calls are kept to their scope:
+
+| The run read | Its result answers |
+|---|---|
+| nothing | every call with the key |
+| its world, or its workspace's lock | the calls of its session and world |
+| something that has another answer for each call (`readPerCall`) | no other call |
+| a result that declined reuse (`readStandsAlone`) | no other call |
+
+A TTL is its author's word on how long the result stands, so all but the last row give
+way to it. The key of a call that is keyed to its session already answers it nowhere
+else. So such a call is kept to its scope only for what that key doesn't name: the
+binding, a client's host, which an export in the session changes, something with
+another answer for each call, or, where the key names the session alone, the lock of
+the workspace: one session can have clients of two, which each call a function that runs
+in every session. A field that says it reads its client's host itself, as
+`Host.directory` and `Workspace.file` do, has a key made for that, and its calls are
+not kept to their scope for it. One that has the client in its key and leaves the
+reading to the calls it makes (`WorldInherited`) is, as `Workspace.withConfigValue`,
+which edits what the config file on the host says. An explicit
+`+cache="session"` is no word on that: a function that has it and calls one with
+`+cache="never"` runs at every call.
+
+An example: `build` calls `git(url).branch("main").tree`, and `main` moves. The
+session that ran `build` keeps its result to the end, and a later session runs it
+again. If the tree is the same there, what is built on it is not built again.
 
 ### Joining a run of another session
 
@@ -385,13 +645,13 @@ run's result will be usable, which only the result tells.
 
 The run belongs to the session that started it (its producer session), so it
 goes on, publishes and is released on that session's behalf even when other
-sessions have joined it. A caller of another session that joined it (a foreign
-waiter) gets, when the run publishes, the cache's ordinary decision for a hit,
-made with the waiter's own session and request, before any waiter wakes. A
-foreign waiter never gets the run's failure. When the run fails, or its
+sessions have joined it. A caller of another session that joined it, which is a
+foreign waiter too, gets, when the run publishes, the cache's ordinary decision
+for a hit, made with the waiter's own session and request, before any waiter
+wakes. It never gets the run's failure. When the run fails, or its
 publication fails, or the cache has nothing the waiter's session may use, the
-waiter makes the call itself, in a run of its own session, which no other
-session joins. A waiter that already holds a successful result keeps it,
+waiter makes the call itself, in a run of its own scope, which no other
+scope joins. A waiter that already holds a successful result keeps it,
 whatever happens to the producer's session afterwards. `SharedCallStats` counts
 the joins, and the calls that had to run themselves by reason, with how long
 they had waited.
@@ -411,20 +671,24 @@ waiting. If the run then succeeds they get its result. If it fails, they make th
 call themselves, and the release counts as `producer_closed`.
 
 A run can also learn, while it goes on, that its result is not for a foreign
-waiter's session. It then releases that waiter at once, in the same way: the
+waiter's scope. It then releases that waiter at once, in the same way: the
 waiter makes the call itself, and the release counts under the reason below.
 
+- `observed`: the resolver read something of the world the run is in (see
+  [Calls of one session in different worlds](#calls-of-one-session-in-different-worlds)).
+  The run releases every caller of another scope and leaves the shared indexes.
 - `session_bound`: the call is bound to its producer's session. The resolver says
-  so (`BindToSession`), or reads a call keyed to the session, as module loading
-  and a collection listing do (`CallScopes`). The run releases every foreign
-  waiter and leaves the shared indexes, so no other session joins it. Callers of
-  its own session still do.
+  so (`BindToSession`), or it stands for the calls it makes, as module loading
+  and a collection listing do (`StandForCalls`), and makes one that is keyed to
+  the session. The run releases every waiter of another session and leaves the
+  shared indexes, so no other session joins it. Callers of its own session still do.
 - `borrowed`: the resolver borrowed session resources (`RequireSessionResourcesOf`,
   which a module function calls as its work records what it borrowed, not only
   at its end) that the waiter's session lacks. A waiter whose session holds
   them keeps waiting.
-- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`).
-  Callers of the producer's session are released too, as they always were.
+- `reuse_declined`: the resolver declined reuse of its result (`DeclineReuse`),
+  or it stands for the calls it makes, and one of them did. Callers of the
+  producer's session are released too, as they always were.
 
 The run excludes a waiter only until it begins to decide for it at its end: a
 waiter excluded before that gets no decision. The decision, once begun, is the
@@ -540,20 +804,32 @@ does not show it. The cache keeps a wait graph for this
 (`dagql/cache_wait_graph.go`). Its nodes are the runs of calls and the attempts
 of lazy evaluations, and an edge says that the work of one node waits on another
 for as long as the wait lasts. The node a context runs the work of is
-`CurrentWaitNode(ctx)`. A module function's runtime and a process in an exec
+`waitNodeOf(ctx)`. A module function's runtime and a process in an exec
 make their calls through a nested client, and those are new requests that carry
 nothing of the context they were started from, so the engine hands the node
-over, as it does the caller's recipe (`ContextWithWaitNode`, taken from
-`FunctionCall.ContextForRequests` and `ExecutionMetadata.ContextForRequests`).
+over with the caller's recipe (`RunContext`, which `FunctionCall` and
+`ExecutionMetadata` install in each request with their `ContextForRequests`).
 A node whose work is over records no wait, since what it left running, such as a
 service, makes its requests under it after its end, and the search follows no
 wait it recorded before: a run that is publishing waits on nothing, whatever a
 request its callback left behind still waits on.
 
+Runs of one session in different worlds can wait on each other in the same way, so
+what follows about joins across sessions holds for joins across worlds too, except
+that `SharedCallStats` counts only those across sessions.
+
+A call that its own run waits for fails with `ErrCacheRecursiveCall`, whichever world it
+is made in: a function whose exec calls the function again would otherwise run in a world
+after a world, since the process in each exec is a client of its own. The cache looks for
+that run among all the runs of the call in the session whose resolvers still run
+(`Cache.workingCalls`), those that take no more joins included (`recursesLocked`). Only
+waits that the engine can't end count: where one of them is a join of another scope, the
+engine releases that join instead.
+
 Every join looks for the cycle it would close, under `callsMu`:
 
 - A call of another session whose join would close a cycle is refused. It runs
-  its call itself, in a run of its own session, and waits on nothing. The cache
+  its call itself, in a run of its own scope, and waits on nothing. The cache
   counts it in `SharedCallStats().CycleRefusals` and logs it.
 - Another join that closes a cycle that no join across sessions can end fails
   with `ErrCacheRecursiveCall`, as a call that waits on itself always did, before

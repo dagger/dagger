@@ -329,11 +329,11 @@ func TestCacheReportsTheReadsEverySessionMakes(t *testing.T) {
 // A nested client's requests, such as a module's while it answers a function
 // call, are made from the session's context, and carry from the call they
 // answer both its recipe and what part reads made under it count as
-// (CurrentReadScope, ContextWithReadScope). So under a session-bound call at
-// the session's top, a read at the request's top and an uncached call's read
-// count, as they would in that call's own resolver. Under a cached call,
-// which runs only when its lookup misses, neither does, and neither does a
-// read under a cached call made in a request under a session-bound one.
+// (RunContext). So under a session-bound call at the session's top, a read at
+// the request's top and an uncached call's read count, as they would in that
+// call's own resolver. Under a cached call, which runs only when its lookup
+// misses, neither does, and neither does a read under a cached call made in a
+// request under a session-bound one.
 func TestCacheReportsPartsReadUnderANestedClientsRequest(t *testing.T) {
 	t.Parallel()
 	ctx, c, session, reported, mu, call := readsTestCache(t)
@@ -343,10 +343,9 @@ func TestCacheReportsPartsReadUnderANestedClientsRequest(t *testing.T) {
 	atTopUnderCached := newPartsReadTestValue(t, c, ctx, "read-at-a-request's-top-under-a-cached-call", nil)
 	uncachedUnderCached := newPartsReadTestValue(t, c, ctx, "read-by-an-uncached-call-under-a-cached-call", nil)
 	// request makes a request as a nested client does for the call answered
-	// runs under: from the session's context, carrying that call's recipe
-	// and read scope.
+	// runs under: from the session's context, carrying that call's run context.
 	request := func(answered context.Context, fn func(context.Context) error) error {
-		return fn(ContextWithReadScope(ContextWithCallerRecipe(ctx, CallerRecipe(answered)), CurrentReadScope(answered)))
+		return fn(ContextWithRunContext(ctx, CurrentRunContext(answered)))
 	}
 	before := time.Now()
 	call(ctx, "session-bound-at-the-top", true, false, func(answered context.Context) error {

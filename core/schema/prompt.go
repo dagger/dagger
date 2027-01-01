@@ -69,7 +69,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Prompt]{
 		dagql.NodeFunc("boolean", s.boolean).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldUnverifiable).
 			Experimental(promptExperimental).
 			Doc(`Ask for a yes or no answer.`).
 			Args(
@@ -78,7 +78,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 				),
 			),
 		dagql.NodeFunc("string", s.string).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldUnverifiable).
 			Experimental(promptExperimental).
 			Doc(`Ask for a text answer.`).
 			Args(
@@ -88,7 +88,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 				dagql.Arg("multiline").Doc(`Accept several lines.`),
 			),
 		dagql.NodeFunc("secret", s.secret).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldUnverifiable).
 			Experimental(promptExperimental).
 			Doc(`Ask for a secret value, masking the user's input.`,
 				`The answer is never remembered beyond the session. When nobody can be asked (the client is not interactive), this is an error.`).
@@ -109,7 +109,7 @@ func (s *promptSchema) Install(srv *dagql.Server) {
 				),
 			),
 		dagql.NodeFunc("choice", s.choice).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldUnverifiable).
 			Experimental(promptExperimental).
 			Doc(`Ask for one of the choices offered with withChoice; at least two are needed.`,
 				`The answers are remembered per set of choices: another set of choices is another question.`,

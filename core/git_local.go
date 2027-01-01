@@ -62,6 +62,12 @@ type LocalGitRepository struct {
 	// that checkout's repository, never from this storage (see
 	// scopedFullHistory).
 	Scoped bool
+	// Checkout is set, and Directory is not, for a checkout on a client's host
+	// that is read without its working tree, and without its objects until a
+	// read needs them. Reads of its objects go to the repository that holds them
+	// (stored), and those of its working tree to the one that holds that too
+	// (WorktreeRepository).
+	Checkout *LiveGitCheckout
 
 	// complete is the repository of the checkout of completeOwner, read once for
 	// that owner, under completeMu. This repository is shared by sessions, so
@@ -192,6 +198,9 @@ func (repo *LocalGitRepository) Get(ctx context.Context, ref *gitutil.Ref) (GitR
 }
 
 func (repo *LocalGitRepository) Remote(ctx context.Context) (*gitutil.Remote, error) {
+	if repo.Checkout != nil {
+		return repo.Checkout.listing(), nil
+	}
 	var remote *gitutil.Remote
 	err := repo.mount(ctx, 0, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
 		gitURL, err := git.URL(ctx)
@@ -277,6 +286,9 @@ func (repo *LocalGitRepository) HasCommit(ctx context.Context, sha string) (bool
 // is cut, as a shallow clone's is. It is empty for a repository that holds its
 // whole history.
 func (repo *LocalGitRepository) ShallowBoundary(ctx context.Context) ([]string, error) {
+	if repo.Checkout != nil {
+		return repo.Checkout.State.Shallow, nil
+	}
 	repo.shallowMu.Lock()
 	defer repo.shallowMu.Unlock()
 	if repo.shallowLoaded {
@@ -297,8 +309,12 @@ func (repo *LocalGitRepository) ShallowBoundary(ctx context.Context) ([]string, 
 }
 
 func (repo *LocalGitRepository) File(ctx context.Context, filename string) (*File, error) {
+	repo, err := repo.stored(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var gitDir string
-	err := repo.mount(ctx, 0, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
+	err = repo.mount(ctx, 0, false, nil, func(ctx context.Context, git *gitutil.GitCLI) error {
 		dir, err := git.GitDir(ctx)
 		if err != nil {
 			return err
@@ -320,10 +336,24 @@ func (repo *LocalGitRepository) File(ctx context.Context, filename string) (*Fil
 }
 
 func (repo *LocalGitRepository) Dirty(ctx context.Context) (inst dagql.ObjectResult[*Directory], rerr error) {
+	whole, err := repo.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		return whole.Self().Backend.Dirty(ctx)
+	}
 	return repo.Directory, nil
 }
 
 func (repo *LocalGitRepository) Cleaned(ctx context.Context) (inst dagql.ObjectResult[*Directory], rerr error) {
+	whole, err := repo.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		return whole.Self().Backend.Cleaned(ctx)
+	}
 	srv := dagql.CurrentDagqlServer(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -492,6 +522,10 @@ func (repo *LocalGitRepository) mount(ctx context.Context, depth int, includeTag
 		}
 		return complete.mount(ctx, depth, includeTags, nil, fn)
 	}
+	repo, err := repo.stored(ctx)
+	if err != nil {
+		return err
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return err
@@ -616,7 +650,12 @@ func resolveGitConfigRemote(ctx context.Context, git *gitutil.GitCLI, remote Git
 	return remote, nil
 }
 
-func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
+func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, ownTag bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
+	stored, err := ref.repo.stored(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ref = &LocalGitRef{Ref: gitCheckoutRef(ref.Ref, ownTag), repo: stored}
 	if discardGitDir {
 		var finish func(path, detail string, skipped []string, err error)
 		ctx, finish = startGitSourceTree(ctx)
@@ -672,7 +711,7 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 	if discardGitDir {
 		mountDepth = 1
 	}
-	err = ref.mount(ctx, mountDepth, includeTags, func(ctx context.Context, git *gitutil.GitCLI) error {
+	err = ref.mount(ctx, mountDepth, false, func(ctx context.Context, git *gitutil.GitCLI) error {
 		gitURL, err := git.URL(ctx)
 		if err != nil {
 			return fmt.Errorf("could not find git url: %w", err)

@@ -78,7 +78,7 @@ func TestAddressAgentLookupCacheNamespace(t *testing.T) {
 		dagql.Func("git", func(context.Context, *core.Query, struct{ URL string }) (*core.GitRepository, error) {
 			fetches.Add(1)
 			return &core.GitRepository{}, nil
-		}).WithInput(dagql.PerCallInput),
+		}).WithInput(dagql.PerCallInput).World(dagql.WorldNeutral),
 	}.Install(srv)
 	dagql.Fields[*core.GitRepository]{
 		dagql.Func("ref", func(context.Context, *core.GitRepository, struct{ Name string }) (*core.GitRef, error) {

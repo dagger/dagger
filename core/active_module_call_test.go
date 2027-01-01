@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 )
 
 func servedNames(deps *SchemaBuilder) []string {
@@ -93,4 +95,39 @@ func TestCallsThatServeAtOnceAreAllServed(t *testing.T) {
 	wg.Wait()
 	require.NoError(t, errors.Join(errs...))
 	require.Len(t, active.Deps().Mods(), serves)
+}
+
+// The client that a plan opens for its calls has no host, runs nothing that a module
+// declares, and is lent no credentials for a module's dependencies, whichever client its
+// work goes on as. The client that calls the function, which makes the plan's other steps
+// again, has what it has for any call.
+func TestTheClientOfAPlanIsRefusedWhatItDoesNotHave(t *testing.T) {
+	t.Parallel()
+	as := func(ctx context.Context, id string) context.Context {
+		return engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{ClientID: id, SessionID: "session"})
+	}
+	caller := as(t.Context(), "caller")
+	replay := ReplayContext(dagql.ObjectResult[*Module]{}, NewSchemaBuilder(nil, nil))(caller)
+	own, err := withPlanClient(as(replay, "plan"))
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		refused bool
+	}{
+		{"no plan", caller, false},
+		{"a step that the caller makes again", replay, false},
+		{"a step that the plan's client makes again", own, true},
+		{"work of such a step as another client", as(own, "caller"), true},
+	} {
+		err := RefusePlanClient(tc.ctx, "it reads a host")
+		require.Equal(t, tc.refused, err != nil, tc.name)
+		if tc.refused {
+			require.ErrorContains(t, err, "it reads a host", tc.name)
+		}
+		require.Equal(t, !tc.refused, IsModuleDependencyResolution(WithModuleDependencyResolution(tc.ctx)), tc.name)
+	}
+	require.NoError(t, RefusePlanClient(WithBuiltinSDK(own), "it is the engine's own"))
+	require.False(t, IsModuleDependencyResolution(WithModuleDependencyResolution(WithBuiltinSDK(own))))
 }

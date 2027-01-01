@@ -1,15 +1,17 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
 
-// An engine's span of a call reports what the call read (a Read) as
+// An engine's span of a call reports what the call read (a list of Reads) as
 // dagger.io/cache.call.reads: its JSON, compressed with zstd and base64
 // encoded.
 
@@ -30,10 +32,10 @@ var callReadsCodec = sync.OnceValues(func() (codecs callReadsCodecs, err error) 
 	return codecs, nil
 })
 
-// EncodeCallReads returns a read as a span carries it, and the bytes it takes
-// compressed.
-func EncodeCallReads(read Read) (payload string, packedBytes int, err error) {
-	raw, err := json.Marshal(read)
+// EncodeCallReads returns the reads of a call as its span carries them, and the bytes they
+// take compressed.
+func EncodeCallReads(reads []Read) (payload string, packedBytes int, err error) {
+	raw, err := json.Marshal(reads)
 	if err != nil {
 		return "", 0, fmt.Errorf("write it: %w", err)
 	}
@@ -45,24 +47,28 @@ func EncodeCallReads(read Read) (payload string, packedBytes int, err error) {
 	return base64.StdEncoding.EncodeToString(packed), len(packed), nil
 }
 
-// DecodeCallReads is EncodeCallReads's inverse, as far as the record goes: the
-// record is not checked (CheckReadClasses).
-func DecodeCallReads(payload string) (Read, error) {
+// DecodeCallReads is EncodeCallReads's inverse, as far as the records go: they
+// are not checked (CheckReadClasses). The first engines that reported what a call
+// read sent one record, and not a list.
+func DecodeCallReads(payload string) ([]Read, error) {
 	packed, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
-		return Read{}, fmt.Errorf("call reads: %w", err)
+		return nil, fmt.Errorf("call reads: %w", err)
 	}
 	codecs, err := callReadsCodec()
 	if err != nil {
-		return Read{}, err
+		return nil, err
 	}
 	raw, err := codecs.decoder.DecodeAll(packed, nil)
 	if err != nil {
-		return Read{}, fmt.Errorf("call reads: %w", err)
+		return nil, fmt.Errorf("call reads: %w", err)
 	}
-	var read Read
-	if err := json.Unmarshal(raw, &read); err != nil {
-		return Read{}, fmt.Errorf("call reads: %w", err)
+	if bytes.HasPrefix(raw, []byte("{")) {
+		raw = slices.Concat([]byte("["), raw, []byte("]"))
 	}
-	return read, nil
+	var reads []Read
+	if err := json.Unmarshal(raw, &reads); err != nil {
+		return nil, fmt.Errorf("call reads: %w", err)
+	}
+	return reads, nil
 }

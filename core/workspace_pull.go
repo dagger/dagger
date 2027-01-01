@@ -695,8 +695,12 @@ func ComputeWorkspacePull(ctx context.Context, parent, source dagql.ObjectResult
 	if err != nil {
 		return nil, nil, head, err
 	}
-	var base dagql.ObjectResult[*Directory]
-	if err := srv.Select(ctx, parent, &base, dagql.Selector{Field: "git"}, dagql.Selector{Field: "__checkout"}); err != nil {
+	var receiver dagql.ObjectResult[*GitRef]
+	if err := srv.Select(ctx, parent, &receiver, dagql.Selector{Field: "git"}, dagql.Selector{Field: "head"}); err != nil {
+		return nil, nil, head, err
+	}
+	base, err := GitStorageCheckout(ctx, srv, receiver)
+	if err != nil {
 		return nil, nil, head, err
 	}
 	if err := srv.Select(ctx, source, &head, dagql.Selector{Field: "git"}, dagql.Selector{Field: "head"}); err != nil {

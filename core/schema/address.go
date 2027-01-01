@@ -358,41 +358,41 @@ func (s *addressSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Address]{
 		dagql.Func("value", s.value).
 			Doc(`The address value`),
-		dagql.NodeFuncWithDynamicInputs("container", s.container, s.containerDynamicInputs).
+		dagql.NodeFuncWithDynamicInputs("container", s.container, s.containerDynamicInputs).World(dagql.WorldInherited).
 			Reevaluate().
 			Doc(`Load a container from the address.`).
 			Args(noLockArg("image tag")),
 		dagql.NodeFunc("directory", s.directory).
-			WithInput(gitLiveInput(addressRequestedCacheInput)).
+			WithInput(gitLiveInput(addressRequestedCacheInput)).World(dagql.WorldInherited).
 			Doc(`Load a directory from the address.`).
 			Args(append(copyFilterArgs(), noLockArg("git ref"))...),
 		dagql.NodeFunc("file", s.file).
-			WithInput(gitLiveInput(addressRequestedCacheInput)).
+			WithInput(gitLiveInput(addressRequestedCacheInput)).World(dagql.WorldInherited).
 			Doc(`Load a file from the address.`).
 			Args(append(copyFilterArgs(), noLockArg("git ref"))...),
 		dagql.NodeFunc("gitRef", s.gitRef).
-			WithInput(gitLiveInput(gitPerClientInput)).
+			WithInput(gitLiveInput(gitPerClientInput)).World(dagql.WorldInherited).
 			Doc(`Load a git ref (branch, tag or commit) from the address.`).
 			Args(noLockArg("git ref")),
 		dagql.NodeFunc("gitRepository", s.gitRepository).
-			WithInput(gitPerClientInput).
+			WithInput(gitPerClientInput).World(dagql.WorldInherited).
 			Doc(`Load a git repository from the address.`),
 		dagql.NodeFunc("secret", s.secret).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 			Doc(`Load a secret from the address.`),
 		dagql.NodeFunc("service", s.service).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc(`Load a service from the address.`),
 		dagql.NodeFunc("socket", s.socket).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 			Doc(`Load a local socket from the address.`),
 		dagql.NodeFunc("volume", s.volume).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 			Doc(`Load a volume from the address.`),
 		dagql.NodeFunc("workspace", s.workspace).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 			Doc(`Load a workspace from a module reference.`),
 	}.Install(srv)
 }
@@ -899,9 +899,9 @@ func lockedImagePin(ctx context.Context, address string, args AddressLookupArgs,
 	if err != nil {
 		return "", err
 	}
-	resolution := resolveLookupFromLoadedLock(lookupLock, workspace.LockOperationOCISHA,
+	resolution, err := resolveLookupFromLoadedLock(ctx, lookupLock, workspace.LockOperationOCISHA,
 		workspace.LookupInputs([]any{reference.TagNameOnly(ref).String()}))
-	return resolution.Pin, nil
+	return resolution.Pin, err
 }
 
 func (s *addressSchema) container(
@@ -917,6 +917,12 @@ func (s *addressSchema) container(
 		// A DAG address, or a matched legacy module reference, must not
 		// fall through to image interpretation when evaluation fails.
 		return inst, err
+	}
+	if call := dagql.CurrentCall(ctx); call != nil && slices.ContainsFunc(call.ImplicitInputs, func(input *dagql.ResultCallArg) bool {
+		return input != nil && input.Name == addressImagePinInput
+	}) {
+		// The key names what the lock pins the image to, which its planning looked up.
+		ctx = dagql.WithWorkspaceLockKeyed(ctx)
 	}
 	fromArgs := []dagql.NamedInput{
 		{

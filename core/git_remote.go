@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -70,6 +69,7 @@ type RemoteGitRef struct {
 var _ GitRefBackend = (*RemoteGitRef)(nil)
 
 func (repo *RemoteGitRepository) Remote(ctx context.Context) (result *gitutil.Remote, rerr error) {
+	repo.MarkRead(ctx)
 	ctx, span := Tracer(ctx).Start(ctx, "git remote metadata", telemetry.Internal())
 	defer telemetry.EndWithCause(span, &rerr)
 
@@ -142,7 +142,7 @@ func newGitRemoteListing(remote *gitutil.Remote) (*gitRemoteListing, error) {
 }
 
 func (listing *gitRemoteListing) set(remote *gitutil.Remote) error {
-	payload, err := json.Marshal(remote)
+	payload, err := gitutil.EncodeRemote(remote)
 	if err != nil {
 		return err
 	}
@@ -237,6 +237,16 @@ func liveGitRemoteFromContext(ctx context.Context) *liveGitRemote {
 	return live
 }
 
+// MarkRead notes that the work under ctx reads what the remote's refs are at, which
+// no key names, whether or not the session has listed them already.
+func (repo *RemoteGitRepository) MarkRead(ctx context.Context) {
+	if liveGitRemoteFromContext(ctx) != nil {
+		dagql.MarkLiveRead(ctx)
+		return
+	}
+	dagql.MarkExternalRead(ctx)
+}
+
 // refresh runs fn once per key for this live lookup; concurrent and later
 // callers wait for and share its outcome.
 func (live *liveGitRemote) refresh(key string, fn func() error) error {
@@ -301,11 +311,11 @@ func remoteFromCacheResult(cacheRes any) (*gitutil.Remote, error) {
 		return nil, fmt.Errorf("unexpected cache value type %T", cacheRes)
 	}
 
-	var remote gitutil.Remote
-	if err := json.Unmarshal([]byte(payload), &remote); err != nil {
+	remote, err := gitutil.DecodeRemote([]byte(payload))
+	if err != nil {
 		return nil, fmt.Errorf("decode cached remote: %w", err)
 	}
-	return &remote, nil
+	return remote, nil
 }
 
 func (repo *RemoteGitRepository) Get(ctx context.Context, target *gitutil.Ref) (GitRefBackend, error) {
@@ -326,7 +336,11 @@ func (repo *RemoteGitRepository) Get(ctx context.Context, target *gitutil.Ref) (
 // Fetching only commits and trees keeps that affordable, and the separate
 // mirror leaves full checkouts of the remote free to proceed meanwhile
 // (sparse reads, which share the blobless mirror, wait for it).
+//
+// Which commit it finds, if any, is the remote's to say: it can gain another with
+// the same prefix.
 func (repo *RemoteGitRepository) ResolveShortSHA(ctx context.Context, prefix string) (string, error) {
+	repo.MarkRead(ctx)
 	sha, err := repo.resolveShortSHA(ctx, prefix, false)
 	if !errors.Is(err, gitutil.ErrShortSHANotFound) || repo.Mirror.Self().Blobless {
 		return sha, err
@@ -738,15 +752,15 @@ func trimEntireNodesCache(cacheHome string, limit int64) error {
 	return nil
 }
 
-func (repo *RemoteGitRepository) mount(ctx context.Context, depth int, includeTags bool, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI) error) (retErr error) {
-	return repo.mountFetched(ctx, depth, includeTags, refs, func(ctx context.Context, git *gitutil.GitCLI, _ *gitMirrorFetch) error {
+func (repo *RemoteGitRepository) mount(ctx context.Context, depth int, _ bool, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI) error) (retErr error) {
+	return repo.mountFetched(ctx, depth, refs, func(ctx context.Context, git *gitutil.GitCLI, _ *gitMirrorFetch) error {
 		return fn(ctx, git)
 	})
 }
 
 // mountFetched is mount, also giving fn what the hold's fetch brought when
 // it filled a mirror the hold created (see gitMirrorFetchedPack), or nil.
-func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, includeTags bool, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI, *gitMirrorFetch) error) (retErr error) {
+func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, refs []GitRefBackend, fn func(context.Context, *gitutil.GitCLI, *gitMirrorFetch) error) (retErr error) {
 	return repo.initRemote(ctx, func(ctx context.Context, remote string, created bool) (rerr error) {
 		ident := remoteGitLockPrefix + repo.URL.RedactedRemote()
 		setupCtx, setupOp := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.mirror.setup", wcprof.OpOpts{Ident: ident, WorkType: wcprof.WorkTypeEngine})
@@ -761,14 +775,13 @@ func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, in
 		for i, ref := range refs {
 			remoteRefs[i] = ref.(*RemoteGitRef)
 		}
-		// Whether the commit is in the mirror already, which with includeTags
-		// decides whether a fetch runs: repo.fetch runs for refs to fetch, or
-		// for the tags.
+		// Whether the commit is in the mirror already, which decides whether a
+		// fetch runs.
 		fetchRefs, err := ProfStepValue(ctx, "git.mirror.check", ident, func(ctx context.Context, op *wcprof.Op) ([]*RemoteGitRef, error) {
 			fetchRefs, err := gitRefsToFetch(ctx, git, depth, remoteRefs)
 			switch {
 			case err != nil:
-			case len(fetchRefs) > 0 || includeTags:
+			case len(fetchRefs) > 0:
 				wcprof.Fact(ctx, op.ID(), "fetch.needed", 0)
 			default:
 				wcprof.Fact(ctx, op.ID(), "fetch.skipped", 0)
@@ -778,11 +791,11 @@ func (repo *RemoteGitRepository) mountFetched(ctx context.Context, depth int, in
 		if err != nil {
 			return err
 		}
-		retried, err := repo.fetch(ctx, git, depth, includeTags, fetchRefs)
+		retried, err := repo.fetch(ctx, git, depth, fetchRefs)
 		if err != nil {
 			return err
 		}
-		fetched, err := gitMirrorFetchedForCheckout(remote, created, depth, includeTags, fetchRefs, retried)
+		fetched, err := gitMirrorFetchedForCheckout(remote, created, depth, fetchRefs, retried)
 		if err != nil {
 			return err
 		}
@@ -805,12 +818,12 @@ type gitMirrorFetch struct {
 // gitMirrorFetchedForCheckout returns what the hold's fetch of refs brought
 // into the mirror at gitDir, when it is exactly one commit's history at depth
 // a checkout of that commit at that depth would fetch out of the mirror: the
-// hold created the mirror, and fetched one commit by itself, without tags.
+// hold created the mirror, and fetched one commit by itself.
 // A retry by the commit's named ref fetched the ref's tip instead, whose
 // history can hold more. Otherwise, or when the fetch left more than one
 // pack, it returns nil.
-func gitMirrorFetchedForCheckout(gitDir string, created bool, depth int, includeTags bool, refs []*RemoteGitRef, retried bool) (*gitMirrorFetch, error) {
-	if !created || depth <= 0 || includeTags || len(refs) != 1 || retried {
+func gitMirrorFetchedForCheckout(gitDir string, created bool, depth int, refs []*RemoteGitRef, retried bool) (*gitMirrorFetch, error) {
+	if !created || depth <= 0 || len(refs) != 1 || retried {
 		return nil, nil
 	}
 	return gitMirrorFetchedPack(gitDir, refs[0].SHA, depth)
@@ -892,7 +905,6 @@ func gitRefsToFetch(ctx context.Context, git *gitutil.GitCLI, depth int, refs []
 			}
 		}
 
-		// TODO: should set doFetch if a tag in ls-remote has been updated?
 		if doFetch {
 			fetchRefs = append(fetchRefs, ref)
 		}
@@ -971,15 +983,15 @@ func gitFetchByIDArgs(withTrees bool) []string {
 
 // fetch fetches refs into the mirror; retried says the remote refused a
 // commit and its named ref was fetched instead (see fetchObjects).
-func (repo *RemoteGitRepository) fetch(ctx context.Context, git *gitutil.GitCLI, depth int, includeTags bool, refs []*RemoteGitRef) (retried bool, rerr error) {
-	if len(refs) == 0 && !includeTags {
+func (repo *RemoteGitRepository) fetch(ctx context.Context, git *gitutil.GitCLI, depth int, refs []*RemoteGitRef) (retried bool, rerr error) {
+	if len(refs) == 0 {
 		// Nothing requested: avoid an implicit broad fetch from origin.
 		return false, nil
 	}
 
 	rerr = repo.withFetch(ctx, git, func(ctx context.Context, git *gitutil.GitCLI) error {
 		var err error
-		retried, err = repo.fetchObjects(ctx, git, depth, includeTags, refs)
+		retried, err = repo.fetchObjects(ctx, git, depth, refs)
 		return err
 	})
 	return retried, rerr
@@ -1021,8 +1033,8 @@ func (repo *RemoteGitRepository) withFetch(ctx context.Context, git *gitutil.Git
 // retried says the remote refused a commit, and its named ref was fetched
 // instead. The fetch is recorded as a git.mirror.fetch op, under the mirror's
 // hold when the caller holds it, so a profile tells it from the rest of the hold.
-func (repo *RemoteGitRepository) fetchObjects(ctx context.Context, git *gitutil.GitCLI, depth int, includeTags bool, refs []*RemoteGitRef) (retried bool, rerr error) {
-	if len(refs) == 0 && !includeTags {
+func (repo *RemoteGitRepository) fetchObjects(ctx context.Context, git *gitutil.GitCLI, depth int, refs []*RemoteGitRef) (retried bool, rerr error) {
+	if len(refs) == 0 {
 		return false, nil
 	}
 	ctx, op := wcprof.BeginOp(ctx, wcprof.OpKindIO, "git.mirror.fetch", wcprof.OpOpts{Ident: remoteGitLockPrefix + repo.URL.RedactedRemote(), WorkType: wcprof.WorkTypeEngine})
@@ -1082,11 +1094,6 @@ func (repo *RemoteGitRepository) fetchObjects(ctx context.Context, git *gitutil.
 			}
 		}
 		return nil
-	}
-
-	runFetchTags := func() error {
-		// Keep the hot path tag-free and only hydrate local tag refs when explicitly requested.
-		return runFetch([]string{"refs/tags/*:refs/tags/*"})
 	}
 
 	cleanupScratchFetchRefs := func(refSpecs []string) {
@@ -1150,12 +1157,6 @@ func (repo *RemoteGitRepository) fetchObjects(ctx context.Context, git *gitutil.
 				}
 			}
 			logger.Debug("git fetch named-ref retry succeeded", "remote", repo.URL.Remote(), "refspec_count", len(namedSpecs))
-		}
-	}
-
-	if includeTags {
-		if tagErr := runFetchTags(); tagErr != nil {
-			return retried, fmt.Errorf("failed to hydrate tags for remote %s: %w", repo.URL.Remote(), tagErr)
 		}
 	}
 
@@ -1400,7 +1401,7 @@ func appendFile(path, data string) (rerr error) {
 	return err
 }
 
-func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
+func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, ownTag bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
 	if discardGitDir {
 		var finish func(path, detail string, skipped []string, err error)
 		ctx, finish = startGitSourceTree(ctx)
@@ -1443,7 +1444,7 @@ func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGit
 		checkoutGit := git.New(gitutil.WithWorkTree(checkoutDir), gitutil.WithGitDir(checkoutDirGit))
 
 		var tmpref string
-		err := ref.repo.mountFetched(ctx, depth, includeTags, []GitRefBackend{ref}, func(ctx context.Context, mirrorGit *gitutil.GitCLI, fetched *gitMirrorFetch) error {
+		err := ref.repo.mountFetched(ctx, depth, []GitRefBackend{ref}, func(ctx context.Context, mirrorGit *gitutil.GitCLI, fetched *gitMirrorFetch) error {
 			var err error
 			tmpref, _, err = copyGitCheckout(ctx, checkoutGit, mirrorGit, checkoutDirGit, ref.Ref, depth, fetched)
 			return err
@@ -1466,7 +1467,7 @@ func (ref *RemoteGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGit
 		if upstreamRemote != nil {
 			checkoutRemotes = MergeGitRemotes(nil, remotes)
 		}
-		if err = finishGitCheckout(ctx, checkoutGit, checkoutRemotes, ref.repo.URL.Remote(), ref.Ref, discardGitDir, tmpref, gitCheckoutFresh); err != nil {
+		if err = finishGitCheckout(ctx, checkoutGit, checkoutRemotes, ref.repo.URL.Remote(), gitCheckoutRef(ref.Ref, ownTag), discardGitDir, tmpref, gitCheckoutFresh); err != nil {
 			return err
 		}
 		if !discardGitDir && upstreamRemote != nil {

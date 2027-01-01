@@ -352,7 +352,17 @@ func TestResolveDaggerGetRedirectWritesWorkspaceLock(t *testing.T) {
 	ctx = dagql.ContextWithCache(ctx, cache)
 	ref := "https://127.0.0.1/go"
 
-	resolved, err := ResolveDaggerGetRedirect(ctx, strings.TrimPrefix(ref, "https://")+"@main")
+	// A read plan that is made again pins nothing, and fails where the client's own lookup
+	// would find what it looked up.
+	replay := WithActiveModuleCall(ctx, NewActiveModuleCall(dagql.ObjectResult[*Module]{}, nil))
+	_, err = ResolveDaggerGetRedirect(replay, ref+"@main")
+	require.ErrorContains(t, err, "would record a pin")
+	resolved, err := ResolveDaggerGetRedirect(dagql.WithPlanCacheScope(replay, true), ref+"@main")
+	require.NoError(t, err)
+	require.Equal(t, "https://github.com/dagger/dagger@main", resolved)
+	require.Empty(t, lock.Entries())
+
+	resolved, err = ResolveDaggerGetRedirect(ctx, strings.TrimPrefix(ref, "https://")+"@main")
 	require.NoError(t, err)
 	require.Equal(t, "https://github.com/dagger/dagger@main", resolved)
 	require.EqualValues(t, 1, requests.Load())

@@ -106,6 +106,10 @@ func (*mockServer) WithHostlessClient(context.Context, func(context.Context) err
 	panic("unexpected WithHostlessClient")
 }
 
+func (*mockServer) OpenReplayClient(context.Context, dagql.ObjectResult[*Module]) (func(context.Context) (context.Context, error), func() error, error) {
+	panic("unexpected OpenReplayClient")
+}
+
 func (*mockServer) SharedCloudArtifactClient(context.Context, string) (*engineclient.Client, error) {
 	panic("unexpected SharedCloudArtifactClient")
 }
@@ -206,7 +210,10 @@ func (ms *mockServer) CurrentWorkspaceLock(_ context.Context, requireWritable bo
 }
 
 func (ms *mockServer) CurrentWorkspaceLockDigest(context.Context) (string, error) {
-	return "", nil
+	if ms.workspaceLock == nil {
+		return "", nil
+	}
+	return ms.workspaceLock.Digest()
 }
 
 func (ms *mockServer) SetCurrentWorkspaceLookup(_ context.Context, namespace, operation string, inputs []any, value string) error {

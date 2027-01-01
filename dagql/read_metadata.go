@@ -6,6 +6,13 @@ package dagql
 // it from the field to the request that calls it and never names a field
 // itself: the schema that installs the field decides.
 type ReadMetadata struct {
+	// World is what a call of the field tells the run that makes the call of the
+	// world outside that run's key, which can change while the key stays the
+	// same. Unlike the rest, it is about whether the caller's result can be reused
+	// at all, and not only at another commit. A field that is keyed to its session
+	// or not cached must have a role, its own or one the rest implies (worldRole).
+	World WorldRole
+
 	// PinCaller marks a field whose call dispatches module functions inside
 	// the resolver, as Check.pass and Generator.changeset do. What it
 	// returns depends on those functions' code and reads, which the calling
@@ -44,6 +51,48 @@ type ReadMetadata struct {
 	// returns the result has a record.
 	StaticImplementationField bool
 
+	// Repeatable marks a field whose call a plan may make again whatever it takes,
+	// as a lookup of a Git ref is: it does nothing but read, runs no one's code but that
+	// of an SDK built into the engine, and is given nothing by the client that makes it but
+	// the workspace the client is at. A plan makes the call as a client of its own (ReadPlanCall.Client), so a
+	// field that finds credentials for its client finds none.
+	//
+	// A call of one that the function makes itself, and that read the world outside the
+	// function's key, is a step whose answer the plan compares, whether or not it takes
+	// anything that carries the commit. A result that a plan holds by its recipe is
+	// made again where the cache has lost it, if every call of the recipe is of such a
+	// field.
+	//
+	// What such a step reads of the commit it runs at from outside its inputs, as the
+	// module that the caller is of, it reads again where a plan makes it, of the commit that
+	// the plan is made again for, and its answer is made of that. So the step covers it.
+	Repeatable bool
+
+	// PlannedReads marks a field whose hook reads all that a call of it reads of the
+	// world, and names the call's result by what it read with a manifest digest, as that
+	// of a Git tree with the tags of its remote does. A call of one that the function
+	// makes itself is a step whose answer the plan compares, as that of a Repeatable
+	// field is. But the call is only planned again, by the plan's own client: its result
+	// is what the cache has for the digest, or the digest alone. Where a call has no such
+	// digest, the plan has nothing to compare what its hook read of the world by: the call
+	// is a step as that of any field is that takes what the commit changes, and a function
+	// that made it has no record if the hook read any.
+	PlannedReads bool
+
+	// ReadsOwner marks a field that reads what the owner of its receiver has, as the
+	// file of a workspace on a client's host does. The client that makes the call is not
+	// asked for it and lends it nothing, so a plan makes the call again as the caller of
+	// the function, on what the receiver is there. The call is a step of the plan
+	// though it is keyed to its session.
+	ReadsOwner bool
+
+	// ReadAnswer says what a plan compares of a value that the field returned, where
+	// that isn't the whole of the value: the tag that a release tag's ref is, and not the
+	// checkout that it is a ref of. Such a result carries the commit still, so the
+	// record reads through it as well (PassthroughHandle). With ok false, the result
+	// is compared as that of any other field.
+	ReadAnswer func(val Typed) (answer string, ok bool)
+
 	// HandleIdentity marks a field that hands a handle through: a handle's ID
 	// (<Type>.id), and loading a result from its ID (load<Type>FromID,
 	// Query.node). A call of it that the function makes itself is no step, and
@@ -67,8 +116,8 @@ type ReadMetadata struct {
 	// cached: each call runs, whatever it did before.
 	//
 	// A call of it that the function makes itself is a step that a plan makes
-	// again, and one that is made before every step that takes no result of
-	// another, since the calls that follow it must find what it served. The
+	// again: after those that had returned when the function made it, and before
+	// all others, since the calls that follow it must find what it served. The
 	// step is kept whether or not a later step takes its result.
 	//
 	// Its resolver says what the call did, as the answer the plan compares
@@ -87,7 +136,33 @@ type ReadMetadata struct {
 // the call sets no pin by it. It is the one rule for the two places that
 // make the call: the collector, for a call the function makes itself and that
 // returned (recordRead), and a plan made again for another commit, where the
-// call is a step (replayReadStep).
-func (m ReadMetadata) readsCovered() bool {
-	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect
+// call is a step (planReplay.step).
+//
+// compared is whether the call is a step whose answer the plan compares, which covers it
+// for a field that is Repeatable.
+func (m ReadMetadata) readsCovered(compared bool) bool {
+	return m.AmbientHandle || m.StaticImplementationField || m.CallIdentity || m.ClientEffect || m.ReadsOwner ||
+		m.Repeatable && compared
+}
+
+// readsWorldAgain is whether a call of the field can read the world where a plan makes it
+// again, whatever the call that the plan is of read, so that the plan makes it as a client
+// of its own (planReplay.step). It is for a step that is Repeatable, but for a handle that
+// is only derived from what the commit changes (takes): that one reads nothing. A hook
+// reads what it does (PlannedReads) whether or not the plan compares the call.
+func (m ReadMetadata) readsWorldAgain(compared, takes bool) bool {
+	return m.PlannedReads || m.Repeatable && (compared || !takes)
+}
+
+// readAnswer is what a plan compares of a result that the field returned, if the field
+// says that it isn't the whole of it (ReadAnswer).
+func (m ReadMetadata) readAnswer(res AnyResult) (string, bool) {
+	if m.ReadAnswer == nil || res == nil {
+		return "", false
+	}
+	val, ok := res.DerefValue()
+	if !ok || val.Unwrap() == nil {
+		return "", false
+	}
+	return m.ReadAnswer(val.Unwrap())
 }

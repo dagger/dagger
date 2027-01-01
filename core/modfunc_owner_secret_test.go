@@ -232,10 +232,10 @@ func TestFailedFunctionCallDeclinesReuseAsASuccessfulOneDoes(t *testing.T) {
 					return res, errors.New("the function failed")
 				}),
 			}.Install(srv)
-			scoped, scopes := dagql.WithCallScopes(ctx)
+			report := dagql.NewCallReport()
 			var res dagql.ObjectResult[*Agent]
-			require.Error(t, srv.Select(scoped, srv.Root(), &res, dagql.Selector{Field: field}))
-			require.Equal(t, tc.declined, scopes.ReuseDeclined())
+			require.Error(t, srv.Select(dagql.ContextWithCallReport(ctx, report), srv.Root(), &res, dagql.Selector{Field: field}))
+			require.Equal(t, tc.declined, report.ReuseDeclined())
 		})
 	}
 }

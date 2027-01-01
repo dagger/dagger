@@ -2,15 +2,16 @@ package dagql
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// callScopesTest makes calls the way a resolver's own calls reach the cache.
-type callScopesTest struct {
+// standForCallsTest makes calls the way a resolver's own calls reach the cache.
+type standForCallsTest struct {
 	t       *testing.T
 	ctx     context.Context
 	c       *Cache
@@ -18,109 +19,164 @@ type callScopesTest struct {
 	session string
 }
 
-func newCallScopesTest(t *testing.T) *callScopesTest {
+func newStandForCallsTest(t *testing.T) *standForCallsTest {
 	ctx, c, srv := persistedListTestCache(t, filepath.Join(t.TempDir(), "cache.db"))
-	return &callScopesTest{t: t, ctx: currentEntryTestSession(ctx, c, "session-1"), c: c, srv: srv, session: "session-1"}
+	return &standForCallsTest{t: t, ctx: currentEntryTestSession(ctx, c, "session-1"), c: c, srv: srv, session: "session-1"}
 }
 
-// call makes field's call under ctx. A session-bound call is keyed per
-// session; a cached call with ttl keeps its result that many seconds.
-func (s *callScopesTest) call(ctx context.Context, field string, sessionBound, doNotCache bool, ttl int64, fn func(context.Context) (AnyResult, error)) AnyResult {
-	s.t.Helper()
+// tryCall makes field's call under ctx, which is keyed by implicit, and is
+// cached unless doNotCache is set. A cached call with ttl keeps its result that
+// many seconds. The call answers with its field's name unless fn is given.
+func (s *standForCallsTest) tryCall(ctx context.Context, field string, implicit *ResultCallArg, doNotCache bool, ttl int64, fn func(context.Context) (AnyResult, error)) (AnyResult, error) {
 	frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type())}
-	if sessionBound {
-		arg, err := resultCallArgFromInput(ctx, PerSessionInput.Name, NewString(s.session), false)
-		require.NoError(s.t, err)
-		frame.ImplicitInputs = []*ResultCallArg{arg}
+	if implicit != nil {
+		frame.ImplicitInputs = []*ResultCallArg{implicit}
 	}
-	if fn == nil {
-		fn = func(context.Context) (AnyResult, error) { return NewResultForCall(String(field), frame) }
-	}
-	res, err := s.c.GetOrInitCall(ctx, s.session, s.srv, &CallRequest{ResultCall: frame, TTL: ttl, DoNotCache: doNotCache, IsPersistable: true}, fn)
+	return s.c.GetOrInitCall(ctx, s.session, s.srv, &CallRequest{ResultCall: frame, TTL: ttl, DoNotCache: doNotCache, IsPersistable: true}, func(ctx context.Context) (AnyResult, error) {
+		if fn != nil {
+			if res, err := fn(ctx); res != nil || err != nil {
+				return res, err
+			}
+		}
+		return NewResultForCall(String(field), frame)
+	})
+}
+
+func (s *standForCallsTest) call(ctx context.Context, field string, implicit *ResultCallArg, ttl int64, fn func(context.Context) (AnyResult, error)) AnyResult {
+	s.t.Helper()
+	res, err := s.tryCall(ctx, field, implicit, false, ttl, fn)
 	require.NoError(s.t, err)
 	return res
 }
 
-func (s *callScopesTest) expiresAt(res AnyResult) int64 {
-	s.c.egraphMu.RLock()
-	defer s.c.egraphMu.RUnlock()
-	return res.cacheSharedResult().expiresAtUnix
-}
-
-func TestCallScopesRecordWhatALaterSessionWouldCallAgain(t *testing.T) {
-	s := newCallScopesTest(t)
-
-	ctx, scopes := WithCallScopes(s.ctx)
-	s.call(ctx, "kept", false, false, 0, nil)
-	require.Empty(t, scopes.SessionBound(), "a call cached across sessions doesn't bind its caller")
-	require.Zero(t, scopes.ExpiresAtUnix())
-
-	ctx, scopes = WithCallScopes(s.ctx)
-	s.call(ctx, "per-session", true, false, 0, nil)
-	require.Equal(t, "per-session", scopes.SessionBound())
-
-	// An uncached call runs again each time, so the calls it makes count
-	// as the caller's own.
-	ctx, scopes = WithCallScopes(s.ctx)
-	s.call(ctx, "routing", false, true, 0, func(ctx context.Context) (AnyResult, error) {
-		return s.call(ctx, "routed-per-session", true, false, 0, nil), nil
-	})
-	require.Equal(t, "routed-per-session", scopes.SessionBound())
-
-	// A cached call's result stands for the calls its resolver makes.
-	ctx, scopes = WithCallScopes(s.ctx)
-	s.call(ctx, "wrapper", false, false, 0, func(ctx context.Context) (AnyResult, error) {
-		return s.call(ctx, "wrapped-per-session", true, false, 0, nil), nil
-	})
-	require.Empty(t, scopes.SessionBound())
-}
-
-// A call kept for a time binds its caller to the expiry of its result, which
-// a cache hit doesn't extend, and ExpireBy gives the caller's result that
-// expiry.
-func TestCallScopesLimitTheCallersExpiry(t *testing.T) {
-	s := newCallScopesTest(t)
-	first := s.call(s.ctx, "timed", false, false, 3600, nil)
-	expiry := s.expiresAt(first)
-	require.NotZero(t, expiry)
-
-	time.Sleep(1100 * time.Millisecond)
-	var hit AnyResult
-	outer := s.call(s.ctx, "standing-for-timed", false, false, 0, func(ctx context.Context) (AnyResult, error) {
-		scoped, scopes := WithCallScopes(ctx)
-		hit = s.call(scoped, "timed", false, false, 3600, nil)
-		require.Equal(t, expiry, scopes.ExpiresAtUnix(), "the hit keeps its result's expiry")
-		require.Empty(t, scopes.SessionBound(), "a time limit doesn't bind the caller to its session")
-		ExpireBy(ctx, scopes.ExpiresAtUnix())
-		return NewResultForCall(String("outer"), CurrentCall(ctx))
-	})
-	require.True(t, hit.HitCache())
-	require.Equal(t, expiry, s.expiresAt(outer), "the caller's result expires with the result it stands for")
-
-	// Without ExpireBy, a result without a TTL doesn't expire.
-	plain := s.call(s.ctx, "standing-for-nothing", false, false, 0, nil)
-	require.Zero(t, s.expiresAt(plain))
-}
-
-// An implicit input declared session-scoped binds its call to the session
-// whenever it has a value, as a tag lookup's scope does; empty, as for a
-// digest, it doesn't.
-func TestCallScopesRecordDeclaredSessionScopedInputs(t *testing.T) {
-	s := newCallScopesTest(t)
-	const name = "test-session-scope"
-	SessionScopedInput(name)
-	scoped := func(field, value string) string {
-		ctx, scopes := WithCallScopes(s.ctx)
-		frame := &ResultCall{Kind: ResultCallKindField, Field: field, Type: NewResultCallType(String("").Type())}
-		arg, err := resultCallArgFromInput(ctx, name, NewString(value), false)
-		require.NoError(t, err)
-		frame.ImplicitInputs = []*ResultCallArg{arg}
-		_, err = s.c.GetOrInitCall(ctx, s.session, s.srv, &CallRequest{ResultCall: frame, IsPersistable: true}, func(context.Context) (AnyResult, error) {
-			return NewResultForCall(String(field), frame)
-		})
-		require.NoError(t, err)
-		return scopes.SessionBound()
+// tryHit is tryCall for a call the cache must answer. A resolver runs on a
+// goroutine of its own, so it returns what is wrong for the test to fail on.
+func (s *standForCallsTest) tryHit(ctx context.Context, field string, implicit *ResultCallArg, ttl int64) error {
+	res, err := s.tryCall(ctx, field, implicit, false, ttl, nil)
+	if err == nil && !res.HitCache() {
+		return fmt.Errorf("the call of %s ran", field)
 	}
-	require.Equal(t, "session-scoped", scoped("session-scoped", "session-1"))
-	require.Empty(t, scoped("unscoped", ""))
+	return err
+}
+
+// input is the implicit input name with the value.
+func (s *standForCallsTest) input(name, value string) *ResultCallArg {
+	s.t.Helper()
+	arg, err := resultCallArgFromInput(s.ctx, name, NewString(value), false)
+	require.NoError(s.t, err)
+	return arg
+}
+
+// bound is whether the result is its session's only.
+func (s *standForCallsTest) bound(res AnyResult) bool {
+	return res.cacheSharedResult().boundSession != ""
+}
+
+// A result that stands for the calls its resolver makes is its session's own as
+// soon as one of them is keyed to the session, which a later session would make
+// again, and is reused by every session otherwise.
+func TestStandForCallsBindsToTheSessionOfACallKeyedToIt(t *testing.T) {
+	s := newStandForCallsTest(t)
+	const scope = "test-session-scope"
+	SessionScopedInput(scope)
+	perSession := s.input(PerSessionInput.Name, s.session)
+	s.call(s.ctx, "warm", perSession, 0, nil)
+
+	for _, tc := range []struct {
+		name string
+		// calls are what the resolver does once it stands for its calls.
+		calls func(ctx context.Context) error
+		bound bool
+	}{
+		{"a call cached across sessions", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "kept", nil, false, 0, nil)
+			return err
+		}, false},
+		{"a call keyed to its session", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "per-session", perSession, false, 0, nil)
+			return err
+		}, true},
+		{"a call keyed to its session that the cache answers", func(ctx context.Context) error {
+			return s.tryHit(ctx, "warm", perSession, 0)
+		}, true},
+		{"a call keyed to its session that fails", func(ctx context.Context) error {
+			failure := errors.New("the call failed")
+			_, err := s.tryCall(ctx, "failing-per-session", perSession, false, 0, func(context.Context) (AnyResult, error) {
+				return nil, failure
+			})
+			if !errors.Is(err, failure) {
+				return fmt.Errorf("the call ended with %w, not its failure", err)
+			}
+			return nil
+		}, true},
+		// An uncached call runs again each time, so the calls it makes are the
+		// resolver's own.
+		{"an uncached call that makes one keyed to its session", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "routing", nil, true, 0, func(ctx context.Context) (AnyResult, error) {
+				return s.tryCall(ctx, "routed-per-session", perSession, false, 0, nil)
+			})
+			return err
+		}, true},
+		{"an uncached call keyed to its session", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "uncached-per-session", perSession, true, 0, nil)
+			return err
+		}, false},
+		// A cached call's result stands for the calls its resolver makes.
+		{"a cached call that makes one keyed to its session", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "wrapper", nil, false, 0, func(ctx context.Context) (AnyResult, error) {
+				return s.tryCall(ctx, "wrapped-per-session", perSession, false, 0, nil)
+			})
+			return err
+		}, false},
+		// An implicit input declared session-scoped keys its call to the session
+		// whenever it has a value, as a tag lookup's scope does; empty, as for a
+		// digest, it doesn't.
+		{"a call with a session-scoped input", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "session-scoped", s.input(scope, s.session), false, 0, nil)
+			return err
+		}, true},
+		{"a call whose session-scoped input is empty", func(ctx context.Context) error {
+			_, err := s.tryCall(ctx, "unscoped", s.input(scope, ""), false, 0, nil)
+			return err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := s.call(s.ctx, "stands for "+tc.name, nil, 0, func(ctx context.Context) (AnyResult, error) {
+				StandForCalls(ctx)
+				return nil, tc.calls(ctx)
+			})
+			require.Equal(t, tc.bound, s.bound(res))
+		})
+	}
+
+	// A resolver that doesn't say so stands for none of its calls: its key must
+	// name what they read.
+	plain := s.call(s.ctx, "stands for nothing", nil, 0, func(ctx context.Context) (AnyResult, error) {
+		_, err := s.tryCall(ctx, "per-session", perSession, false, 0, nil)
+		return nil, err
+	})
+	require.False(t, s.bound(plain))
+}
+
+// A call made once the resolver has returned is not the resolver's, though it
+// is made under the facts of its run, as the calls of the run's publication are.
+func TestStandForCallsEndsWithTheResolver(t *testing.T) {
+	s := newStandForCallsTest(t)
+	var facts *runFacts
+	s.call(s.ctx, "outer", nil, 0, func(ctx context.Context) (AnyResult, error) {
+		StandForCalls(ctx)
+		facts = runFactsFrom(ctx)
+		return nil, nil
+	})
+
+	late := func(field string) {
+		s.call(withRunFacts(s.ctx, facts), field, s.input(PerSessionInput.Name, s.session), 60, nil)
+	}
+	late("late")
+	require.False(t, facts.bound.Load())
+
+	// The same call, while the run stands for its calls.
+	facts.standsForCalls.Store(true)
+	late("in time")
+	require.True(t, facts.bound.Load())
 }

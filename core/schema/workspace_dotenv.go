@@ -169,31 +169,20 @@ func checkoutOfRef(ctx context.Context, query *core.Query, clientID string, ref 
 		return "", err
 	}
 	for _, checkout := range slices.Backward(checkouts) {
-		var repos []dagql.ObjectResult[*core.GitRepository]
-		if local, ok := checkout.Repo.Self().Backend.(*core.LocalGitRepository); ok && local.Committed.Self() != nil {
-			// The repository a ref's workspace is made of (see committedGitRef).
-			committed, err := committedRepository(ctx, srv, local)
-			if err != nil {
-				return "", err
-			}
-			repos = append(repos, committed)
+		same, err := repositoryHoldsRef(ctx, srv, checkout.Repo, want.Ref, wantDigest.String())
+		if err != nil {
+			return "", err
 		}
-		repos = append(repos, checkout.Repo)
-		for _, repo := range repos {
-			same, err := repositoryHoldsRef(ctx, srv, repo, want.Ref, wantDigest.String())
-			if err != nil {
-				return "", err
-			}
-			if same {
-				return checkout.Path, nil
-			}
+		if same {
+			return checkout.Path, nil
 		}
 	}
 	return "", nil
 }
 
 // repositoryHoldsRef reports whether repo has the commit want names, and the
-// ref there is the one identified by wantDigest.
+// ref there is the one identified by wantDigest, or the one a workspace of that
+// ref is made of is (see committedGitRef).
 func repositoryHoldsRef(
 	ctx context.Context,
 	srv *dagql.Server,
@@ -225,7 +214,18 @@ func repositoryHoldsRef(
 	if err != nil {
 		return false, err
 	}
-	return foundDigest.String() == wantDigest, nil
+	if foundDigest.String() == wantDigest {
+		return true, nil
+	}
+	committed, err := committedGitRef(ctx, found)
+	if err != nil || committed.Self() == nil {
+		return false, err
+	}
+	committedDigest, err := committed.ContentPreferredDigest(ctx)
+	if err != nil {
+		return false, err
+	}
+	return committedDigest.String() == wantDigest, nil
 }
 
 // checkoutAddressPath returns where in ws, from its root, a local address names
@@ -480,7 +480,7 @@ func checkoutIgnores(ctx context.Context, root, p string) (bool, error) {
 		include[i] = dagql.String(rule)
 	}
 	var dir dagql.ObjectResult[*core.Directory]
-	if err := srv.Select(ctx, srv.Root(), &dir,
+	if err := srv.Select(dagql.WithFreshReads(ctx), srv.Root(), &dir,
 		dagql.Selector{Field: "host"},
 		dagql.Selector{Field: "directory", Args: []dagql.NamedInput{
 			{Name: "path", Value: dagql.NewString(root)},

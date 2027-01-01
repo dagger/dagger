@@ -3252,7 +3252,7 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 		// the entry's transfer revision, which the note keeps.
 		if !row.expired && !row.keptExpired {
 			for _, read := range commit.prep.reads[row.ordinal] {
-				c.indexMergedReadLocked(ctx, row.res, read, true)
+				c.indexMergedReadLocked(ctx, row.res, read, true, 0, commit.now)
 			}
 		}
 		// The sender's entry stores the record: the Cloud's, with the
@@ -3308,25 +3308,22 @@ func (c *Cache) applyMergedIdentitiesLocked(ctx context.Context, commit *valueMe
 
 // takeReturnedReadsLocked indexes on res reads, what the calls that returned it
 // read, brought by a row that expires at expiresAtUnix. As for a call, a row
-// past its expiry at now brings none. A record is a call's, and can come
-// without its call, so it brings res the row's expiry as a call does
-// (takeMergedExpiryLocked). Requires egraphMu for writing.
+// past its expiry at now brings none. A record answers calls no longer than the
+// value that it came with stands, and leaves the expiry of res as it is: res can be
+// an entry that was here before. Requires egraphMu for writing.
 func (c *Cache) takeReturnedReadsLocked(ctx context.Context, res *sharedResult, reads []*decodedRead, expiresAtUnix, now int64) {
-	if len(reads) == 0 || expiresAtUnix != 0 && expiresAtUnix <= now {
+	if expiredAt(expiresAtUnix, now) {
 		return
 	}
-	if expiresAtUnix != 0 {
-		c.takeMergedExpiryLocked(res, expiresAtUnix)
-	}
 	for _, read := range reads {
-		c.indexMergedReadLocked(ctx, res, read, false)
+		c.indexMergedReadLocked(ctx, res, read, false, expiresAtUnix, now)
 	}
 }
 
 // takeMergedExpiryLocked gives res the expiry of a row that brings a call
-// that returned its entry, or the record of one: as a local cache does when a
-// call returns an existing entry, the entry takes the earliest expiry of its
-// calls, though the entry was here before. Requires egraphMu for writing.
+// that returned its entry, though the entry was here before: a call that stands for
+// a shorter time than its entry is not sent as a call of it, but as a record
+// (bindCallLocked). Requires egraphMu for writing.
 func (c *Cache) takeMergedExpiryLocked(res *sharedResult, expiresAtUnix int64) {
 	res.expiresAtUnix = mergeSharedResultExpiryUnix(res.expiresAtUnix, expiresAtUnix)
 	c.noteSavedEntryLocked(res.id)

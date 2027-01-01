@@ -114,7 +114,7 @@ func (c *Cache) followRun(ctx context.Context, oc *ongoingCall, fw *foreignWaite
 	}
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
-	if fw.excludedBy != "" || oc.persistDecline.isReuseDeclined() {
+	if fw.excludedBy != "" || oc.facts.apart.Load() {
 		return nil
 	}
 	cp := oc.runTelemetry.Follow(ctx, spans)

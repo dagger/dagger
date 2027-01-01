@@ -212,7 +212,10 @@ type GitCommitMetadata struct {
 }
 
 type GitRefBackend interface {
-	Tree(ctx context.Context, srv *dagql.Server, discard bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (checkout *Directory, err error)
+	// Tree checks the ref out. A checkout with .git has no tags but one: with
+	// ownTag, that of a tag has it, at the commit that the ref names. Any others
+	// are added to the checkout after (see addGitTags).
+	Tree(ctx context.Context, srv *dagql.Server, discard bool, depth int, ownTag bool, remotes []GitRemote, upstreamRemote *string) (checkout *Directory, err error)
 
 	// mount mounts the ref and executes the given function with a context
 	// descending from ctx, as GitRepositoryBackend.mount does.
@@ -434,6 +437,8 @@ func (repo *GitRepository) LoadRemote(ctx context.Context) (*gitutil.Remote, err
 // tags and branches move, that owner's client may be gone (see remoteSession),
 // and the clients of one session can have checkouts of their own.
 func (repo *GitRepository) loadCompleteRemote(ctx context.Context, local *LocalGitRepository) (*gitutil.Remote, error) {
+	// The refs are the checkout's own, on its client's host, which no key names.
+	dagql.MarkExternalRead(ctx)
 	_, owner, err := scopedSession(ctx)
 	if err != nil {
 		return nil, err
@@ -482,7 +487,7 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 	defer repo.remoteMu.Unlock()
 
 	var session string
-	_, isRemote := repo.Backend.(*RemoteGitRepository)
+	remoteRepo, isRemote := repo.Backend.(*RemoteGitRepository)
 	if isRemote {
 		if clientMetadata, err := engine.ClientMetadataFromContext(ctx); err == nil {
 			session = clientMetadata.SessionID
@@ -493,6 +498,9 @@ func (repo *GitRepository) LoadStorageRemote(ctx context.Context) (*gitutil.Remo
 		held = repo.Remote
 	}
 	live := isRemote && liveGitRemoteFromContext(ctx) != nil
+	if isRemote {
+		remoteRepo.MarkRead(ctx)
+	}
 	if !live && held != nil && (held.Refs != nil || held.Symrefs != nil) && repo.remoteSession == session {
 		wcprof.Fact(ctx, 0, factRemoteCached, 0)
 		return held, nil
@@ -569,6 +577,11 @@ const maxRevisionFetchDepth = 1 << 16
 // is used when changing authentication so metadata loaded with one credential
 // set cannot be reused with another.
 func (repo *GitRepository) CloneWithBackend(backend GitRepositoryBackend) *GitRepository {
+	if local, ok := backend.(*LocalGitRepository); ok && local.Checkout != nil {
+		// Publishing the clone writes its attached checkout to its backend,
+		// while refs of repo are identified by the checkout of theirs.
+		backend = &LocalGitRepository{Checkout: local.Checkout}
+	}
 	clone := &GitRepository{
 		URL:            repo.URL,
 		Remotes:        CloneGitRemotes(repo.Remotes),
@@ -756,6 +769,19 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		repo.HistorySource = source
 		owned = append(owned, source)
 	}
+	if repo.Checkout != nil {
+		if err := repo.Checkout.validate(); err != nil {
+			return nil, err
+		}
+		git, err := attachLazyInput(attach, repo.Checkout.Git, "git checkout workspace")
+		if err != nil {
+			return nil, err
+		}
+		checkout := *repo.Checkout
+		checkout.Git = git
+		repo.Checkout = &checkout
+		owned = append(owned, git)
+	}
 	if repo.Upstream.Self() != nil {
 		if err := repo.validateUpstream(); err != nil {
 			return nil, err
@@ -856,12 +882,13 @@ type persistedGitRemotePayload struct {
 type persistedLocalGitRepositoryPayload struct {
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
-	DirectoryResultID     uint64                    `json:"directoryResultID"`
+	DirectoryResultID     uint64                    `json:"directoryResultID,omitempty"`
 	CommittedResultID     uint64                    `json:"committedResultID,omitempty"`
 	CommittedCheckout     bool                      `json:"committedCheckout,omitempty"`
 	Edited                bool                      `json:"edited,omitempty"`
 	CheckoutBase          *persistedGitCheckoutBase `json:"checkoutBase,omitempty"`
 	Scoped                bool                      `json:"scoped,omitempty"`
+	Checkout              *persistedLiveGitCheckout `json:"checkout,omitempty"`
 }
 
 type persistedGitCheckoutBase struct {
@@ -974,14 +1001,17 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 	if repo == nil {
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted git repository: nil repository")
 	}
-	remoteJSON, err := json.Marshal(repo.Remote)
-	if err != nil {
-		return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted git repository remote: %w", err)
-	}
 	payload := persistedGitRepositoryPayload{
 		DiscardGitDir:  repo.DiscardGitDir,
-		RemoteJSON:     remoteJSON,
 		UpstreamRemote: repo.UpstreamRemote,
+	}
+	// The state of a live checkout holds its listing.
+	if local, ok := repo.Backend.(*LocalGitRepository); !ok || local.Checkout == nil {
+		remoteJSON, err := gitutil.EncodeRemote(repo.Remote)
+		if err != nil {
+			return dagql.PersistedObjectEncoding{}, fmt.Errorf("marshal persisted git repository remote: %w", err)
+		}
+		payload.RemoteJSON = remoteJSON
 	}
 	for _, remote := range repo.Remotes {
 		payload.Remotes = append(payload.Remotes, persistedGitRemotePayload(remote))
@@ -991,16 +1021,19 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 	}
 	switch backend := repo.Backend.(type) {
 	case *LocalGitRepository:
-		dirID, err := encodePersistedObjectRef(enc, backend.Directory, "git repository directory")
-		if err != nil {
-			return dagql.PersistedObjectEncoding{}, err
-		}
 		payload.Form = persistedGitRepositoryFormLocal
 		payload.Local = &persistedLocalGitRepositoryPayload{
-			DirectoryResultID: dirID,
 			CommittedCheckout: backend.CommittedCheckout,
 			Edited:            backend.Edited,
 			Scoped:            backend.Scoped,
+		}
+		// A live checkout has no directory until a read needs one.
+		if backend.Checkout == nil {
+			dirID, err := encodePersistedObjectRef(enc, backend.Directory, "git repository directory")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.DirectoryResultID = dirID
 		}
 		if backend.Committed.Self() != nil {
 			committedID, err := encodePersistedObjectRef(enc, backend.Committed, "git repository committed directory")
@@ -1008,6 +1041,13 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 				return dagql.PersistedObjectEncoding{}, err
 			}
 			payload.Local.CommittedResultID = committedID
+		}
+		if checkout := backend.Checkout; checkout != nil {
+			live, err := checkout.encodePersisted(enc, repo.Remote)
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+			payload.Local.Checkout = live
 		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
@@ -1068,15 +1108,16 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 	if err := json.Unmarshal(payload, &persisted); err != nil {
 		return nil, fmt.Errorf("decode persisted git repository payload: %w", err)
 	}
-	var remote gitutil.Remote
+	remote := &gitutil.Remote{}
 	if len(persisted.RemoteJSON) > 0 && string(persisted.RemoteJSON) != "null" {
-		if err := json.Unmarshal(persisted.RemoteJSON, &remote); err != nil {
+		var err error
+		if remote, err = gitutil.DecodeRemote(persisted.RemoteJSON); err != nil {
 			return nil, fmt.Errorf("decode persisted git repository remote: %w", err)
 		}
 	}
 
 	repo := &GitRepository{
-		Remote:         &remote,
+		Remote:         remote,
 		DiscardGitDir:  persisted.DiscardGitDir,
 		UpstreamRemote: persisted.UpstreamRemote,
 	}
@@ -1091,17 +1132,27 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 		if persisted.Local == nil {
 			return nil, fmt.Errorf("decode persisted git repository: missing local payload")
 		}
-		dir, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.DirectoryResultID, "git repository directory")
-		if err != nil {
-			return nil, err
+		backend := &LocalGitRepository{CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited, Scoped: persisted.Local.Scoped}
+		if persisted.Local.Checkout == nil {
+			dir, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.DirectoryResultID, "git repository directory")
+			if err != nil {
+				return nil, err
+			}
+			backend.Directory = dir
 		}
-		backend := &LocalGitRepository{Directory: dir, CommittedCheckout: persisted.Local.CommittedCheckout, Edited: persisted.Local.Edited, Scoped: persisted.Local.Scoped}
 		if persisted.Local.CommittedResultID != 0 {
 			committed, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.CommittedResultID, "git repository committed directory")
 			if err != nil {
 				return nil, err
 			}
 			backend.Committed = committed
+		}
+		if checkout := persisted.Local.Checkout; checkout != nil {
+			live, listing, err := checkout.decode(ctx, dec)
+			if err != nil {
+				return nil, err
+			}
+			backend.Checkout, repo.Remote = live, listing
 		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
@@ -1277,11 +1328,13 @@ func (*GitCommit) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 	}, nil
 }
 
-func (ref *GitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool) (*Directory, error) {
-	return ref.Backend.Tree(ctx, srv, ref.Repo.Self().DiscardGitDir || discardGitDir, depth, includeTags, ref.Repo.Self().Remotes, ref.Repo.Self().UpstreamRemote)
+// Tree is the tree of the ref, with no tag in its .git but the ref's own.
+func (ref *GitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int) (*Directory, error) {
+	return ref.Backend.Tree(ctx, srv, ref.Repo.Self().DiscardGitDir || discardGitDir, depth, true, ref.Repo.Self().Remotes, ref.Repo.Self().UpstreamRemote)
 }
 
-func (commit *GitCommit) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool) (*Directory, error) {
+// Tree is the tree of the commit, with no tag in its .git.
+func (commit *GitCommit) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int) (*Directory, error) {
 	if commit == nil || commit.Ref == nil {
 		return nil, fmt.Errorf("git commit tree: missing commit")
 	}
@@ -1289,14 +1342,14 @@ func (commit *GitCommit) Tree(ctx context.Context, srv *dagql.Server, discardGit
 	if commit.Repo.Self().DiscardGitDir || discardGitDir {
 		prefetchDepth = 1
 	}
-	if err := commit.prefetch(ctx, prefetchDepth, includeTags); err != nil {
+	if err := commit.prefetch(ctx, prefetchDepth); err != nil {
 		return nil, err
 	}
 	backend, err := commit.Repo.Self().Backend.Get(ctx, commit.Ref)
 	if err != nil {
 		return nil, err
 	}
-	return backend.Tree(ctx, srv, commit.Repo.Self().DiscardGitDir || discardGitDir, depth, includeTags, commit.Repo.Self().Remotes, commit.Repo.Self().UpstreamRemote)
+	return backend.Tree(ctx, srv, commit.Repo.Self().DiscardGitDir || discardGitDir, depth, false, commit.Repo.Self().Remotes, commit.Repo.Self().UpstreamRemote)
 }
 
 func (commit *GitCommit) Metadata(ctx context.Context) (*GitCommitMetadata, error) {
@@ -1317,8 +1370,15 @@ func (commit *GitCommit) Metadata(ctx context.Context) (*GitCommitMetadata, erro
 	}
 
 	var out []byte
-	if ref, ok := commit.Backend.(*RemoteGitRef); ok {
+	switch ref := commit.Backend.(type) {
+	case *RemoteGitRef:
 		out = ref.repo.mirroredCommit(ctx, commit.Ref.SHA)
+	case *LocalGitRef:
+		// A live checkout's commit came with the description of its refs, unless it
+		// was too large to.
+		if checkout := ref.repo.Checkout; checkout != nil && checkout.State.HeadSha == commit.Ref.SHA && len(checkout.State.HeadCommit) > 0 {
+			out = checkout.State.HeadCommit
+		}
 	}
 	if out == nil {
 		err := commit.Backend.mount(ctx, 1, false, func(ctx context.Context, git *gitutil.GitCLI) error {
@@ -1353,8 +1413,8 @@ func (commit *GitCommit) PrefillMetadata(meta *GitCommitMetadata) {
 	}
 }
 
-func (commit *GitCommit) prefetch(ctx context.Context, depth int, includeTags bool) error {
-	return commit.Mount(ctx, depth, includeTags, nil)
+func (commit *GitCommit) prefetch(ctx context.Context, depth int) error {
+	return commit.Mount(ctx, depth, false, nil)
 }
 
 // Mount mounts the commit's repository with this commit available at the
@@ -1543,15 +1603,11 @@ func fetchGitCheckout(ctx context.Context, checkoutGit *gitutil.GitCLI, cloneURL
 
 	tmpref := "refs/dagger.tmp/" + rand.Text()
 
-	// TODO: maybe this should use --no-tags by default, but that's a breaking change :(
-	// also, we currently don't do any special work to ensure that the fetched
-	// tags are consistent with the GitRepository.Remote (oops)
-	//
 	// A source whose history is cut, such as the reconstruction of a shallow
 	// clone, cuts the checkout's at the same commits. Without --update-shallow
 	// git fetches the objects but refuses the ref, and the checkout has
 	// commits whose parents it lacks.
-	args := []string{"fetch", "-u", "--update-shallow"}
+	args := []string{"fetch", "-u", "--no-tags", "--update-shallow"}
 	if depth > 0 {
 		args = append(args, fmt.Sprintf("--depth=%d", depth))
 	}
@@ -1590,8 +1646,8 @@ const (
 // objects with pack-objects instead (see packGitClosure), falling back to the
 // fetch on any failure; gitDir, the checkout's git directory, is discarded
 // whole before the fallback. The result is the same either way: ref's
-// history in the checkout's own object database under the returned tmpref,
-// and the tags a fetch would have followed. method reports which copy ran.
+// history in the checkout's own object database under the returned tmpref.
+// method reports which copy ran.
 func copyGitCheckout(ctx context.Context, checkoutGit, source *gitutil.GitCLI, gitDir string, ref *gitutil.Ref, depth int, fetched *gitMirrorFetch) (tmpref, method string, _ error) {
 	sourceURL, err := source.URL(ctx)
 	if err != nil {
@@ -1675,10 +1731,7 @@ func copyGitFile(src, dst string) (rerr error) {
 }
 
 // packGitCheckout initializes the checkout like fetchGitCheckout and gives it
-// ref's complete history with pack-objects, plus what the fetch's tag
-// auto-following would have added: every tag in source whose peeled object
-// is in that history, as refs/tags/<name> with its tag object. Refs are only
-// written, in one transaction, once all objects are in place.
+// ref's complete history with pack-objects.
 func packGitCheckout(ctx context.Context, checkoutGit, source *gitutil.GitCLI, ref *gitutil.Ref) (string, error) {
 	if _, err := checkoutGit.Run(ctx, "-c", "init.defaultBranch=main", "init"); err != nil {
 		return "", err
@@ -1687,37 +1740,11 @@ func packGitCheckout(ctx context.Context, checkoutGit, source *gitutil.GitCLI, r
 	if err != nil {
 		return "", err
 	}
-	// List the tags first: a source the copy cannot follow tags from falls
-	// back to the fetch before packing a history it would throw away.
-	candidates, err := gitTagCandidates(ctx, source)
-	if err != nil {
-		return "", err
-	}
 	if err := copier.pack(ctx, []string{ref.SHA}, true); err != nil {
 		return "", err
 	}
-	tags, err := gitFollowedTags(ctx, checkoutGit, candidates)
-	if err != nil {
-		return "", err
-	}
-	var tagObjects []string
-	for _, tag := range tags {
-		if tag.annotated {
-			tagObjects = append(tagObjects, tag.oid)
-		}
-	}
-	if len(tagObjects) > 0 {
-		if err := copier.pack(ctx, tagObjects, false); err != nil {
-			return "", fmt.Errorf("pack followed tags: %w", err)
-		}
-	}
 	tmpref := "refs/dagger.tmp/" + rand.Text()
-	var updates strings.Builder
-	updates.WriteString("create " + tmpref + " " + ref.SHA + "\n")
-	for _, tag := range tags {
-		updates.WriteString("create " + tag.name + " " + tag.oid + "\n")
-	}
-	if _, err := checkoutGit.RunWithStdin(ctx, strings.NewReader(updates.String()), "update-ref", "--stdin"); err != nil {
+	if _, err := checkoutGit.Run(ctx, "update-ref", tmpref, ref.SHA); err != nil {
 		return "", err
 	}
 	return tmpref, nil
@@ -1746,66 +1773,6 @@ func gitSubmoduleCLI(ctx context.Context, checkoutGit *gitutil.GitCLI) (*gitutil
 		}
 	}
 	return nil, false, nil
-}
-
-type gitFollowedTag struct {
-	name      string
-	oid       string
-	annotated bool
-	// peeled is the object the tag points at, through its tag object.
-	peeled string
-}
-
-// gitTagCandidates lists every tag in source, with the object each peels to.
-// It refuses tags of tags, which only the fetch follows.
-func gitTagCandidates(ctx context.Context, source *gitutil.GitCLI) ([]gitFollowedTag, error) {
-	// %(object)/%(type) name what an annotated tag points at directly, and
-	// %(*objectname) what it peels to. Ref names cannot contain spaces, so
-	// splitting keeps a lightweight tag's empty fields in place.
-	out, err := source.Run(ctx, "for-each-ref", "--format=%(objectname) %(objecttype) %(type) %(*objectname) %(refname)", "refs/tags/")
-	if err != nil {
-		return nil, err
-	}
-	var candidates []gitFollowedTag
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
-		}
-		fields := strings.Split(line, " ")
-		if len(fields) != 5 {
-			return nil, fmt.Errorf("unexpected tag listing %q", line)
-		}
-		tag := gitFollowedTag{name: fields[4], oid: fields[0], peeled: fields[0]}
-		if fields[1] == "tag" {
-			if fields[2] == "tag" {
-				return nil, fmt.Errorf("tag %s points at another tag", tag.name)
-			}
-			tag.annotated = true
-			tag.peeled = fields[3]
-		}
-		candidates = append(candidates, tag)
-	}
-	return candidates, nil
-}
-
-// gitFollowedTags selects the candidates a fetch into dest would follow
-// automatically: those whose peeled object dest now has.
-func gitFollowedTags(ctx context.Context, dest *gitutil.GitCLI, candidates []gitFollowedTag) ([]gitFollowedTag, error) {
-	peeled := make([]string, len(candidates))
-	for i, tag := range candidates {
-		peeled[i] = tag.peeled
-	}
-	present, err := gitObjectsPresent(ctx, dest, peeled)
-	if err != nil {
-		return nil, err
-	}
-	var tags []gitFollowedTag
-	for _, tag := range candidates {
-		if present[tag.peeled] {
-			tags = append(tags, tag)
-		}
-	}
-	return tags, nil
 }
 
 // finishGitCheckout materializes a ref whose objects are already available.
@@ -1983,6 +1950,16 @@ func normalizeGitCheckoutTimes(ctx context.Context, checkoutDir, skip string, ob
 // gitCheckoutWorkers bounds Git's parallel checkout per process: concurrent
 // checkouts each spawn their own workers.
 const gitCheckoutWorkers = 4
+
+// gitCheckoutRef is what a checkout of ref is made of. Without ownTag, a tag is
+// checked out as the commit that it names: writing the ref would put a tag that
+// points at the commit where an annotated tag points at its tag object.
+func gitCheckoutRef(ref *gitutil.Ref, ownTag bool) *gitutil.Ref {
+	if ownTag || !strings.HasPrefix(ref.Name, gitTagRefPrefix) {
+		return ref
+	}
+	return &gitutil.Ref{SHA: ref.SHA}
+}
 
 // gitCheckoutOnce leaves the same HEAD, refs, index and worktree as a
 // checkout of ref followed by reset --hard to its commit, but writes the
@@ -2532,10 +2509,14 @@ type DirectoryGitTreeLazy struct {
 	Ref           dagql.ObjectResult[*GitRef]
 	DiscardGitDir bool
 	// KeepGitDir keeps .git even when the repository discards it: the full
-	// checkout shared by public trees and workspaces (GitRef.__fullCheckout).
-	KeepGitDir  bool
-	Depth       int
-	IncludeTags bool
+	// checkouts shared by public trees and workspaces (GitRef.__fullCheckout and
+	// GitRef.__taggedCheckout).
+	KeepGitDir bool
+	Depth      int
+	// Tags are the tags that the repository listed when the tree was asked for
+	// (GitTags), of which it has those that point into its history. A tree of a
+	// tag has that one alone without them, and a full checkout has none.
+	Tags dagql.ObjectResult[*JSONValue]
 }
 
 type persistedDirectoryGitTreeLazy struct {
@@ -2543,7 +2524,7 @@ type persistedDirectoryGitTreeLazy struct {
 	RefResultID   uint64        `json:"refResultID"`
 	DiscardGitDir bool          `json:"discardGitDir"`
 	Depth         int           `json:"depth"`
-	IncludeTags   bool          `json:"includeTags"`
+	TagsResultID  uint64        `json:"tagsResultID,omitempty"`
 }
 
 func (p *persistedDirectoryGitTreeLazy) validate() error {
@@ -2557,7 +2538,10 @@ func (lazy *DirectoryGitTreeLazy) Evaluate(ctx context.Context, dir *Directory) 
 		return err
 	}
 	op := "GitRef.tree"
-	if lazy.KeepGitDir {
+	switch {
+	case lazy.KeepGitDir && lazy.Tags.Self() != nil:
+		op = "GitRef.__taggedCheckout"
+	case lazy.KeepGitDir:
 		op = "GitRef.__fullCheckout"
 	}
 	return evaluateGitTreeInto(ctx, &lazy.LazyState, op, dir, func(ctx context.Context, srv *dagql.Server) (*Directory, error) {
@@ -2568,7 +2552,23 @@ func (lazy *DirectoryGitTreeLazy) Evaluate(ctx context.Context, dir *Directory) 
 		if _, remote := input.Repo.Self().Backend.(*RemoteGitRepository); remote && lazy.DiscardGitDir && !lazy.KeepGitDir && !input.Repo.Self().DiscardGitDir {
 			return nil, remoteTreeWithoutGitDir(ctx, srv, dir, lazy.Ref, lazy.Depth)
 		}
-		return gitRefTreeInto(ctx, dir, input, srv, lazy.DiscardGitDir, lazy.KeepGitDir, lazy.Depth, lazy.IncludeTags)
+		if lazy.Tags.Self() != nil {
+			src, err := taggedGitRefTree(ctx, srv, lazy.Ref, lazy.Depth, lazy.Tags.Self())
+			return moveGitTree(dir, src, err)
+		}
+		// A tree of a tag has that tag, which the full checkout doesn't.
+		if !lazy.KeepGitDir && lazy.Depth <= 0 && !lazy.DiscardGitDir && !input.Repo.Self().DiscardGitDir && !strings.HasPrefix(input.Ref.Name, gitTagRefPrefix) {
+			src, err := fullGitTree(ctx, srv, lazy.Ref, nil)
+			return moveGitTree(dir, src, err)
+		}
+		if !lazy.KeepGitDir && (lazy.DiscardGitDir || input.Repo.Self().DiscardGitDir) {
+			ref, err := sessionGitRef(ctx, srv, lazy.Ref, GitTreeShape{DiscardGitDir: true})
+			if err != nil {
+				return nil, err
+			}
+			input = ref.Self()
+		}
+		return gitRefTreeInto(ctx, dir, input, srv, lazy.DiscardGitDir, lazy.KeepGitDir, lazy.Depth)
 	})
 }
 
@@ -2617,17 +2617,21 @@ func evaluateGitTreeInto(ctx context.Context, state *LazyState, op string, dir *
 	return err
 }
 
-func gitRefTreeInto(ctx context.Context, dst *Directory, input *GitRef, srv *dagql.Server, discardGitDir, keepGitDir bool, depth int, includeTags bool) (*Directory, error) {
+func gitRefTreeInto(ctx context.Context, dst *Directory, input *GitRef, srv *dagql.Server, discardGitDir, keepGitDir bool, depth int) (*Directory, error) {
 	if err := validateLazyDirectoryReceiver(dst); err != nil {
 		return nil, err
 	}
-	var src *Directory
-	var err error
 	if keepGitDir {
-		src, err = input.Backend.Tree(ctx, srv, false, depth, includeTags, input.Repo.Self().Remotes, input.Repo.Self().UpstreamRemote)
-	} else {
-		src, err = input.Tree(ctx, srv, discardGitDir, depth, includeTags)
+		src, err := input.Backend.Tree(ctx, srv, false, depth, false, input.Repo.Self().Remotes, input.Repo.Self().UpstreamRemote)
+		return moveGitTree(dst, src, err)
 	}
+	src, err := input.Tree(ctx, srv, discardGitDir, depth)
+	return moveGitTree(dst, src, err)
+}
+
+// moveGitTree moves what a producer returned into dst, and returns what is left
+// of it to release.
+func moveGitTree(dst, src *Directory, err error) (*Directory, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -2642,14 +2646,27 @@ func (lazy *DirectoryGitTreeLazy) AttachDependencies(ctx context.Context, attach
 		return nil, err
 	}
 	lazy.Ref = ref
-	return []dagql.AnyResult{ref}, nil
+	deps := []dagql.AnyResult{ref}
+	if lazy.Tags.Self() != nil {
+		if lazy.Tags, err = attachLazyInput(attach, lazy.Tags, "DirectoryGitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+		deps = append(deps, lazy.Tags)
+	}
+	return deps, nil
 }
 func (lazy *DirectoryGitTreeLazy) EncodePersisted(ctx context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
-	refID, err := encodePersistedObjectRef(enc, lazy.Ref, "DirectoryGitTreeLazy.Ref")
-	if err != nil {
+	p := persistedDirectoryGitTreeLazy{ContentDigest: lazy.ContentDigest, DiscardGitDir: lazy.DiscardGitDir, Depth: lazy.Depth}
+	var err error
+	if p.RefResultID, err = encodePersistedObjectRef(enc, lazy.Ref, "DirectoryGitTreeLazy.Ref"); err != nil {
 		return nil, err
 	}
-	return json.Marshal(persistedDirectoryGitTreeLazy{ContentDigest: lazy.ContentDigest, RefResultID: refID, DiscardGitDir: lazy.DiscardGitDir, Depth: lazy.Depth, IncludeTags: lazy.IncludeTags})
+	if lazy.Tags.Self() != nil {
+		if p.TagsResultID, err = encodePersistedObjectRef(enc, lazy.Tags, "DirectoryGitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(p)
 }
 func decodeDirectoryGitTreeLazy(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage, keepGitDir bool) (Lazy[*Directory], error) {
 	var p persistedDirectoryGitTreeLazy
@@ -2663,7 +2680,13 @@ func decodeDirectoryGitTreeLazy(ctx context.Context, dec *dagql.PersistDecodeCon
 	if err != nil {
 		return nil, err
 	}
-	return &DirectoryGitTreeLazy{LazyState: NewLazyState(), ContentDigest: p.ContentDigest, Ref: ref, DiscardGitDir: p.DiscardGitDir, KeepGitDir: keepGitDir, Depth: p.Depth, IncludeTags: p.IncludeTags}, nil
+	lazy := &DirectoryGitTreeLazy{LazyState: NewLazyState(), ContentDigest: p.ContentDigest, Ref: ref, DiscardGitDir: p.DiscardGitDir, KeepGitDir: keepGitDir, Depth: p.Depth}
+	if p.TagsResultID != 0 {
+		if lazy.Tags, err = loadPersistedObjectResultByResultID[*JSONValue](ctx, dec, p.TagsResultID, "DirectoryGitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+	}
+	return lazy, nil
 }
 
 const persistedDirectoryLazyKindGitCommitTree = "gitCommitTree"
@@ -2674,7 +2697,9 @@ type DirectoryGitCommitTreeLazy struct {
 	Commit        dagql.ObjectResult[*GitCommit]
 	DiscardGitDir bool
 	Depth         int
-	IncludeTags   bool
+	// Tags are the tags to choose the tree's from, as DirectoryGitTreeLazy's are.
+	// Without them it has none.
+	Tags dagql.ObjectResult[*JSONValue]
 }
 
 type persistedDirectoryGitCommitTreeLazy struct {
@@ -2682,7 +2707,7 @@ type persistedDirectoryGitCommitTreeLazy struct {
 	CommitResultID uint64        `json:"commitResultID"`
 	DiscardGitDir  bool          `json:"discardGitDir"`
 	Depth          int           `json:"depth"`
-	IncludeTags    bool          `json:"includeTags"`
+	TagsResultID   uint64        `json:"tagsResultID,omitempty"`
 }
 
 func (p *persistedDirectoryGitCommitTreeLazy) validate() error {
@@ -2700,37 +2725,46 @@ func (lazy *DirectoryGitCommitTreeLazy) Evaluate(ctx context.Context, dir *Direc
 		if input == nil || input.Ref == nil || input.Ref.SHA == "" {
 			return nil, fmt.Errorf("DirectoryGitCommitTreeLazy: missing Commit SHA")
 		}
-		return gitCommitTreeInto(ctx, dir, input, srv, lazy.DiscardGitDir, lazy.Depth, lazy.IncludeTags)
+		if lazy.Tags.Self() != nil {
+			src, err := taggedGitCommitTree(ctx, srv, lazy.Commit, lazy.Depth, lazy.Tags.Self())
+			return moveGitTree(dir, src, err)
+		}
+		if lazy.Depth <= 0 && !lazy.DiscardGitDir && !input.Repo.Self().DiscardGitDir {
+			src, err := fullGitCommitTree(ctx, srv, lazy.Commit, nil)
+			return moveGitTree(dir, src, err)
+		}
+		src, err := input.Tree(ctx, srv, lazy.DiscardGitDir, lazy.Depth)
+		return moveGitTree(dir, src, err)
 	})
 }
 
-func gitCommitTreeInto(ctx context.Context, dst *Directory, input *GitCommit, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool) (*Directory, error) {
-	if err := validateLazyDirectoryReceiver(dst); err != nil {
-		return nil, err
-	}
-	src, err := input.Tree(ctx, srv, discardGitDir, depth, includeTags)
-	if err != nil {
-		return nil, err
-	}
-	if err := moveDirectoryOutput(dst, src); err != nil {
-		return src, err
-	}
-	return nil, nil
-}
 func (lazy *DirectoryGitCommitTreeLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
 	commit, err := attachLazyInput(attach, lazy.Commit, "DirectoryGitCommitTreeLazy.Commit")
 	if err != nil {
 		return nil, err
 	}
 	lazy.Commit = commit
-	return []dagql.AnyResult{commit}, nil
+	deps := []dagql.AnyResult{commit}
+	if lazy.Tags.Self() != nil {
+		if lazy.Tags, err = attachLazyInput(attach, lazy.Tags, "DirectoryGitCommitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+		deps = append(deps, lazy.Tags)
+	}
+	return deps, nil
 }
 func (lazy *DirectoryGitCommitTreeLazy) EncodePersisted(ctx context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
-	commitID, err := encodePersistedObjectRef(enc, lazy.Commit, "DirectoryGitCommitTreeLazy.Commit")
-	if err != nil {
+	p := persistedDirectoryGitCommitTreeLazy{ContentDigest: lazy.ContentDigest, DiscardGitDir: lazy.DiscardGitDir, Depth: lazy.Depth}
+	var err error
+	if p.CommitResultID, err = encodePersistedObjectRef(enc, lazy.Commit, "DirectoryGitCommitTreeLazy.Commit"); err != nil {
 		return nil, err
 	}
-	return json.Marshal(persistedDirectoryGitCommitTreeLazy{ContentDigest: lazy.ContentDigest, CommitResultID: commitID, DiscardGitDir: lazy.DiscardGitDir, Depth: lazy.Depth, IncludeTags: lazy.IncludeTags})
+	if lazy.Tags.Self() != nil {
+		if p.TagsResultID, err = encodePersistedObjectRef(enc, lazy.Tags, "DirectoryGitCommitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(p)
 }
 func decodeDirectoryGitCommitTreeLazy(ctx context.Context, dec *dagql.PersistDecodeContext, payload json.RawMessage) (Lazy[*Directory], error) {
 	var p persistedDirectoryGitCommitTreeLazy
@@ -2744,5 +2778,11 @@ func decodeDirectoryGitCommitTreeLazy(ctx context.Context, dec *dagql.PersistDec
 	if err != nil {
 		return nil, err
 	}
-	return &DirectoryGitCommitTreeLazy{LazyState: NewLazyState(), ContentDigest: p.ContentDigest, Commit: commit, DiscardGitDir: p.DiscardGitDir, Depth: p.Depth, IncludeTags: p.IncludeTags}, nil
+	lazy := &DirectoryGitCommitTreeLazy{LazyState: NewLazyState(), ContentDigest: p.ContentDigest, Commit: commit, DiscardGitDir: p.DiscardGitDir, Depth: p.Depth}
+	if p.TagsResultID != 0 {
+		if lazy.Tags, err = loadPersistedObjectResultByResultID[*JSONValue](ctx, dec, p.TagsResultID, "DirectoryGitCommitTreeLazy.Tags"); err != nil {
+			return nil, err
+		}
+	}
+	return lazy, nil
 }

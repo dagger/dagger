@@ -84,7 +84,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("up", s.containerUpLegacy).
 			View(BeforeVersion("v0.15.2")).
-			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").
+			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").World(dagql.WorldNeutral).
 			Doc(`Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.`,
 				`Be sure to set any exposed ports before calling this api.`).
 			Args(
@@ -96,7 +96,7 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("up", s.containerUp).
 			View(AfterVersion("v0.15.2")).
-			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").
+			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").World(dagql.WorldNeutral).
 			Doc(`Starts a Service and creates a tunnel that forwards traffic from the caller's network to that service.`,
 				`Be sure to set any exposed ports before calling this api.`).
 			Args(
@@ -144,13 +144,13 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("ports", s.ports).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			Doc(`Retrieves the list of ports provided by the service.`).
 			Args(dagql.Arg("declared").Doc("Return only container ports declared before startup. Other service types return an empty list.").View(AfterVersion("v1.0.0-0"))),
 
 		dagql.NodeFunc("endpoint", s.endpoint).
 			View(BeforeVersion(engine.ServiceEndpointsVersion)).
-			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").
+			DoNotCache("A tunnel service's endpoint can change if tunnel service is restarted.").World(dagql.WorldNeutral).
 			Doc(`Retrieves an endpoint that clients can use to reach this container.`,
 				`If no port is specified, the first exposed port is used. If none exist an error is returned.`,
 				`If a scheme is specified, a URL is returned. Otherwise, a host:port pair is returned.`).
@@ -160,12 +160,12 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("start", s.start).
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Start the service and wait for its health checks to succeed.`,
 				`Services bound to a Container do not need to be manually started.`),
 
 		dagql.NodeFunc("up", s.up).
-			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").
+			DoNotCache("Starts a host tunnel, possibly with ports that change each time it's started.").World(dagql.WorldNeutral).
 			Doc(`Creates a tunnel that forwards traffic from the caller's network to this service.`).
 			Args(
 				dagql.Arg("ports").Doc(`List of frontend/backend port mappings to forward.`,
@@ -175,14 +175,14 @@ func (s *serviceSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("stop", s.stop).
-			DoNotCache("Imperatively mutates runtime state.").
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).
 			Doc(`Stop the service.`).
 			Args(
 				dagql.Arg("kill").Doc(`Immediately kill the service without waiting for a graceful exit`),
 			),
 
 		dagql.NodeFunc("terminal", s.terminal).
-			DoNotCache("Imperatively mutates runtime state.").Reevaluate(),
+			DoNotCache("Imperatively mutates runtime state.").World(dagql.WorldNeutral).Reevaluate(),
 	}.Install(srv)
 }
 

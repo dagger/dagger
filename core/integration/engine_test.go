@@ -186,6 +186,16 @@ func nonNestedDevEngine(c *dagger.Client) func(*core.Container) *core.Container 
 	}
 }
 
+// withStableClientID has the non-nested clients of a container be of the host that the ID
+// names. Without it, each is of a host of its own, as a nested client always is.
+func withStableClientID(id string) core.WithContainerFunc {
+	return func(ctr *core.Container) *core.Container {
+		return ctr.
+			WithEnvVariable("XDG_STATE_HOME", "/state").
+			WithNewFile("/state/dagger/stable_client_id", id)
+	}
+}
+
 func (EngineSuite) TestExitsZeroOnSignal(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 

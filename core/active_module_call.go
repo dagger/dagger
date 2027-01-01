@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
 )
 
 // ActiveModuleCall stands in a context for the module function a read plan is
@@ -44,6 +46,78 @@ func ActiveModuleCallFromContext(ctx context.Context) (*ActiveModuleCall, bool) 
 	return active, ok && active != nil
 }
 
+// RefuseReplay fails, for the reason why, a step of a read plan that is made again, and
+// does nothing outside of one. A resolver calls it before it does more than read, as a
+// plan may not be what the function does this time. No other call that waits for the
+// step's gets the error: it makes the call itself.
+func RefuseReplay(ctx context.Context, why string) error {
+	if _, replaying := ActiveModuleCallFromContext(ctx); !replaying {
+		return nil
+	}
+	dagql.DeclineReuse(ctx)
+	return fmt.Errorf("a read plan is not made again: %s", why)
+}
+
+// RefuseUnpinnedReplay is RefuseReplay for a lookup that the workspace's lock has no pin
+// for, and that would record one. A plan records none, so what it looked up must not
+// answer a call that has to. It may look it up where its calls have keys of its own:
+// those of the client that it opened, or of its scope (dagql.WithPlanCacheScope).
+func RefuseUnpinnedReplay(ctx context.Context, operation string) error {
+	if dagql.InPlanCacheScope(ctx) {
+		return nil
+	}
+	if own, ok := ctx.Value(planClientKey{}).(string); ok {
+		if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.ClientID == own {
+			return nil
+		}
+	}
+	return RefuseReplay(ctx, operation+" would record a pin in the workspace lock")
+}
+
+// planClientKey is the ID of the client that a plan opened for its calls (replayClient).
+type planClientKey struct{}
+
+// RefusePlanClient is RefuseReplay for what only the client that a plan opened for its calls
+// must not do, which has no host and is given no credentials. A field that a plan calls
+// again (dagql.ReadMetadata.Repeatable) says so before it would read that client's host, or
+// run what a module declares. What an SDK built into the engine declares may run
+// (WithBuiltinSDK).
+func RefusePlanClient(ctx context.Context, why string) error {
+	if ofBuiltinSDK(ctx) || !ofPlanClient(ctx) {
+		return nil
+	}
+	return RefuseReplay(ctx, why)
+}
+
+type builtinSDKKey struct{}
+
+// WithBuiltinSDK is ctx for loading an SDK that is built into the engine. The modules that
+// it is made of are the engine's own code, whoever asks for the SDK.
+func WithBuiltinSDK(ctx context.Context) context.Context {
+	return context.WithValue(ctx, builtinSDKKey{}, true)
+}
+
+// ofBuiltinSDK reports whether ctx is of the load of such an SDK.
+func ofBuiltinSDK(ctx context.Context) bool {
+	builtin, _ := ctx.Value(builtinSDKKey{}).(bool)
+	return builtin
+}
+
+// ofPlanClient reports whether ctx is of a call that such a client makes, or of the work of
+// one, whichever client the work goes on as.
+func ofPlanClient(ctx context.Context) bool {
+	return ctx.Value(planClientKey{}) != nil
+}
+
+// withPlanClient is ctx, a request of the client that a plan opened for its calls.
+func withPlanClient(ctx context.Context) (context.Context, error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, planClientKey{}, md.ClientID), nil
+}
+
 // Module is the module of the function, at the commit the plan is made again
 // for.
 func (a *ActiveModuleCall) Module() dagql.ObjectResult[*Module] {
@@ -73,9 +147,11 @@ func (a *ActiveModuleCall) UpdateDeps(update func(*SchemaBuilder) (*SchemaBuilde
 // ReplayContext is the context of the call at mod's commit that a plan is
 // made again in: each use makes an ActiveModuleCall of its own, serving deps,
 // so that what the steps of one plan serve is not what the next plan starts
-// from.
+// from. A workspace that the caller of the function bound is not bound in it, as it
+// isn't for the requests of the function's module: they find the one of the session.
 func ReplayContext(mod dagql.ObjectResult[*Module], deps *SchemaBuilder) func(context.Context) context.Context {
 	return func(ctx context.Context) context.Context {
+		ctx = WorkspaceToContext(ctx, dagql.ObjectResult[*Workspace]{})
 		return WithActiveModuleCall(ctx, NewActiveModuleCall(mod, deps))
 	}
 }

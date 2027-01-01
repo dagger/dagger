@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 
@@ -34,11 +35,17 @@ type CheckoutRepository struct {
 // during the session, in a .env file or in the ignore rules that decide whether
 // it applies to a version, isn't seen for the same workspace, as a live run
 // serves the modules of its workspace as it was when the session started.
+//
+// And it remembers which of the session's live checkouts give each tree with .git
+// that was asked for, by the client that has the checkout. The tree that answers
+// can be one that another client asked for and never read, and is then read from
+// one of these.
 type CheckoutRegistry struct {
 	mu      sync.Mutex
 	repos   []CheckoutRepository
 	matches map[clientWorkspace]string
 	dotEnvs map[clientWorkspace]CheckoutDotEnv
+	trees   map[digest.Digest]map[string]dagql.ObjectResult[*GitRepository]
 }
 
 // clientWorkspace names a workspace as one client sees it.
@@ -102,6 +109,36 @@ func (q *Query) CheckoutRepositories(clientID string) ([]CheckoutRepository, err
 	return slices.DeleteFunc(slices.Clone(registry.repos), func(repo CheckoutRepository) bool {
 		return repo.ClientID != clientID
 	}), nil
+}
+
+// RememberLiveGitTree remembers that repo, of a checkout of clientID's, gives the
+// tree that manifest names (LiveGitCheckout.TreeManifest).
+func (q *Query) RememberLiveGitTree(manifest digest.Digest, clientID string, repo dagql.ObjectResult[*GitRepository]) {
+	registry, err := q.checkoutRepositories()
+	if err != nil {
+		return
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.trees == nil {
+		registry.trees = map[digest.Digest]map[string]dagql.ObjectResult[*GitRepository]{}
+	}
+	if registry.trees[manifest] == nil {
+		registry.trees[manifest] = map[string]dagql.ObjectResult[*GitRepository]{}
+	}
+	registry.trees[manifest][clientID] = repo
+}
+
+// liveGitTrees returns the repositories that RememberLiveGitTree was told give
+// the tree, by client.
+func (q *Query) liveGitTrees(manifest digest.Digest) map[string]dagql.ObjectResult[*GitRepository] {
+	registry, err := q.checkoutRepositories()
+	if err != nil {
+		return nil // a shared root remembers nothing
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return maps.Clone(registry.trees[manifest])
 }
 
 // MatchedCheckout returns the root of the checkout of clientID that
@@ -178,7 +215,9 @@ func ExecutingClientHasHost(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, err = query.CurrentModule(ctx)
+	// Whether it is one follows from who calls. Which one it is, which a commit can
+	// decide, isn't asked.
+	_, err = query.CurrentModule(dagql.WithoutReadState(ctx))
 	if errors.Is(err, ErrNoCurrentModule) {
 		return true, nil
 	}

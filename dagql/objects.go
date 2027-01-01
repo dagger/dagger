@@ -758,11 +758,11 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	// the call's own read, when a function is recording its calls. A call that
 	// fails to be planned never reaches the cache, so the function hears of
 	// the failure here.
-	callerCtx := ctx
+	callerCtx, worldBefore := ctx, readStateFrom(ctx).world.count()
 	ctx, marks := planningReadMarks(ctx)
 	defer func() {
 		if rerr != nil {
-			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field)
+			planFailed(callerCtx, r.class.TypeName()+"."+sel.Field, worldBefore)
 		}
 	}()
 	if sel.Nth != 0 {
@@ -912,11 +912,10 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 	// The hook and the scoping can have set any of them.
 	field.Spec.markCodeArgs(req.Args)
 
-	if sel.ReadVerifyManifest && slices.ContainsFunc(req.ExtraDigests, func(extra call.ExtraDigest) bool {
-		return extra.Label == call.ExtraDigestLabelManifest && extra.Digest != ""
-	}) {
+	if sel.ReadVerifyManifest && req.manifest() != "" {
 		req.ReadVerifyNoExec = true
 	}
+	field.Spec.setWorldReads(ctx, req)
 
 	return r, &preselectResult{
 		inputArgs: inputArgs,
@@ -1225,6 +1224,9 @@ type FieldSpec struct {
 	// If set, this GetDynamicInput will be called before cache evaluation to
 	// make any dynamic adjustments to the call request or its policy.
 	GetDynamicInput GenericDynamicInputFunc
+	// OwnWork, if set, reports whether a call made under the context reads back what
+	// the run that makes it did itself (Field.ReadsOwnWork).
+	OwnWork func(context.Context) bool
 
 	// ImplicitInputs are engine-computed inputs that are attached to the call
 	// identity but are not explicit GraphQL field args.
@@ -1907,6 +1909,7 @@ func (fields Fields[T]) Install(server *Server) {
 		}
 		// As in DoNotCacheRead: a reflected field only reads its receiver.
 		spec.DeduplicateTelemetry = spec.DoNotCache != ""
+		spec.ReadMetadata.World = WorldNeutral
 
 		fields = append(fields, Field[T]{
 			Spec: spec,
@@ -1994,7 +1997,7 @@ func (field Field[T]) DoNotCache(reason string, paras ...string) Field[T] {
 // something new on every call, so each call shows; a read does not, and still
 // shows once per session.
 func (field Field[T]) DoNotCacheRead(reason string) Field[T] {
-	field = field.DoNotCache(reason)
+	field = field.DoNotCache(reason).World(WorldNeutral)
 	field.Spec.DeduplicateTelemetry = true
 	return field
 }
@@ -2055,6 +2058,56 @@ func (field Field[T]) PinCaller() Field[T] {
 	return field
 }
 
+// Repeatable marks the field as one that a plan may call again to compare what it
+// returns, or to have its result. See ReadMetadata.Repeatable.
+func (field Field[T]) Repeatable() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.Repeatable = true
+	return field
+}
+
+// PlannedReads marks the field as one whose hook reads all that a call of it reads of the
+// world, for a plan to compare. See ReadMetadata.PlannedReads.
+func (field Field[T]) PlannedReads() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PlannedReads = true
+	return field
+}
+
+// ReadsOwner marks the field as reading what the owner of its receiver has. See
+// ReadMetadata.ReadsOwner.
+func (field Field[T]) ReadsOwner() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ReadsOwner = true
+	return field
+}
+
+// ReadAnswer gives the field what a plan compares of its result. See
+// ReadMetadata.ReadAnswer.
+func (field Field[T]) ReadAnswer(answer func(val Typed) (string, bool)) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.ReadAnswer = answer
+	return field
+}
+
+// PassthroughHandle marks the field as one whose result carries the commit that its
+// receiver does. See ReadMetadata.PassthroughHandle.
+func (field Field[T]) PassthroughHandle() Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.PassthroughHandle = true
+	return field
+}
+
 // AmbientHandle marks the field as returning a handle to the commit the
 // function runs at, without taking it. See ReadMetadata.AmbientHandle.
 func (field Field[T]) AmbientHandle() Field[T] {
@@ -2093,6 +2146,29 @@ func (field Field[T]) ClientEffect() Field[T] {
 		panic("cannot call on extended field")
 	}
 	field.Spec.ReadMetadata.ClientEffect = true
+	return field
+}
+
+// World says what a call of the field tells its caller of the world outside the
+// caller's key. A field that is keyed to its session, or not cached, must say. See
+// ReadMetadata.World.
+func (field Field[T]) World(role WorldRole) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.ReadMetadata.World = role
+	return field
+}
+
+// ReadsOwnWork declares that a call of the field reads back what the run that makes it
+// did itself, if own reports so of the call's context, as a module function does that
+// reads the container it runs in. Nothing of it is a read of the world to that run
+// then, whatever the field's role (World).
+func (field Field[T]) ReadsOwnWork(own func(context.Context) bool) Field[T] {
+	if field.Spec.extend {
+		panic("cannot call on extended field")
+	}
+	field.Spec.OwnWork = own
 	return field
 }
 

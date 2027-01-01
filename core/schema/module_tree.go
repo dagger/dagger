@@ -31,24 +31,6 @@ func moduleTreePath(moduleDir, address string) (string, error) {
 	return target, nil
 }
 
-// callerTreeIsACommit is whether the tree callerTreeModuleSource reads for a
-// caller is that of a commit, which the module of a plan made again at another
-// commit finds again at its own: a workspace identified by its content, or a
-// module served from a revision of a Git tree. A tree on a host is not.
-func callerTreeIsACommit(caller dagql.ObjectResult[*core.Module]) bool {
-	if caller.Self() == nil || !caller.Self().Source.Valid {
-		return false
-	}
-	src := caller.Self().Source.Value.Self()
-	if src == nil {
-		return false
-	}
-	if ws := src.Workspace.Self(); ws != nil {
-		return ws.HasContentIdentity()
-	}
-	return src.CarriesRevision()
-}
-
 // callerTreeModuleSource loads the module at a local address inside the tree
 // the calling module was loaded from: the workspace it was loaded through, or
 // else its git repository at the pinned commit, the directory it was built
@@ -186,10 +168,17 @@ func hostTreeModuleSource(
 	if err != nil {
 		return inst, err
 	}
+	// The directory is read once for the client whose host it is on, and again
+	// after that client exported a workspace, which can have written to it. A plan
+	// reads it again by serving the module again.
+	readCtx, err := hostReadContext(hostCtx)
+	if err != nil {
+		return inst, err
+	}
 	// Loaded as a directory, like a git tree: a local module source reads its
 	// files through the calling process, whose container does not hold them.
 	var tree dagql.ObjectResult[*core.Directory]
-	if err := dag.Select(hostCtx, dag.Root(), &tree,
+	if err := dag.Select(readCtx, dag.Root(), &tree,
 		dagql.Selector{Field: "host"},
 		dagql.Selector{
 			Field: "directory",

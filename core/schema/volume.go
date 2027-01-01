@@ -24,7 +24,7 @@ func (s *volumeSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("sshfsVolume", s.sshfsVolume).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral).
 			Doc("Constructs an SSHFS volume.").
 			Args(
 				dagql.Arg("endpoint").Doc("SSHFS endpoint URL in the form sshfs://user@host[:port]/absolute/path."),

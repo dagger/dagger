@@ -102,7 +102,7 @@ func (h *moduleReadHook) returnedObject(obj *ModuleObject, holdsCommit func(dagq
 // Rebind makes the object a call at another commit is given for target, an
 // object a function of the hook's module returned at another one: the object of
 // this commit's module, with the results the plan makes again where the target
-// holds the results of the other.
+// holds the results of the other. It is target itself if that holds all the same.
 func (h *moduleReadHook) Rebind(ctx context.Context, _ *dagql.ReadPlanCall, ret dagql.ReadReturn, target dagql.AnyResult, at func(dagql.ReadStepRef) (dagql.AnyResult, error)) (dagql.AnyResult, error) {
 	typ, ok := h.fn.returnType.(*ModuleObjectType)
 	if !ok {
@@ -116,6 +116,11 @@ func (h *moduleReadHook) Rebind(ctx context.Context, _ *dagql.ReadPlanCall, ret 
 	if err := json.Unmarshal(ret.Binding, &binding); err != nil {
 		return nil, fmt.Errorf("decode the binding of the object's fields: %w", err)
 	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	same := equivalentResults(cache, old.Module, h.fn.mod)
 	fields := cloneModuleObjectFields(old.Fields)
 	for _, place := range binding.Places {
 		if place.Ref < 0 || place.Ref >= len(ret.Refs) {
@@ -125,9 +130,15 @@ func (h *moduleReadHook) Rebind(ctx context.Context, _ *dagql.ReadPlanCall, ret 
 		if err != nil {
 			return nil, err
 		}
-		if err := setModuleObjectField(fields, place.Path, res); err != nil {
+		had, err := setModuleObjectField(fields, place.Path, res)
+		if err != nil {
 			return nil, err
 		}
+		held, ok := had.(dagql.AnyResult)
+		same = same && ok && equivalentResults(cache, held, res)
+	}
+	if same {
+		return target, nil
 	}
 	obj := &ModuleObject{Module: h.fn.mod, TypeDef: typ.typeDef, Fields: fields}
 	res, err := dagql.NewResultForCurrentCall(ctx, obj)
@@ -173,34 +184,47 @@ func cloneModuleObjectValue(val any) any {
 	}
 }
 
+// equivalentResults is whether the cache holds two results to be interchangeable.
+func equivalentResults(cache *dagql.Cache, a, b dagql.AnyResult) bool {
+	aID, err := a.ID()
+	if err != nil || aID == nil {
+		return false
+	}
+	bID, err := b.ID()
+	if err != nil || bID == nil {
+		return false
+	}
+	return cache.EquivalentResults(aID.EngineResultID(), bID.EngineResultID())
+}
+
 // setModuleObjectField sets the value at path in fields, which holds a map or a
-// list at each step.
-func setModuleObjectField(fields map[string]any, path []moduleObjectPathStep, val any) error {
+// list at each step, and returns the one that was there.
+func setModuleObjectField(fields map[string]any, path []moduleObjectPathStep, val any) (had any, _ error) {
 	var container any = fields
 	for i, step := range path {
 		last := i == len(path)-1
 		switch c := container.(type) {
 		case map[string]any:
 			if !step.IsKey {
-				return fmt.Errorf("the path has an index where the object has a map")
+				return nil, fmt.Errorf("the path has an index where the object has a map")
 			}
 			if last {
-				c[step.Key] = val
-				return nil
+				had, c[step.Key] = c[step.Key], val
+				return had, nil
 			}
 			container = c[step.Key]
 		case []any:
 			if step.IsKey || step.Index < 0 || step.Index >= len(c) {
-				return fmt.Errorf("the path has no place %d in a list of %d", step.Index, len(c))
+				return nil, fmt.Errorf("the path has no place %d in a list of %d", step.Index, len(c))
 			}
 			if last {
-				c[step.Index] = val
-				return nil
+				had, c[step.Index] = c[step.Index], val
+				return had, nil
 			}
 			container = c[step.Index]
 		default:
-			return fmt.Errorf("the path goes through a %T", container)
+			return nil, fmt.Errorf("the path goes through a %T", container)
 		}
 	}
-	return errors.New("the path is empty")
+	return nil, errors.New("the path is empty")
 }

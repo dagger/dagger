@@ -55,7 +55,7 @@ func (srv *Server) invalidateClientWorkspace(ctx context.Context) error {
 
 // CurrentWorkspace returns the cached workspace for the current client.
 func (srv *Server) CurrentWorkspace(ctx context.Context) (*core.Workspace, error) {
-	dagql.MarkAmbientRevision(ctx)
+	dagql.MarkBindingRead(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -98,6 +98,82 @@ func (srv *Server) bumpClientWorkspaceReadEpoch(ctx context.Context) error {
 	return nil
 }
 
+// workspaceReadEpochOf is the read epoch of a client of the session, or 0 if the
+// session runs no such client.
+func (sess *daggerSession) workspaceReadEpochOf(clientID string) uint64 {
+	sess.clientMu.RLock()
+	defer sess.clientMu.RUnlock()
+	client, ok := sess.clientRuntimes[clientID]
+	if !ok {
+		return 0
+	}
+	return client.workspaceReadEpoch.Load()
+}
+
+// executionWorld names what a call made under ctx can read of the workspaces and
+// clients it runs with, which its key does not name (dagql.WithExecutionWorld):
+//
+//   - the workspace bound into ctx, with its edits (core.WorkspaceToContext);
+//   - the nearest client that is not a module, which has a host of its own;
+//   - the module below that client that declared a workspace of its own, if one
+//     did: the current workspace of the client under ctx, and its lock, are the
+//     nearest declared or detected above it (workspaceBindingMode);
+//   - the client that host reads go through, where that is another one
+//     (core.WorkspaceClientContext);
+//   - how many times those clients, and the ones like them further up, exported a
+//     workspace, since a read made after an export reads other files
+//     (bumpClientWorkspaceReadEpoch).
+//
+// The lock that a context resolves lookups with in place of the workspace's is
+// not here: the cache scope that such a context has is in the world already.
+//
+// It is empty when ctx has no client of a live session, whose call can read none
+// of these. It loads nothing, and takes no lock of the cache.
+func (srv *Server) executionWorld(ctx context.Context) string {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return ""
+	}
+	clients, err := client.daggerSession.ancestorRuntimes(client.clientRecord)
+	if err != nil {
+		return ""
+	}
+	var (
+		owner, declaring string
+		exports          uint64
+	)
+	// From the session's root client down, so the last of each is the nearest.
+	for _, c := range append(clients, client) {
+		_, declared := workspaceRefFromClientMetadata(c.clientMetadata)
+		switch {
+		case c.mod.Self() == nil:
+			owner, declaring = c.clientID, ""
+		case declared:
+			declaring = c.clientID
+		default:
+			continue
+		}
+		exports += c.workspaceReadEpoch.Load()
+	}
+	world := "client=" + owner
+	if declaring != "" {
+		world += " declared=" + declaring
+	}
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil && md.ClientID != client.clientID && md.ClientID != owner {
+		world += " host=" + md.ClientID
+		if !slices.ContainsFunc(clients, func(c *clientRuntime) bool { return c.clientID == md.ClientID }) {
+			exports += client.daggerSession.workspaceReadEpochOf(md.ClientID)
+		}
+	}
+	if bound := core.WorkspaceBindingName(ctx); bound != "" {
+		world += " workspace=" + bound
+	}
+	if exports > 0 {
+		world += " exports=" + strconv.FormatUint(exports, 10)
+	}
+	return world
+}
+
 func canonicalModuleReference(src *core.ModuleSource) string {
 	sourceSubpath := src.SourceSubpath
 	if sourceSubpath == "" {
@@ -131,6 +207,9 @@ func (srv *Server) ensureWorkspaceLoaded(ctx context.Context, client *clientRunt
 	if client.workspaceLoaded {
 		return client.workspaceErr
 	}
+	// The client keeps what is loaded, so the load is no read of the function
+	// whose request comes first.
+	ctx = dagql.WithoutReadState(ctx)
 
 	// Wait for the client's session attachables to be available.
 	// Don't mark as loaded on failure — allow retry on next request.
@@ -1134,6 +1213,9 @@ func (srv *Server) ensureModulesLoadedMode(ctx context.Context, client *clientRu
 // load while modulesMu is still held. Callers use it for state transitions
 // that must be atomic with the load becoming visible to another request.
 func (srv *Server) ensureModulesLoadedModeWithSuccess(ctx context.Context, client *clientRuntime, filter func([]pendingModule) []pendingModule, mode core.ModuleLoadMode, onSuccessLocked func()) (loadFailures []core.ModuleLoadFailure, rerr error) {
+	// The client keeps what is loaded, so the load is no read of the function
+	// that needs the modules first (see EnsureWorkspaceModules).
+	ctx = dagql.WithoutReadState(ctx)
 	client.modulesMu.Lock()
 	defer client.modulesMu.Unlock()
 	defer func() {
@@ -1440,6 +1522,11 @@ func (srv *Server) EnsureWorkspaceModules(ctx context.Context, include []string,
 	client, err := srv.workspaceRuntimeFromContext(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if client.workspace != nil && !client.workspace.HasContentIdentity() {
+		// The modules are of the files on the client's host, for every call that
+		// needs them, loaded already or not.
+		dagql.MarkHostRead(ctx)
 	}
 	client.modulesMu.Lock()
 	configErr := client.configErr

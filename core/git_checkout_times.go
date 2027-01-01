@@ -143,6 +143,28 @@ var GitCheckoutTimesInput = dagql.ImplicitInput{
 // engine made, which has the same files with other times.
 const GitCheckoutTimesDigestEntry = "times: " + gitCheckoutTimesInputValue
 
+const (
+	gitCheckoutTagsInputName  = "gitCheckoutTags"
+	gitCheckoutTagsInputValue = "none"
+)
+
+// GitCheckoutTagsInput is the implicit input of every call that makes a checkout
+// with .git and without the repository's tags. Its value is constant, as
+// GitCheckoutTimesInput's is, and for the same reason: an engine before it put
+// tags in such a checkout, all of them with the full history and those at its
+// commits in some shallow ones, and the field and arguments of its call are the
+// same.
+var GitCheckoutTagsInput = dagql.ImplicitInput{
+	Name: gitCheckoutTagsInputName,
+	Resolver: func(context.Context, map[string]dagql.Input) (dagql.Input, error) {
+		return dagql.NewString(gitCheckoutTagsInputValue), nil
+	},
+}
+
+// GitCheckoutTagsDigestEntry is the entry that the content digest of such a
+// checkout takes for its tags (see GitCheckoutTimesDigestEntry).
+const GitCheckoutTagsDigestEntry = "tags: " + gitCheckoutTagsInputValue
+
 // hasGitCheckoutTimesInput reports whether frame, the call that made a
 // checkout, carries GitCheckoutTimesInput: the checkout's files are timed by
 // their object IDs. A checkout made by an older engine does not. The field and

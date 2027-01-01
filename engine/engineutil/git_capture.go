@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/util/gitutil"
@@ -38,6 +39,7 @@ func (c *Client) CaptureGit(
 	policy *git.CaptureGitPolicy,
 	consume func(git.CaptureGitChunk_Kind, []byte) error,
 ) (*git.CaptureGitMetadata, error) {
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err

@@ -50,7 +50,13 @@ func (m *Test) Schema() *dagger.Schema {
 }
 
 func (m *Test) Clients(ctx context.Context) ([]*dagger.ModuleConfigClient, error) {
-	clients, err := dag.CurrentModule().Source().AsModuleSource().WithClient("go", "./gen").ConfigClients(ctx)
+	// A source with no dependency: resolving one asks a Git remote, and what a
+	// function read that way is kept for its session alone.
+	clients, err := dag.Directory().
+		WithNewFile("dagger.json", `{"name":"clients"}`).
+		AsModuleSource().
+		WithClient("go", "./gen").
+		ConfigClients(ctx)
 	if err != nil {
 		return nil, err
 	}

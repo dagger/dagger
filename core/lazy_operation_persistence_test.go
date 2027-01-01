@@ -41,12 +41,17 @@ func newLazyOperationFixture(t *testing.T) *lazyOperationFixture {
 	require.NoError(t, err)
 	ref := env.attach(t, ctx, cache, srv, "ref", &GitRef{Repo: repo, Ref: refValue, Backend: backend}).(dagql.ObjectResult[*GitRef])
 	commit := env.attach(t, ctx, cache, srv, "commit", &GitCommit{Repo: repo, Ref: &gitutil.Ref{SHA: refValue.SHA}, FetchRef: refValue, Backend: backend}).(dagql.ObjectResult[*GitCommit])
-	return &lazyOperationFixture{env: env, ctx: ctx, cache: cache, srv: srv, inputs: []dagql.AnyResult{repo, bundle, ref, commit}, recipes: []Lazy[*Directory]{
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*JSONValue]{}))
+	listed, err := GitTags{{Name: "refs/tags/v1", Object: strings.Repeat("b", 40), Peeled: refValue.SHA}}.JSONValue()
+	require.NoError(t, err)
+	tags := env.attach(t, ctx, cache, srv, "tags", listed).(dagql.ObjectResult[*JSONValue])
+	return &lazyOperationFixture{env: env, ctx: ctx, cache: cache, srv: srv, inputs: []dagql.AnyResult{repo, bundle, ref, commit, tags}, recipes: []Lazy[*Directory]{
 		&DirectoryGitCleanedLazy{LazyState: NewLazyState(), Repo: repo},
 		&DirectoryGitBundleImportLazy{LazyState: NewLazyState(), Repo: repo, Bundle: bundle, PrerequisiteRef: "refs/heads/main"},
-		&DirectoryGitTreeLazy{LazyState: NewLazyState(), Ref: ref, DiscardGitDir: true, Depth: 0, IncludeTags: false},
+		&DirectoryGitTreeLazy{LazyState: NewLazyState(), Ref: ref, DiscardGitDir: true, Depth: 0},
 		&DirectoryGitTreeLazy{LazyState: NewLazyState(), Ref: ref, KeepGitDir: true},
-		&DirectoryGitCommitTreeLazy{LazyState: NewLazyState(), Commit: commit, DiscardGitDir: false, Depth: 7, IncludeTags: true},
+		&DirectoryGitTreeLazy{LazyState: NewLazyState(), Ref: ref, KeepGitDir: true, Tags: tags},
+		&DirectoryGitCommitTreeLazy{LazyState: NewLazyState(), Commit: commit, DiscardGitDir: false, Depth: 7, Tags: tags},
 		&DirectoryScratchLazy{LazyState: NewLazyState()},
 		&DirectoryExtractLazy{LazyState: NewLazyState(), Source: fileRes, StripComponents: 2},
 		&DirectoryGitSparseFilesLazy{LazyState: NewLazyState(), Repo: repo, Files: []string{"100644 " + refValue.SHA + " a/main.txt"}, Dirs: []string{"b"}},
@@ -57,6 +62,12 @@ func lazyOperationCall(t *testing.T, f *lazyOperationFixture, recipe Lazy[*Direc
 	t.Helper()
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType((&Directory{}).Type())}
 	var receiver dagql.AnyResult
+	tagsArg := func(tags dagql.ObjectResult[*JSONValue]) []*dagql.ResultCallArg {
+		if tags.Self() == nil {
+			return nil
+		}
+		return []*dagql.ResultCallArg{{Name: "tags", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: &dagql.ResultCallRef{ResultID: persistedRowID(t, f.cache, tags)}}}}
+	}
 	switch recipe := recipe.(type) {
 	case *DirectoryScratchLazy:
 		frame.Field = "directory"
@@ -70,9 +81,11 @@ func lazyOperationCall(t *testing.T, f *lazyOperationFixture, recipe Lazy[*Direc
 	case *DirectoryGitTreeLazy:
 		frame.Field = "tree"
 		receiver = recipe.Ref
+		frame.Args = tagsArg(recipe.Tags)
 	case *DirectoryGitCommitTreeLazy:
 		frame.Field = "tree"
 		receiver = recipe.Commit
+		frame.Args = tagsArg(recipe.Tags)
 	case *DirectoryExtractLazy:
 		frame.Field = "extract"
 		receiver = recipe.Source
@@ -218,13 +231,15 @@ func TestLazyOperationCodecs(t *testing.T) {
 					for k, v := range fields {
 						bad[k] = v
 					}
-					bad[key] = json.RawMessage(`0`)
-					payload, err := json.Marshal(bad)
-					require.NoError(t, err)
-					_, err = decodePersistedDirectoryLazy(f.ctx, dec, kind, payload)
-					require.ErrorContains(t, err, key)
-					_, err = persistedDirectoryLazyVisitors[kind](payload, newPersistedRefWalker(func(*dagql.PersistedRef) error { t.Fatal("invalid ID reached visitor"); return nil }, dagql.PersistedRefPath{}))
-					require.ErrorContains(t, err, key)
+					if key != "tagsResultID" { // a tree without tags has none
+						bad[key] = json.RawMessage(`0`)
+						payload, err := json.Marshal(bad)
+						require.NoError(t, err)
+						_, err = decodePersistedDirectoryLazy(f.ctx, dec, kind, payload)
+						require.ErrorContains(t, err, key)
+						_, err = persistedDirectoryLazyVisitors[kind](payload, newPersistedRefWalker(func(*dagql.PersistedRef) error { t.Fatal("invalid ID reached visitor"); return nil }, dagql.PersistedRefPath{}))
+						require.ErrorContains(t, err, key)
+					}
 					// A row of the wrong type: a File for every recipe but
 					// extract, whose source is one.
 					var wrongType dagql.AnyResult = f.recipes[1].(*DirectoryGitBundleImportLazy).Bundle.Self().File
@@ -232,7 +247,7 @@ func TestLazyOperationCodecs(t *testing.T) {
 						wrongType = f.inputs[0]
 					}
 					bad[key] = json.RawMessage(fmt.Sprint(persistedRowID(t, f.cache, wrongType)))
-					payload, err = json.Marshal(bad)
+					payload, err := json.Marshal(bad)
 					require.NoError(t, err)
 					_, err = decodePersistedDirectoryLazy(f.ctx, dec, kind, payload)
 					require.Error(t, err)
@@ -242,7 +257,7 @@ func TestLazyOperationCodecs(t *testing.T) {
 	}
 	t.Run("HTTP scalars", func(t *testing.T) {
 		for i, checksum := range []dagql.Optional[dagql.String]{{}, {Valid: true}, {Valid: true, Value: dagql.String("sha256:" + strings.Repeat("b", 64))}} {
-			original := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: "https://origin/data", Filename: "a/../data", Permissions: 0, Checksum: checksum, BodyDigest: digest.FromString("body")}
+			original := &FileHTTPResolveLazy{LazyState: NewLazyState(), URL: "https://origin/data", Filename: "a/../data", Permissions: 0, Checksum: checksum, BodyDigest: digest.FromString("body"), LastModified: "Wed, 21 Oct 2015 07:28:00 GMT"}
 			kind, raw, err := encodePersistedFileLazy(f.ctx, enc, original)
 			require.NoError(t, err)
 			require.Equal(t, "httpResolve", kind)
@@ -251,6 +266,7 @@ func TestLazyOperationCodecs(t *testing.T) {
 			got := decoded.(*FileHTTPResolveLazy)
 			require.Equal(t, original.Checksum, got.Checksum)
 			require.Equal(t, original.BodyDigest, got.BodyDigest)
+			require.Equal(t, original.LastModified, got.LastModified)
 			require.Equal(t, original.Filename, got.Filename)
 			require.Zero(t, got.Permissions)
 			for _, ready := range []bool{false, true} {
@@ -418,6 +434,7 @@ func TestLazyOperationSaveReopen(t *testing.T) {
 		f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*GitRef]{}))
 		f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*GitCommit]{}))
 		f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*GitBundle]{}))
+		f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*JSONValue]{}))
 		f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*HTTPState]{}))
 		for _, rec := range records {
 			res, err := f.cache.LoadResultByResultID(f.ctx, f.env.session, f.srv, rec.ResultID)

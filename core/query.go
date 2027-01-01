@@ -93,6 +93,12 @@ type Server interface {
 	// for an agent asks its owner.
 	WithHostlessClient(ctx context.Context, fn func(context.Context) error) error
 
+	// OpenReplayClient opens a client for the calls that the engine makes again
+	// in place of a function of mod: what the function's own client would be, but
+	// host-less as WithHostlessClient's is. as returns the context of a request
+	// that it makes while ctx runs, and done closes it.
+	OpenReplayClient(ctx context.Context, mod dagql.ObjectResult[*Module]) (as func(ctx context.Context) (context.Context, error), done func() error, err error)
+
 	// Stitch in the given module to the list being served to the current client
 	ServeModule(ctx context.Context, mod dagql.ObjectResult[*Module], includeDependencies bool, main bool) error
 
@@ -208,12 +214,15 @@ type Server interface {
 	EnsureWorkspaceModules(ctx context.Context, include []string, mode ModuleLoadMode) (loadFailures []ModuleLoadFailure, _ error)
 
 	// A snapshot of the current workspace lockfile. When requireWritable is
-	// true, returns ok=false for read-only workspace lock sources.
+	// true, returns ok=false for read-only workspace lock sources. What the caller
+	// looks up in it is a read of the function it runs for, which the caller notes
+	// (NoteWorkspaceLookup).
 	CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspacepkg.Lock, bool, error)
 
 	// A digest of the current workspace lockfile as the session read it, empty
 	// when there is none or it has no entries. What the session's own lookups
-	// have staged since is left out, so it stays the same for the session.
+	// have staged since is left out, so it stays the same for the session. The function
+	// that the caller runs for has read all of the lock then.
 	CurrentWorkspaceLockDigest(ctx context.Context) (string, error)
 
 	// Stage a lockfile value for the current workspace's live lock state.

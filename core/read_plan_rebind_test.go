@@ -202,6 +202,18 @@ func TestAnObjectIsRebuiltForACallAtAnotherCommit(t *testing.T) {
 	require.Equal(t, resultID(t, listedB), resultID(t, items[1].(dagql.AnyResult)))
 	require.Equal(t, json.Number("4"), nested["plain"])
 
+	// a call that has what the object holds in each place, and its module, is given it
+	res, err = r.hook(first).Rebind(r.ctx, nil, ret, recorded, func(ref dagql.ReadStepRef) (dagql.AnyResult, error) {
+		for _, held := range places {
+			if held.ref == ref {
+				return held.res, nil
+			}
+		}
+		return nil, fmt.Errorf("no place %v", ref)
+	})
+	require.NoError(t, err)
+	require.Same(t, recorded.Self(), res.Unwrap())
+
 	// the object the record holds is left as it was
 	old := recorded.Self()
 	require.Equal(t, resultID(t, first), resultID(t, old.Module))

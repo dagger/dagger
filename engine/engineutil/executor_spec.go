@@ -1502,9 +1502,8 @@ func (c *Client) setupNestedClient(ctx context.Context, state *execState) (rerr 
 				return
 			}
 			req = transports.hostedRequest(req)
-			// The process's calls are made under the exec's call, its part reads
-			// count as reads made under that call, and its waits are the waits of
-			// the work that runs the exec.
+			// The process's calls are made under the exec's call and the work that
+			// runs the exec.
 			req = req.WithContext(state.execMD.ContextForRequests(req.Context()))
 			c.SessionHandler.ServeHTTPToNestedClient(resp, req, transport, metadata, transports.parentClientID, false, state.nestedClientModule, state.nestedClientFunctionCall)
 		}),

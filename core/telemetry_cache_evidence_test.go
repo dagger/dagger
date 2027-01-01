@@ -1414,8 +1414,9 @@ func TestRecordCacheEvidenceMappingFollowsFromInputs(t *testing.T) {
 // span, which is how the remote cache service learns not to answer another
 // call with the result: for a result the call made and for one the cache
 // held, with a cache decision or without one. Such a span says nothing of the
-// result's content, which would join the request to it. Another call's span
-// carries neither.
+// result's content, which would join the request to it. It adds that a record of the
+// call gives a later one the result, if the cache decided so. Another call's span
+// carries none of these.
 func TestCallEndAttrsReuseDeclined(t *testing.T) {
 	t.Parallel()
 	content := digest.FromString("reuse-declined-content")
@@ -1423,11 +1424,13 @@ func TestCallEndAttrsReuseDeclined(t *testing.T) {
 		name     string
 		declined bool
 		evidence *dagql.CacheDecision
+		recorded bool
 	}{
-		{"a result the call made", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}},
-		{"a result the cache held", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, HitRoute: dagql.CacheHitRouteStructural, MissUnknownInputIndex: -1}},
-		{"a call with no cache decision", true, nil},
-		{"a call that kept its result reusable", false, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}},
+		{"a result the call made", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, MissUnknownInputIndex: -1}, false},
+		{"a result the cache held", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeHit, HitRoute: dagql.CacheHitRouteStructural, MissUnknownInputIndex: -1}, false},
+		{"a result that its record gives a later call", true, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, ReuseRecorded: true, MissUnknownInputIndex: -1}, true},
+		{"a call with no cache decision", true, nil, false},
+		{"a call that kept its result reusable", false, &dagql.CacheDecision{Outcome: dagql.CacheOutcomeExecuted, ReuseRecorded: true, MissUnknownInputIndex: -1}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1443,6 +1446,8 @@ func TestCallEndAttrsReuseDeclined(t *testing.T) {
 			if tc.declined {
 				assert.Equal(t, value, "true")
 			}
+			_, recorded := got[telemetryattrs.CacheReuseRecordedAttr]
+			assert.Equal(t, recorded, tc.recorded)
 			var preferred bool
 			for _, kv := range kvs {
 				preferred = preferred || string(kv.Key) == telemetryattrs.DagContentPreferredDigestAttr

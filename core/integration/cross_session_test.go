@@ -336,7 +336,7 @@ func (ModuleSuite) TestCrossSessionFunctionCaching(ctx context.Context, t *testc
 
 // A module object can store another object in a private (undeclared) field.
 // The stored value is an engine-result handle, and the cached parent object
-// state can be reused by later sessions through default function caching, so
+// state can be reused by later sessions, here because its function has a TTL, so
 // the handle must keep the referenced result retained for as long as the
 // parent result lives. dagql dependency tracking must include private-field
 // handles, so a later session's cache hit can still resolve the referenced

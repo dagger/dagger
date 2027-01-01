@@ -2,9 +2,9 @@ package core
 
 // These tests cover how the current workspace is identified in the cache: a
 // workspace that holds its own content (a Git ref) is identified by it, so
-// functions that take it hit across sessions; a host checkout is read live
-// and keeps a key per call, but the workspaces made of its refs hold their
-// content too.
+// functions that take it hit across sessions; a host checkout is read live,
+// and functions that take it hit while what they read of it is the same, but the
+// workspaces made of its refs hold their content too.
 //
 // See also:
 // - engine_persistence_test.go: the same workspace across an engine restart.
@@ -228,28 +228,36 @@ func (WorkspaceSuite) TestGitWorkspaceIdentity(ctx context.Context, t *testctx.T
 	})
 }
 
-// TestLiveWorkspaceKeyedPerCall checks that a workspace read live from the
-// host keeps a key per call: its files can change between calls without the
-// workspace changing.
-func (WorkspaceSuite) TestLiveWorkspaceKeyedPerCall(ctx context.Context, t *testctx.T) {
+// TestLiveWorkspaceCallsFollowWhatTheyRead checks that a call that takes a workspace
+// read live from the host is answered in another session while what the function read of
+// it is the same: its files can change between calls without the workspace changing.
+func (WorkspaceSuite) TestLiveWorkspaceCallsFollowWhatTheyRead(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
 	t.Run("host checkout", func(ctx context.Context, t *testctx.T) {
 		ctr := goGitBase(t, c).
 			WithDirectory("/work", workspaceIdentityRepo(t, c)).
+			WithNewFile("nonce.txt", rand.Text()).
 			WithExec([]string{"git", "add", "."}).
 			WithExec([]string{"git", "commit", "-m", "init"})
-		require.NotEqual(t,
+		edited := ctr.WithNewFile("nonce.txt", rand.Text())
+		require.Equal(t,
 			workspaceIdentityCall(ctx, t, ctr, "check"),
-			workspaceIdentityCall(ctx, t, ctr, "check"))
+			workspaceIdentityCall(ctx, t, edited, "check"),
+			"a function that reads nothing of the workspace is answered after an edit")
+		first := workspaceIdentityCall(ctx, t, ctr, "check-nonce")
+		require.Equal(t, first, workspaceIdentityCall(ctx, t, ctr.WithNewFile("other.txt", "new"), "check-nonce"))
+		require.NotEqual(t, first, workspaceIdentityCall(ctx, t, edited, "check-nonce"))
 	})
 
+	// A workspace with no root has no files to read, so only a function that reads
+	// nothing of it can be told here.
 	t.Run("rootless", func(ctx context.Context, t *testctx.T) {
 		ctr := core.NewQuery(c).Container().From(alpineImage).
 			WithMountedFile(testCLIBinPath, daggerCliFile(t, c)).
 			WithDirectory("/mod", core.NewQuery(c).Host().Directory(testDataPath(t, "modules", "go", "workspace-identity"))).
 			WithWorkdir("/empty")
-		require.NotEqual(t,
+		require.Equal(t,
 			workspaceIdentityCall(ctx, t, ctr, "-m", "/mod", "check"),
 			workspaceIdentityCall(ctx, t, ctr, "-m", "/mod", "check"))
 	})
@@ -420,8 +428,9 @@ func (WorkspaceSuite) TestHostCheckoutRefWorkspaceIdentity(ctx context.Context, 
 
 // TestHostCheckoutCommitWorkspaceIdentity checks that the workspace of a commit
 // of a host checkout, and what a value can keep of it, is found by a later
-// session whatever the checkout's branches and HEAD have done since, and is
-// another one once the tags, the remotes or the upstream change.
+// session whatever the checkout's branches and HEAD have done since. The commit and its
+// repository are others once the tags, the remotes or the upstream change, and a
+// function that only read a file of the workspace is answered still.
 func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Context, t *testctx.T) {
 	repo := t.TempDir()
 	home := t.TempDir()
@@ -597,8 +606,9 @@ func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Contex
 	require.NoError(t, err, string(out))
 	sameCommit(last, session(dagger.WithWorkdir(elsewhere), dagger.WithEnvironmentVariable("XDG_STATE_HOME", t.TempDir())), "another client's checkout")
 
-	// Each of these is something a function can read of the commit. The
-	// branch gets an upstream once its remote is set too.
+	// Each of these is something a function can read of the commit, and lister
+	// read only a file of its workspace. The branch gets an upstream once its
+	// remote is set too.
 	git("config", "branch.twin.merge", "refs/heads/main")
 	for _, step := range []struct {
 		after string
@@ -614,7 +624,7 @@ func (WorkspaceSuite) TestHostCheckoutCommitWorkspaceIdentity(ctx context.Contex
 	} {
 		git(step.args...)
 		got := session()
-		require.NotEqual(t, last.workspace, got.workspace, "workspace of the commit after %s", step.after)
+		require.Equal(t, last.workspace, got.workspace, "a file of the workspace of the commit after %s", step.after)
 		require.NotEqual(t, last.commit, got.commit, "commit after %s", step.after)
 		require.NotEqual(t, last.repository, got.repository, "repository of the ref after %s", step.after)
 		last = got

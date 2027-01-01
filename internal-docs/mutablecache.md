@@ -61,20 +61,35 @@ The public `Query.http` API has two paths:
 
 `Query.http` and `HTTPState._resolve` are keyed to the session, so an origin is
 asked again in each new session. The exception is a call that names its bytes: a
-non-empty `checksum` with no auth header, no service host and no credentials in
-the URL. It has no session in its key, so later sessions, and engines that get it
-from the remote cache, match it without running it.
+non-empty `checksum` with no auth header, no service host and nothing in the URL
+that can authorize the request (`HTTPURLMayAuthorize`). It has no session in its key,
+so later sessions, and engines that get it from the remote cache, match it without
+running it.
 
 Credentials in the URL (`https://user:password@host/file`) are sent as basic
-auth, so like an auth header they are the origin's to accept every time. Such a
-call still goes through `HTTPState`, and so still revalidates the stored body. A
-URL that doesn't parse counts as one with credentials. A token in the query
-string can't be told apart from any other query, so it doesn't count.
+auth, and a query can hold a token or a signature, so like an auth header they are
+the origin's to accept every time. Such a call still goes through `HTTPState`, and so
+still revalidates the stored body. A URL that doesn't parse counts as one of these.
+
+### What a function that reads one is answered by
+
+`Query.http` is `Repeatable` ([Recording What A Function
+Read](egraph.md#recording-what-a-function-read)), so a function that reads a URL is
+answered in a later session while the origin has the same file there: the same body, name,
+permissions and `Last-Modified`, which is the time of the file. Checking that is the
+request that the session makes anyway, and the function's own call shares it if the
+function runs. An origin that sends no validators sends the body again.
+
+A function that reads a URL which can authorize the request, or with an auth header or a
+service host, is answered in its session only, and no plan makes such a request again. A
+function that made do without a file that it couldn't get, as after a 404, runs in every
+session. The request that fails keeps no file, so the check of a plan that fails there ends,
+and the function asks the origin once more as it runs.
 
 ### Update logic
 
 When the stored body already has the digest the caller's `checksum` names, and
-the URL has no credentials, `HTTPState.Resolve` returns it without a request.
+nothing in the URL can authorize the request, `HTTPState.Resolve` returns it without one.
 This covers a caller whose key differs from the one that fetched the body, such
 as one with another `name`.
 
@@ -101,7 +116,12 @@ When a caller resolves it to a `File`, `HTTPState.fileResult`:
 - creates a new mutable layer on top of the canonical snapshot
 - renames `contents` to the requested filename
 - applies the requested permissions
+- sets the time that the response's `Last-Modified` says
 - commits that as a fresh immutable snapshot
+
+The canonical snapshot has no time of its own, since an origin can send the same bytes later
+with another `Last-Modified`. A `File` that is made from the bytes when something reads it, or
+that is fetched again, has the time that it was named by (`FileHTTPResolveLazy.LastModified`).
 
 So the internal mutable-ish state stays hidden in `HTTPState`, while callers still get ordinary immutable `File` results they can build on top of.
 

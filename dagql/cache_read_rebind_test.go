@@ -22,7 +22,7 @@ import (
 type rebindWorld struct {
 	*serveWorld
 
-	rebuilds, ctors, uses atomic.Int32
+	rebuilds, ctors, uses, keeps atomic.Int32
 	// sub is the handle the function that holds one derived, and held the
 	// receiver of the function that holds it, as the hooks of those functions
 	// are told of them.
@@ -364,8 +364,67 @@ func newRebindWorld(t *testing.T) *rebindWorld { //nolint:gocyclo // a fixture t
 		return req.SetArgInput(ctx, "commit", NewInt(commit), false)
 	})
 	ctor.Spec.ReadMetadata = ReadMetadata{PlanHook: ctorHook, AmbientHandle: true, PassthroughHandle: true}
-	Fields[cacheTestQuery]{ctor}.Install(w.srv)
+
+	// A function that returns an object that holds the workspace that is bound where it
+	// is called, which its key says nothing of.
+	keepHook := &rebindHook{root: true}
+	keepHook.serveHook = &serveHook{w: w.serveWorld, base: digest.FromString("keep")}
+	keepHook.returned = func(_ AnyResult, place func(AnyResult) (ReadStepRef, bool)) (ReadReturn, error) {
+		ref, ok := place(*w.held.Load())
+		return ReadReturn{Reusable: ok, Rebind: true, Refs: []ReadStepRef{ref}}, nil
+	}
+	keepHook.rebind = func(ctx context.Context, _ *ReadPlanCall, ret ReadReturn, target AnyResult, at func(ReadStepRef) (AnyResult, error)) (AnyResult, error) {
+		held, err := at(ret.Refs[0])
+		if err != nil {
+			return nil, err
+		}
+		workspace, kept := held.Unwrap().(*cacheTestObject).Value, target.Unwrap().(*cacheTestObject).Value
+		if kept/1000 == workspace {
+			return target, nil
+		}
+		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: workspace*1000 + kept%1000})
+	}
+	keep := NodeFunc("keep", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ rebindTagged) (Result[*cacheTestObject], error) {
+		run := int(w.keeps.Add(1))
+		held, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "workspace"})
+		if err != nil {
+			return Result[*cacheTestObject]{}, err
+		}
+		w.held.Store(&held)
+		return NewResultForCurrentCall(ctx, &cacheTestObject{Value: held.Unwrap().(*cacheTestObject).Value*1000 + run})
+	})
+	keep.Spec.ReadMetadata = ReadMetadata{PlanHook: keepHook}
+	Fields[cacheTestQuery]{ctor, keep}.Install(w.srv)
 	return w
+}
+
+// A function that returns an object that holds the workspace it was called in gives a call
+// in another workspace an object that holds that one, though the two calls have one key.
+// The object that the last session was given is given as it is in the same workspace.
+func TestACallInAnotherWorkspaceIsGivenAnObjectThatHoldsIt(t *testing.T) {
+	t.Parallel()
+	w := newRebindWorld(t)
+	keep := func(session string, workspace int) (int, sharedResultID) {
+		t.Helper()
+		ctx := context.WithValue(w.session(session, false), activeCommit{}, workspace)
+		res, err := w.srv.Root().Select(ctx, w.srv, Selector{Field: "keep", Args: []NamedInput{{Name: "tag", Value: NewString("t")}}})
+		require.NoError(t, err)
+		return res.Unwrap().(*cacheTestObject).Value, resultID(res)
+	}
+	first, made := keep("a", 1)
+	require.Equal(t, 1001, first)
+
+	other, copied := keep("b", 2)
+	require.Equal(t, 2001, other)
+	require.NotEqual(t, made, copied)
+
+	again, entry := keep("c", 2)
+	require.Equal(t, 2001, again)
+	require.Equal(t, copied, entry)
+	again, entry = keep("d", 1)
+	require.Equal(t, 1001, again)
+	require.NotEqual(t, copied, entry)
+	require.EqualValues(t, 1, w.keeps.Load(), "the function ran once")
 }
 
 // A function whose value a call at another commit is given a copy of is

@@ -41,9 +41,9 @@ func TestEntrypointRuntimeEvalIsTheWorkOfItsResolver(t *testing.T) {
 						request := fnCall.ContextForRequests(t.Context())
 						require.NotEmpty(t, dagql.CallerRecipe(request))
 						require.Equal(t, dagql.CallerRecipe(ctx), dagql.CallerRecipe(request))
-						require.True(t, dagql.CurrentReadScope(ctx) == dagql.CurrentReadScope(request))
-						require.False(t, dagql.CurrentWaitNode(request).IsZero())
-						require.True(t, dagql.CurrentWaitNode(ctx) == dagql.CurrentWaitNode(request))
+						work := dagql.CurrentRunContext(ctx)
+						require.False(t, work.WithoutWork() == work, "the work of a cached call is a run")
+						require.True(t, dagql.CurrentRunContext(request) == work)
 						require.True(t, fnCall.TracksBorrowing())
 						agent, ok := fnCall.CallerAgent()
 						require.True(t, ok)
@@ -72,14 +72,15 @@ func TestEntrypointRuntimeEvalIsTheWorkOfItsResolver(t *testing.T) {
 					return res, err
 				}),
 			}.Install(srv)
-			scoped, scopes := dagql.WithCallScopes(ctx)
+			report := dagql.NewCallReport()
 			var res dagql.ObjectResult[*Agent]
-			require.NoError(t, srv.Select(scoped, srv.Root(), &res, dagql.Selector{Field: "function"}))
-			require.Equal(t, tc.declines, scopes.ReuseDeclined(), "the function's result")
+			require.NoError(t, srv.Select(dagql.ContextWithCallReport(ctx, report), srv.Root(), &res, dagql.Selector{Field: "function"}))
+			require.Equal(t, tc.declines, report.ReuseDeclined(), "the function's result")
 
-			scoped, scopes = dagql.WithCallScopes(ctx)
-			require.NoError(t, srv.Select(context.WithValue(scoped, entrypointRuntimeCallKey{}, function), srv.Root(), &res, dagql.Selector{Field: "runtime"}))
-			require.Equal(t, tc.declines, scopes.ReuseDeclined(), "the runtime")
+			report = dagql.NewCallReport()
+			runtimeCtx := dagql.ContextWithCallReport(context.WithValue(ctx, entrypointRuntimeCallKey{}, function), report)
+			require.NoError(t, srv.Select(runtimeCtx, srv.Root(), &res, dagql.Selector{Field: "runtime"}))
+			require.Equal(t, tc.declines, report.ReuseDeclined(), "the runtime")
 			if tc.declines {
 				require.Equal(t, 2, runtimeRuns)
 			} else {
@@ -119,7 +120,6 @@ func TestEntrypointRuntimeEvalGivesItsRequestsTheCollectorAndItsOwnWorkNone(t *t
 	require.NotNil(t, collector)
 	_, declared, err := EvalEntrypointRuntime(ctx, "runtime", func(evalCtx context.Context, fnCall *FunctionCall) (ctr dagql.ObjectResult[*Container], _ bool, _ error) {
 		require.Nil(t, dagql.CurrentReadCollector(evalCtx), "the engine's own work is collected by none")
-		require.Same(t, collector, fnCall.ReadCollector())
 		require.Same(t, collector, dagql.CurrentReadCollector(fnCall.ContextForRequests(t.Context())), "the entrypoint's requests are")
 		return ctr, true, nil
 	})

@@ -25,9 +25,13 @@ func nativeCommitRepository(ctx context.Context, parent dagql.ObjectResult[*GitR
 		if local.repo.Scoped {
 			// A commit is made on the whole history of its parent, which a
 			// scoped repository does not hold.
-			return local.repo.scopedFullHistory(ctx)
+			complete, err := local.repo.scopedFullHistory(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return complete.stored(ctx)
 		}
-		return local.repo, nil
+		return local.repo.stored(ctx)
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {

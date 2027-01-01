@@ -20,8 +20,8 @@ type httpSchema struct{}
 
 // httpSessionScopeInput keys an http call, and the resolution of its HTTP
 // state, to the session, unless the call names the bytes it returns and has
-// nothing to authorize or reach: it has a checksum, no authHeader, no
-// credentials in its URL and no service host. Those bytes are the same for every
+// nothing to authorize or reach: it has a checksum, no authHeader, nothing in its
+// URL that can authorize it and no service host. Those bytes are the same for every
 // session and engine, so any of them answers such a call without asking the
 // origin.
 var httpSessionScopeInput = dagql.ImplicitInput{
@@ -31,7 +31,7 @@ var httpSessionScopeInput = dagql.ImplicitInput{
 		checksum, hasChecksum := httpOptionalArg(args, "checksum")
 		_, hasAuthHeader := httpOptionalArg(args, "authHeader")
 		_, hasServiceHost := httpOptionalArg(args, "experimentalServiceHost")
-		public := hasURL && !core.HTTPURLHasCredentials(string(rawURL)) && !hasAuthHeader && !hasServiceHost
+		public := hasURL && !core.HTTPURLMayAuthorize(string(rawURL)) && !hasAuthHeader && !hasServiceHost
 		// An empty checksum is no checksum (see core.HTTPState.Resolve).
 		if public && hasChecksum && checksum != dagql.String("") {
 			return dagql.NewString(""), nil
@@ -61,7 +61,7 @@ func httpOptionalArg(args map[string]dagql.Input, name string) (dagql.Typed, boo
 func (s *httpSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("http", s.http).
-			WithInput(httpSessionScopeInput).
+			WithInput(httpSessionScopeInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`Returns a file containing an http remote url content.`).
 			Args(
 				dagql.Arg("url").Doc(`HTTP url to get the content from (e.g., "https://docs.dagger.io").`),
@@ -87,7 +87,7 @@ func (s *httpSchema) Install(srv *dagql.Server) {
 
 	srv.InstallObject(dagql.NewClass[*core.HTTPState](srv).View(AfterVersion("v0.21.0")))
 	dagql.Fields[*core.HTTPState]{
-		dagql.NodeFuncWithDynamicInputs("_resolve", s.httpStateResolve, s.httpStateResolveDynamicInputs).
+		dagql.NodeFuncWithDynamicInputs("_resolve", s.httpStateResolve, s.httpStateResolveDynamicInputs).World(dagql.WorldInherited).
 			View(AfterVersion("v0.21.0")).
 			IsPersistable().
 			Doc(`(Internal-only) Resolve the HTTP state, once per session unless a checksum names the body, and return the resulting file.`).
@@ -145,8 +145,17 @@ func (s *httpSchema) http(ctx context.Context, parent dagql.ObjectResult[*core.Q
 		return inst, err
 	}
 	permissions := int(args.Permissions.GetOr(dagql.Int(0600)))
+	direct := args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid
+	if direct || core.HTTPURLMayAuthorize(args.URL) {
+		if err := core.RefuseReplay(ctx, "the URL is read through a service or with credentials"); err != nil {
+			return inst, err
+		}
+	}
 
-	if args.AuthHeader.Valid || args.ExperimentalServiceHost.Valid {
+	if direct {
+		// Whether the origin answers depends on the credentials or the service that
+		// this caller has, whatever checksum the body must have.
+		dagql.MarkUnverifiableRead(ctx)
 		authHeader, detach, err := s.resolveHTTPSessionContext(ctx, parent.Self(), srv, args)
 		if err != nil {
 			return inst, err
@@ -272,7 +281,7 @@ func (s *httpSchema) httpFile(ctx context.Context, _ dagql.ObjectResult[*core.Qu
 		Platform: args.Platform,
 		File:     new(core.LazyAccessor[string, *core.File]),
 		Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.File]),
-		Lazy:     &core.FileHTTPResolveLazy{LazyState: core.NewLazyState(), URL: args.URL, Filename: args.Name, Permissions: args.Permissions, Checksum: args.Checksum, BodyDigest: bodyDigest},
+		Lazy:     &core.FileHTTPResolveLazy{LazyState: core.NewLazyState(), URL: args.URL, Filename: args.Name, Permissions: args.Permissions, Checksum: args.Checksum, BodyDigest: bodyDigest, LastModified: args.LastModified},
 	}
 	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, file)
 	if err != nil {

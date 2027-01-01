@@ -35,7 +35,7 @@ const (
 
 func (s llmSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.NodeFuncWithDynamicInputs("llm", s.llm, llmInputs).
+		dagql.NodeFuncWithDynamicInputs("llm", s.llm, llmInputs).World(dagql.WorldNeutral).
 			WithInput(llmSessionInput).
 			Experimental("LLM support is not yet stabilized").
 			Doc(`Initialize a new LLM conversation.`).
@@ -148,13 +148,13 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills, args.Instructions)
 		}).FollowsFromInputs().View(AfterVersion("v1.0.0-0")),
 		dagql.Func("model", s.model).
-			WithInput(llmSessionInput).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).
 			Doc("The model the conversation is running against, after resolving any configured default."),
 		dagql.Func("provider", s.provider).
-			WithInput(llmSessionInput).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).
 			Doc(`The provider serving the model, e.g. "anthropic", "openai", "google", or "local".`),
 		dagql.Func("contextWindow", s.contextWindow).
-			WithInput(llmSessionInput).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The model's total context window in tokens, or null if unknown (e.g. a local or uncatalogued model)."),
 		// The CLI context visualizer needs the same calibration boundary as contextTokens.
@@ -167,7 +167,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			ViewDoc(compactionView, "The active conversation as structured messages, in the order they are sent to the model.", historyOrderDoc).
 			Args(includeCompactedArg()),
 		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
-			return parent.Self().Compact(ctx, parent)
+			return parent.Self().Compact(inConversation(ctx), parent)
 		}).
 			View(compactionView).
 			Doc("Summarize the conversation to free up context: generate a handoff summary with one additional model request, and return a new conversation where it replaces the same messages as withCompactionSummary. This conversation is unchanged. To compact a running agent in place, use Agent.compact.",
@@ -196,7 +196,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc("Restore the model's default threshold: 80% of its context window, capped at 400,000 tokens, or less if that would leave too little room for output. Doesn't change whether automatic compaction is enabled.",
 				"A model whose context window is unknown has no default, so it needs withAutoCompactionThreshold to compact automatically."),
 		dagql.Func("autoCompactionThreshold", s.autoCompactionThreshold).
-			WithInput(llmSessionInput).View(compactionView).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).View(compactionView).
 			Doc("The number of tokens in the context that calls for automatic compaction with the current model and default output limits, whether or not automatic compaction is enabled. Null if no threshold is set and the model's context window is unknown.",
 				"The next compaction can happen at another size: earlier if a step's maxTokens needs more room, or later after a compaction that freed up little. See withAutoCompactionThreshold."),
 		withLLMCallerOwner(dagql.Func("withCompactionInstructions", s.withCompactionInstructions)).
@@ -207,7 +207,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			return llm.WithoutCompactionInstructions(), nil
 		}).View(compactionView).
 			Doc("Remove all guidance added with withCompactionInstructions. The built-in handoff instructions still apply."),
-		dagql.FuncWithDynamicInputs("withCompactionSummary", withCompactionSummary, compactionInputs).
+		dagql.FuncWithDynamicInputs("withCompactionSummary", withCompactionSummary, compactionInputs).World(dagql.WorldNeutral).
 			View(compactionView).
 			Doc("Replace older messages with the given summary, without calling the model. It replaces every completed exchange, and all but the latest tool calls of an unfinished one. System prompts, unanswered messages and the latest tool calls with their results are kept as they are. Replaced messages remain available with messages(includeCompacted: true).").
 			Args(dagql.Arg("summary").Doc("Background for the model to continue from, not a new request or system instruction.")),
@@ -259,11 +259,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-0")),
 			),
 		dagql.NodeFunc("withSmallModel", s.withSmallModel).
-			WithInput(llmSessionInput).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Switch to the configured small model for the current provider, or that provider's recommended default. The message history is preserved; unknown providers without a small-model configuration keep their current model."),
 		dagql.Func("reasoningEffort", s.reasoningEffort).
-			WithInput(llmSessionInput).
+			WithInput(llmSessionInput).World(dagql.WorldNeutral).
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The reasoning effort in use, e.g. "low", "medium", or "high". Empty or "none" when reasoning is disabled.`),
 		dagql.Func("withReasoningEffort", s.withReasoningEffort).FollowsFromInputs().
@@ -404,7 +404,7 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("spawn", s.spawn).
 			Experimental("Agent APIs are likely to change.").
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Every spawn mints a distinct agent instance.").Reevaluate().
+			DoNotCache("Every spawn mints a distinct agent instance.").World(dagql.WorldNeutral).Reevaluate().
 			Doc(`Spawn the conversation as an agent: a startable, addressable evaluation loop seeded with this conversation's state, tools, and workspace.`,
 				`Every spawn mints a unique agent instance — two spawns of an identical conversation are two distinct agents, like two calls to a process spawn. The result is pinned to the instance (via the agent lookup field), so re-loading its ID re-addresses the same agent from any request in the session.`,
 				`The loop is not started: the agent spends nothing until it is prompted or resumed, and any input pending on the conversation is stepped then.`,
@@ -955,17 +955,28 @@ func (s *llmSchema) withPromptFile(ctx context.Context, llm *core.LLM, args stru
 	return llm.WithPrompt(string(prompt)), nil
 }
 
+// inConversation is ctx for work that goes on with a conversation: it asks the model, and
+// runs the tools that the model calls. What came of that is the history that the field
+// returns, and no answer to look up again: a tool that has another answer at each call, or
+// that asked the user, was called once, for this conversation. So nothing that the work
+// reads of the world is the field's, and a call of it is answered with the one conversation
+// however often it is made. It would ask the model again otherwise, and run the tools again,
+// each time that something of the conversation is read.
+func inConversation(ctx context.Context) context.Context {
+	return dagql.WithoutReadState(ctx)
+}
+
 func (s *llmSchema) loop(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
 	MaxSteps  dagql.Optional[dagql.Int] `name:"maxSteps"`
 	MaxTokens dagql.Optional[dagql.Int] `name:"maxTokens"`
 }) (dagql.ObjectResult[*core.LLM], error) {
-	return parent.Self().Loop(ctx, parent, int(args.MaxSteps.Value), int(args.MaxTokens.Value))
+	return parent.Self().Loop(inConversation(ctx), parent, int(args.MaxSteps.Value), int(args.MaxTokens.Value))
 }
 
 func (s *llmSchema) step(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
 	MaxTokens dagql.Optional[dagql.Int] `name:"maxTokens"`
 }) (dagql.ObjectResult[*core.LLM], error) {
-	return parent.Self().Step(ctx, parent, int(args.MaxTokens.Value))
+	return parent.Self().Step(inConversation(ctx), parent, int(args.MaxTokens.Value))
 }
 
 // spawn creates a unique agent instance from the conversation. Instance

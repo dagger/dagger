@@ -3873,21 +3873,13 @@ func isSameModuleReference(a *core.ModuleSource, b *core.ModuleSource) bool {
 	}
 	return a.Pin() == b.Pin()
 }
-func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspace.Lock, bool, error) {
+func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (_ *workspace.Lock, _ bool, rerr error) {
+	defer func() { noteFailedLockRead(ctx, rerr) }()
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		dagql.MarkAmbientRevision(ctx)
 		return nil, false, err
 	}
-	// The read is of the lock of the workspace the client is served, whether it
-	// is asked for with a writable binding or not, since both look at the same
-	// workspace and the binding only changes which lock they return. A plan
-	// checks it with a step of its own (dagql.ReadStepWorkspaceLock), whose
-	// answer is the identity of the lock the commit gives
-	// (core.Workspace.LockIdentity). That identity is also what refuses a host's
-	// workspace, whose lock is a file on the client's disk that changes between
-	// calls whatever the commit is: the function that read it has no record.
-	dagql.MarkWorkspaceLockRead(ctx)
 	if !requireWritable {
 		lock, ok, err := client.daggerSession.remoteWorkspaceLock(ctx, client.workspace)
 		if err != nil || ok {
@@ -3925,11 +3917,11 @@ func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable boo
 }
 
 // CurrentWorkspaceLockDigest is the digest of the lock that the client under
-// ctx is served, as the session read it. It reads the lock as
-// CurrentWorkspaceLock does, so the function that asks for it, as a module's
-// entrypoint runtime does when its cache identity is made, has read the
-// workspace's lock too.
-func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, error) {
+// ctx is served, as the session read it. The function that asks for it, as a module's
+// entrypoint runtime does when its cache identity is made, has read all of the
+// workspace's lock.
+func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (_ string, rerr error) {
+	defer func() { noteFailedLockRead(ctx, rerr) }()
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		dagql.MarkAmbientRevision(ctx)
@@ -3963,6 +3955,18 @@ func (srv *Server) CurrentWorkspaceLockDigest(ctx context.Context) (string, erro
 		}
 	}
 	return state.readDigest, nil
+}
+
+// noteFailedLockRead notes that the work under ctx asked for the lock of its client's
+// workspace and got err, if that is one. No lookup says so then (core.NoteWorkspaceLookup).
+// What a function returns when it can't have the lock is no answer for another client of the
+// session, which can have a lock of its own, nor for any once the lock can be read. A plan
+// can't compare a failure.
+func noteFailedLockRead(ctx context.Context, err error) {
+	if err != nil {
+		dagql.MarkWorkspaceLockRead(ctx)
+		dagql.MarkUnverifiableRead(ctx)
+	}
 }
 
 func (srv *Server) SetCurrentWorkspaceLookup(
@@ -4033,7 +4037,9 @@ func (srv *Server) loadWorkspaceLockStateLocked(
 		return state, nil
 	}
 
-	workspaceCtx, bk, err := srv.workspaceOwnerAccess(ctx, sess, ws)
+	// The session keeps the lock, so reading its file is no read of the function
+	// that looks something up first.
+	workspaceCtx, bk, err := srv.workspaceOwnerAccess(dagql.WithoutReadState(ctx), sess, ws)
 	if err != nil {
 		return nil, err
 	}
@@ -4434,8 +4440,13 @@ func (srv *Server) ModuleParent(ctx context.Context) (dagql.ObjectResult[*core.M
 // EnclosingFunctionCall returns the function call whose work the current
 // client does: the nearest of the client and its ancestors that a function
 // call created. A process that a call's code starts, a module entrypoint's
-// included, does that call's work.
+// included, does that call's work. A plan that is made again in place of a function
+// does no call's: what its steps borrow or read is nothing to the call that
+// the function was called by, which is told of the function's result.
 func (srv *Server) EnclosingFunctionCall(ctx context.Context) (*core.FunctionCall, error) {
+	if _, ok := core.ActiveModuleCallFromContext(ctx); ok {
+		return nil, core.ErrNoCurrentFunctionCall
+	}
 	dagql.MarkAmbientRevision(ctx)
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
@@ -4732,7 +4743,8 @@ func (srv *Server) ModuleParentHostClientMetadata(ctx context.Context) (*engine.
 		return nil, fmt.Errorf("resolve module parent host ancestry: %w", err)
 	}
 	chain := append(slices.Clone(ancestors), client)
-	foundModule := false
+	// The module that a read plan is made again for is one that the client calls.
+	_, foundModule := core.ActiveModuleCallFromContext(ctx)
 	for i := len(chain) - 1; i >= 0; i-- {
 		switch {
 		case chain[i].mod.Self() != nil:

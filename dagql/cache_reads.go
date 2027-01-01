@@ -1,10 +1,12 @@
 package dagql
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"slices"
 	"sync/atomic"
@@ -75,11 +77,12 @@ const (
 	// ReadStepCall selects a field of its receiver, with the arguments the
 	// caller wrote, and returns the result.
 	ReadStepCall ReadStepKind = iota + 1
-	// ReadStepWorkspaceLock reads which workspace lock applies to the client the
-	// function runs in at the commit (ReadPlanCall.WorkspaceLockIdentity). It
-	// has no receiver, field or arguments, and is always a frontier step: the
-	// lock a function's lookups were pinned by is what it read of the commit,
-	// and a call at another commit that reads the same lock reads the same.
+	// ReadStepWorkspaceLock reads what the workspace lock that applies to the client the
+	// function runs in at the commit says of a lookup, which the step names as its field
+	// (ReadPlanCall.WorkspaceLockPin), or with no field, which lock that is
+	// (ReadPlanCall.WorkspaceLockIdentity). It has no receiver or arguments, and is
+	// always a frontier step: what a lookup returned is what the function read of the
+	// commit, and a call at another commit whose lock pins the same reads the same.
 	ReadStepWorkspaceLock
 )
 
@@ -137,9 +140,15 @@ type ReadStep struct {
 	// depends on, checked when the plan is made again. A step that is not
 	// derives a handle that a later step takes as its receiver or argument.
 	Frontier bool `json:"frontier,omitempty"`
+	// WithPrevious is whether the step is made at the same time as the one before it where
+	// the plan is made again. If both read the world, the function made neither call after
+	// the other had returned. A step without it waits for all those before it, and is made
+	// only if they returned what they did for the function.
+	WithPrevious bool `json:"withPrevious,omitempty"`
 }
 
-// ReadPlan is what a function's call read: steps, made again in order. It
+// ReadPlan is what a function's call read: steps, made again in order, those
+// that go together at once (ReadStep.WithPrevious). It
 // does not change once made, so the cache and a record share it. Its Digest
 // is of the steps alone: it is the same for two calls that read the same,
 // whatever they returned.
@@ -151,10 +160,12 @@ type ReadPlan struct {
 	// estimated size in memory.
 	frontier int
 	bytes    int64
-	// lock is whether the plan has a step that reads the workspace lock
+	// lock is whether the plan has a step that reads all of the workspace lock
 	// (ReadStepWorkspaceLock), which covers the reads of the lock that the
-	// steps made again at another commit make.
-	lock bool
+	// steps made again at another commit make, and lookups are those that a step
+	// reads it for.
+	lock    bool
+	lookups map[string]struct{}
 	// leaf is for each step whether it is a leaf: a call that is a frontier
 	// step, whose answer the plan compares, and that no later step takes. What
 	// the call returned has no other place in the plan, though a record's
@@ -181,19 +192,34 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 		h.Close()
 		return nil, err
 	}
+	// first is the first of the steps that step i is made with.
+	first := 0
 	for i, step := range steps {
 		if step.Frontier {
 			plan.frontier++
 		}
+		if !step.WithPrevious {
+			first = i
+		} else if i == 0 {
+			return fail(errors.New("read plan step 0: there is no step before it to be made with"))
+		}
 		if step.Kind == ReadStepWorkspaceLock {
-			if plan.lock {
+			_, twice := plan.lookups[step.Field]
+			if step.Field == "" {
+				twice, plan.lock = plan.lock, true
+			} else {
+				if plan.lookups == nil {
+					plan.lookups = map[string]struct{}{}
+				}
+				plan.lookups[step.Field] = struct{}{}
+			}
+			if twice {
 				return fail(fmt.Errorf("read plan step %d: the plan reads the workspace lock twice", i))
 			}
-			plan.lock = true
 		}
 		plan.Steps[i].Args = slices.Clone(step.Args)
 		var err error
-		h, err = hashReadStep(h.WithDelim(), step, i, true, refDigest, &plan.bytes)
+		h, err = hashReadStep(h.WithDelim(), step, first, true, refDigest, &plan.bytes)
 		if err != nil {
 			return fail(fmt.Errorf("read plan step %d: %w", i, err))
 		}
@@ -213,22 +239,30 @@ func NewReadPlan(steps []ReadStep, refDigest func(*ResultCallRef) (digest.Digest
 	return plan, nil
 }
 
-// hashReadStep writes step to h as the i'th step of a plan, and adds its
-// estimated size to bytes. A step may take only the results of the steps
-// before it. With indexed, it writes which step a reference to a result of a
+// hashReadStep writes step to h as a step of a plan, and adds its
+// estimated size to bytes. The step may take only the results of the plan's first
+// steps, of which there are before: those that have returned when it is made. With
+// indexed, it writes which step a reference to a result of a
 // step names, as a plan's digest does. Without, it writes only that the
 // reference is one, so that the digest does not depend on the place of the
 // steps in the plan.
-func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+func hashReadStep(h *hashutil.Hasher, step ReadStep, before int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+	if step.WithPrevious {
+		h = h.WithString("WithPrevious")
+	}
 	switch step.Kind {
 	case ReadStepCall:
 	case ReadStepWorkspaceLock:
-		// It takes nothing and names no field: what it returns is the answer.
-		if !step.Frontier || step.Field != "" || len(step.Args) != 0 || step.Receiver != (ReadStepRef{}) {
-			return h, errors.New("a step that reads the workspace lock is a frontier step with no receiver, field or arguments")
+		// It takes nothing: what it returns is the answer.
+		if !step.Frontier || len(step.Args) != 0 || step.Receiver != (ReadStepRef{}) {
+			return h, errors.New("a step that reads the workspace lock is a frontier step with no receiver or arguments")
 		}
-		*bytes += cacheMetadataReadStepEstimatedBytes
-		return h.WithByte(byte(step.Kind)).WithByte(1), nil
+		*bytes += cacheMetadataReadStepEstimatedBytes + int64(len(step.Field))
+		h = h.WithByte(byte(step.Kind)).WithByte(1)
+		if step.Field != "" {
+			h = h.WithString(step.Field)
+		}
+		return h, nil
 	default:
 		return h, fmt.Errorf("unknown kind %d", step.Kind)
 	}
@@ -240,14 +274,14 @@ func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDig
 		h = h.WithByte(0)
 	}
 	var err error
-	h, err = appendReadStepRef(h, step.Receiver, i, indexed, refDigest, bytes)
+	h, err = appendReadStepRef(h, step.Receiver, before, indexed, refDigest, bytes)
 	if err != nil {
 		return h, fmt.Errorf("receiver: %w", err)
 	}
 	h = h.WithInt64(int64(len(step.Args)))
 	for _, arg := range step.Args {
 		*bytes += cacheMetadataReadArgEstimatedBytes + int64(len(arg.Name))
-		h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, i, indexed, refDigest, bytes)
+		h, err = appendReadStepRef(h.WithDelim().WithString(arg.Name), arg.Value, before, indexed, refDigest, bytes)
 		if err != nil {
 			return h, fmt.Errorf("argument %q: %w", arg.Name, err)
 		}
@@ -255,9 +289,9 @@ func hashReadStep(h *hashutil.Hasher, step ReadStep, i int, indexed bool, refDig
 	return h, nil
 }
 
-// appendReadStepRef writes ref to h, and adds its estimated size to bytes. A
-// step may take only the results of the steps before it.
-func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
+// appendReadStepRef writes ref to h, and adds its estimated size to bytes. It may name
+// only one of the plan's first steps, of which there are before.
+func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, before int, indexed bool, refDigest func(*ResultCallRef) (digest.Digest, error), bytes *int64) (*hashutil.Hasher, error) {
 	h = h.WithByte(byte(ref.Kind))
 	switch ref.Kind {
 	case ReadRefLiteral:
@@ -274,7 +308,7 @@ func appendReadStepRef(h *hashutil.Hasher, ref ReadStepRef, step int, indexed bo
 	case ReadRefRoot:
 		return h, nil
 	case ReadRefStep:
-		if int(ref.Index) >= step {
+		if int(ref.Index) >= before {
 			return h, fmt.Errorf("refers to step %d, which is not before it", ref.Index)
 		}
 		if !indexed {
@@ -358,12 +392,23 @@ type ReadRecord struct {
 	// Return is how a call at another commit is given the target, when it is
 	// rebuilt (ReadReturn.Rebind). Its Refs name steps of Plan.
 	Return ReadReturn
-	// OwnCall is whether the call made its target's entry: the entry's call key
-	// (K) is the call's. A call another call's entry answered is not.
+	// OwnCall is whether the call made the value of its target's entry, so that the
+	// record is sent with it. A call that another call's entry answered didn't, nor one
+	// that returned an entry the cache held.
 	OwnCall bool
+	// ExpiresAtUnix is when the call stops being answered with the target, or 0 for
+	// never. The target can expire before.
+	ExpiresAtUnix int64
+	// madeFor is the call that the entry was made for (hashOfCall), if this one made it.
+	madeFor uint64
 }
 
 type readTermID uint64
+
+var readCallSeed = maphash.MakeSeed()
+
+// hashOfCall is a hash of a call's recipe digest, for this process only.
+func hashOfCall(recipe digest.Digest) uint64 { return maphash.String(readCallSeed, string(recipe)) }
 
 // ReadTerm is one call's reads, indexed: its target, the result that call
 // returned, the plan and the classes.
@@ -383,6 +428,12 @@ type ReadTerm struct {
 	rebuild *ReadReturn
 	// ownCall is whether a call that made the target's entry read this record.
 	ownCall bool
+	// expiresAtUnix is when the term stops answering calls with its target (0:
+	// never): the latest that a call which read it said (ReadRecord.ExpiresAtUnix).
+	expiresAtUnix int64
+	// madeFor is ReadRecord.madeFor, or 0 for a term that this process didn't record. It
+	// only says which term to try first (planReplay.claimTerm).
+	madeFor uint64
 }
 
 // readPlanSlot is a plan as one base holds it for one set of non-revision
@@ -601,7 +652,7 @@ func (c *Cache) indexReadRecordLocked(rec ReadRecord, target *sharedResult, now 
 // indexReadTermLocked is indexReadRecordLocked, which gives the term a number
 // of its own. A restore (restoreReadIndexLocked) gives it the number it was
 // saved under, so that what a save wrote of it is still its row.
-func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (_ *ReadTerm, evicted int, _ error) { //nolint:gocyclo // the record is checked, found or indexed in one hold of the graph lock
+func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now int64, id readTermID) (_ *ReadTerm, evicted int, _ error) {
 	switch {
 	case rec.BaseSelfDigest == "":
 		return nil, 0, errors.New("read record has no base")
@@ -639,12 +690,8 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	keys := readTermKeys(base, slot.plan.Digest, nonRev, inputs)
 	if slot.held {
 		for id := range r.termsByKey.All(keys[len(keys)-1]) {
-			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && slices.Equal(term.inputEqIDs, inputs) && term.nonRev == nonRev {
-				if rec.OwnCall && !term.ownCall {
-					term.ownCall = true
-					target.transferRevision++
-					c.noteSavedReadTermLocked(term.id)
-				}
+			if term := r.terms[id]; term != nil && term.targetID == target.id && term.slot == slot && term.standsFor(rec) {
+				c.renewReadTermLocked(term, rec, target)
 				return term, 0, nil
 			}
 		}
@@ -686,6 +733,8 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 		nonRev:         nonRev,
 		targetID:       target.id,
 		ownCall:        rec.OwnCall,
+		expiresAtUnix:  rec.ExpiresAtUnix,
+		madeFor:        rec.madeFor,
 	}
 	if rec.Return.Rebind {
 		ret := rec.Return
@@ -710,6 +759,41 @@ func (c *Cache) indexReadTermLocked(rec ReadRecord, target *sharedResult, now in
 	}
 	c.noteSavedReadTermLocked(term.id)
 	return term, evicted, nil
+}
+
+// standsFor reports whether the record says what the term does, of its plan and target.
+func (t *ReadTerm) standsFor(rec ReadRecord) bool {
+	return slices.Equal(t.inputEqIDs[:t.nonRev], rec.NonRevInputEqIDs) &&
+		slices.Equal(t.inputEqIDs[t.nonRev:], rec.AnswerEqIDs) && t.returnsAs(rec.Return)
+}
+
+// returnsAs reports whether a call that the term answers is given its target as ret
+// says (ReadReturn).
+func (t *ReadTerm) returnsAs(ret ReadReturn) bool {
+	if t.rebuild == nil || !ret.Rebind {
+		return t.rebuild == nil && !ret.Rebind
+	}
+	own, ownErr := encodeReadReturn(t.rebuild)
+	other, err := encodeReadReturn(&ret)
+	return ownErr == nil && err == nil && bytes.Equal(own, other)
+}
+
+// renewReadTermLocked has the term of target stand for rec as well, a record of
+// another call that read the same and returned the same. Requires egraphMu for
+// writing.
+func (c *Cache) renewReadTermLocked(term *ReadTerm, rec ReadRecord, target *sharedResult) {
+	expiresAtUnix := latestExpiryUnix(term.expiresAtUnix, rec.ExpiresAtUnix)
+	ownCall := term.ownCall || rec.OwnCall
+	term.madeFor = cmp.Or(rec.madeFor, term.madeFor)
+	if expiresAtUnix == term.expiresAtUnix && ownCall == term.ownCall {
+		return
+	}
+	term.expiresAtUnix, term.ownCall = expiresAtUnix, ownCall
+	if ownCall {
+		// A bundle carries it with the entry (TransferredValue.Reads).
+		target.transferRevision++
+	}
+	c.noteSavedReadTermLocked(term.id)
 }
 
 // releaseReadPlanLocked ends a base's hold of a plan the bound evicted or no

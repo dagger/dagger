@@ -31,6 +31,7 @@ const (
 	CacheHitRouteDigest     CacheHitRoute = telemetryattrs.CacheHitRouteDigest
 	CacheHitRouteStructural CacheHitRoute = telemetryattrs.CacheHitRouteStructural
 	CacheHitRouteReadRecord CacheHitRoute = telemetryattrs.CacheHitRouteReadRecord
+	CacheHitRouteScope      CacheHitRoute = telemetryattrs.CacheHitRouteScope
 )
 
 // CacheDecision is the per-invocation cache-evidence carrier: a plain record of
@@ -84,7 +85,8 @@ type CacheDecision struct {
 	// record answered the call (HitRoute CacheHitRouteReadRecord), and how
 	// many steps those made: what a check that fails costs. They, and the
 	// facts below up to ReadUnrecordedCall, are the work of the caller that did
-	// it, and a caller that joined the call reports none of them.
+	// it, and a caller that joined the call reports none of them. One that compared
+	// what the call read with its own (Cache.takeByReads) reports that check.
 	ReadPlansChecked int
 	ReadStepsChecked int
 	// ReadStepsByManifest is how many of those steps were answered by their
@@ -103,22 +105,30 @@ type CacheDecision struct {
 	// ReadUnrecorded is, for a call of a module function that ran, why what
 	// it read was not recorded, as one of the fixed codes ReadUnrecorded...:
 	// no call of the function at another commit can be answered from this one.
-	// ReadUnrecordedCall is the call that ended the function's chance of a
-	// record (Type.field), when a call it made did. Both are "" when a record
-	// was kept, and for a call that failed.
+	// ReadUnrecordedCall is the call that ended the function's chance of such a
+	// record (Type.field), when a call it made did. Both are "" when one
+	// was kept, and for a call that failed. The same call can be answered from this one
+	// all the same, where ReuseRecorded says so.
 	ReadUnrecorded     string
 	ReadUnrecordedCall string
 
-	// CallReads is, for a call of a module function that returned the entry of
-	// another call, the record of what the function read that the call made or
-	// was answered by, encoded as dagger.io/cache.call.reads carries it
-	// (encodeCallReads), for the remote cache to send with the entry. When the
-	// record is larger than the attribute may be it is left out, and
-	// CallReadsOmittedBytes says what it compressed to. A caller that joined
+	// CallReads is, for a call that returned the entry of another call, what a later
+	// call finds the entry by: what binds the call to it for
+	// a time (bindCallLocked), and the records of what the module function it called read,
+	// which the call made or was answered by, encoded as dagger.io/cache.call.reads carries
+	// them (encodeCallReads), for the remote cache to send with the entry. When they
+	// are larger than the attribute may be the last ones are left out, and
+	// CallReadsOmittedBytes says what they all compressed to. A caller that joined
 	// the call reports it as the caller that ran it does: of identical calls
 	// in a session only one has a span, and it may be the one that joined.
 	CallReads             string
 	CallReadsOmittedBytes int
+
+	// ReuseRecorded is, for a call whose key doesn't say all that its result was made of,
+	// or that stands for a shorter time than the entry it returned (CallReport.ReuseDeclined),
+	// whether a later call can be answered with the entry all the same: by the record that
+	// the entry carries, or that CallReads is. Stamped as dagger.io/cache.reuse_recorded.
+	ReuseRecorded bool
 
 	// LookupAtUnixNano is the time the lookup chose its candidates, under
 	// egraphMu; 0 when no lookup ran.

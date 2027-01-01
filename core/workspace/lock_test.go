@@ -266,3 +266,32 @@ func TestLockDigest(t *testing.T) {
 	require.NotEqual(t, digestOf("a"), digestOf("b"))
 	require.Equal(t, digestOf("a", "b"), digestOf("b", "a"))
 }
+
+// A lock says of each lookup whether it had a value for it before any was set, however it
+// is copied since.
+func TestLockTellsWhatItPinnedWhenItWasRead(t *testing.T) {
+	t.Parallel()
+	had, added := []any{"alpine:3"}, []any{"debian:12"}
+	lock, err := ParseLock([]byte(`[["version","2"]]
+["","oci-sha",["alpine:3"],"sha256:a"]
+`))
+	require.NoError(t, err)
+	check := func(lock *Lock) {
+		t.Helper()
+		require.True(t, lock.PinnedWhenRead(LockOperationOCISHA, had))
+		require.False(t, lock.PinnedWhenRead(LockOperationOCISHA, added))
+	}
+	check(lock)
+	require.NoError(t, lock.SetLookup(CoreLockNamespace, LockOperationOCISHA, added, "sha256:b"))
+	check(lock)
+	clone, err := lock.Clone()
+	require.NoError(t, err)
+	check(clone)
+	require.NoError(t, clone.SetLookup(CoreLockNamespace, LockOperationOCISHA, had, "sha256:c"))
+	check(clone)
+	check(lock)
+	value, ok := lock.GetLookup(CoreLockNamespace, LockOperationOCISHA, added)
+	require.True(t, ok)
+	require.Equal(t, "sha256:b", value)
+	require.False(t, (*Lock)(nil).PinnedWhenRead(LockOperationOCISHA, had))
+}

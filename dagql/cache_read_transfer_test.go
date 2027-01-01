@@ -176,6 +176,47 @@ func TestTheReadsOfCallsThatReturnedAnEntryTravelWithIt(t *testing.T) {
 	require.Empty(t, b.readIndexErrorsLocked())
 }
 
+// A record that answers calls for a time travels with when that ends, and not once
+// it has. That is nothing to how long the entry is good for other calls. What a call
+// that returned the entry read answers no longer than the row that brings it is good,
+// since the entry it lands on can be good for longer.
+func TestReadsTravelWithWhenTheyExpire(t *testing.T) {
+	t.Parallel()
+	h := newReadTransferTest(t)
+	now := time.Now()
+	hour, day := now.Add(time.Hour).Unix(), now.Add(24*time.Hour).Unix()
+	expires := func(at int64) func(*ReadRecord) { return func(rec *ReadRecord) { rec.ExpiresAtUnix = at } }
+	h.index(true, "for good")
+	h.index(true, "an hour", expires(hour))
+	h.index(true, "over", expires(now.Add(-time.Minute).Unix()))
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	require.Len(t, bundle.Rows[0].Reads, 2, "a record that has expired is not sent")
+	// what a call that returned the entry read, which the service keeps with it
+	returned := bundle.Rows[0].Reads[0]
+	returned.Answers, returned.ExpiresAtUnix = [][]string{{readTransferAnswer("returned")}}, hour
+	bundle.Rows[0].ReturnedReads = []TransferredRead{returned}
+
+	for name, tc := range map[string]struct {
+		row  int64
+		want map[string]int64
+	}{
+		"a row that doesn't expire": {0, map[string]int64{"for good": 0, "an hour": hour, "returned": hour}},
+		"one that expires later":    {day, map[string]int64{"for good": 0, "an hour": hour, "returned": hour}},
+		"one that expires first":    {hour - 60, map[string]int64{"for good": 0, "an hour": hour, "returned": hour - 60}},
+	} {
+		bundle.Rows[0].ExpiresAtUnix = tc.row
+		b, number := h.merge(bundle)
+		for answer, want := range tc.want {
+			terms := h.find(b, answer)
+			require.Len(t, terms, 1, "%s: %s", name, answer)
+			require.Equal(t, want, terms[0].expiresAtUnix, "%s: %s", name, answer)
+		}
+		b.egraphMu.RLock()
+		require.Equal(t, tc.row, b.resultsByID[sharedResultID(number)].expiresAtUnix, name)
+		b.egraphMu.RUnlock()
+	}
+}
+
 // A merge makes the plan and the return of a record again and checks its
 // classes, and leaves out a record that fails, with the entry and the other
 // records merged: what a function read is a cache of what it does.

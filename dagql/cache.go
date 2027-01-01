@@ -427,7 +427,12 @@ type persistedEdge struct {
 // any other (savedPostingsLocked); a term keeps whether its call can differ
 // (cache_runs.go). An older store has none of these, and its classes join values
 // of different runs. The versions between were of builds that weren't released.
-const cachePersistenceSchemaVersion = "35"
+//
+// 36: a read term says until when it answers calls, and the key of a call that read
+// the world, or that stands for a shorter time than its result, doesn't find it
+// (cache_scoped_results.go, cache_call_bindings.go). An older store has keys that
+// find such results for good.
+const cachePersistenceSchemaVersion = "36"
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")
 var ErrCacheSessionReleased = errors.New("cache session released")
@@ -463,6 +468,8 @@ type cacheSessionLifecycle struct {
 	// tainted is set for good once a mixed run taints the session
 	// (sessionTainted).
 	tainted atomic.Bool
+	// reads are what the runs of the calls keyed to the session read of the world.
+	reads sessionReads
 
 	releaseMu      sync.Mutex
 	releasePlan    *cacheSessionReleasePlan
@@ -2279,6 +2286,10 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	c.unlockGraphAs(step)
 
 	rerr = errors.Join(rerr, runOnReleaseFuncs(ctx, onReleases))
+	c.sessionLifecycle(plan.sessionID).reads.drop()
+	c.callsMu.Lock()
+	delete(c.scopedAnswers, plan.sessionID)
+	c.callsMu.Unlock()
 	for callKey := range plan.arbitraryCallKeys {
 		var onRelease OnReleaseFunc
 		c.callsMu.Lock()
@@ -2384,7 +2395,15 @@ func (c *Cache) persistedEdgeUpsertUnchangedLocked(res *sharedResult, expiresAtU
 	if !found {
 		return false
 	}
-	return edge.unpruneable || mergeSharedResultExpiryUnix(edge.expiresAtUnix, expiresAtUnix) == edge.expiresAtUnix
+	return edge.unpruneable || retentionExpiryUnixLocked(res, edge.expiresAtUnix, expiresAtUnix) == edge.expiresAtUnix
+}
+
+// retentionExpiryUnixLocked is until when a retention edge keeps res that was
+// created for a call that returned res until had, and that another one returns until
+// adds: as long as either does, and no longer than res can be served. Requires
+// egraphMu, for reading or writing.
+func retentionExpiryUnixLocked(res *sharedResult, had, adds int64) int64 {
+	return mergeSharedResultExpiryUnix(latestExpiryUnix(had, adds), res.expiresAtUnix)
 }
 
 func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult, expiresAtUnix int64, unpruneable bool) {
@@ -2418,7 +2437,7 @@ func (c *Cache) upsertPersistedEdgeLocked(ctx context.Context, res *sharedResult
 		res.expiresAtUnix = 0
 		c.noteSavedEntryLocked(res.id)
 	} else if !edge.unpruneable {
-		edge.expiresAtUnix = mergeSharedResultExpiryUnix(edge.expiresAtUnix, expiresAtUnix)
+		edge.expiresAtUnix = retentionExpiryUnixLocked(res, edge.expiresAtUnix, expiresAtUnix)
 	}
 	c.persistedEdgesByResult[res.id] = edge
 	c.noteSavedEntryLocked(res.id)
@@ -2452,7 +2471,7 @@ func (c *Cache) resultState(ctx context.Context, res *sharedResult, pendingEdge 
 		state.Retained = true
 	case found && pending:
 		state.Retained = true
-		state.RetentionExpiresAtUnix = mergeSharedResultExpiryUnix(edge.expiresAtUnix, pendingEdge.expiresAtUnix)
+		state.RetentionExpiresAtUnix = retentionExpiryUnixLocked(res, edge.expiresAtUnix, pendingEdge.expiresAtUnix)
 	case found:
 		state.Retained = true
 		state.RetentionExpiresAtUnix = edge.expiresAtUnix
@@ -3283,6 +3302,8 @@ type Cache struct {
 	// overMixedRunHook is told of the calls that do (WithOverMixedRunHook).
 	anyClosedForMix  atomic.Bool
 	overMixedRunHook func(context.Context) error
+	// executionWorld names the world a call runs in (WithExecutionWorld).
+	executionWorld func(context.Context) string
 	// renames counts the V's given to entries that held another.
 	renames  atomic.Uint64
 	renameMu sync.Mutex
@@ -3360,6 +3381,14 @@ type Cache struct {
 	// calls that are in progress, keyed by a combination of the call key and the concurrency key
 	// two calls with the same call+concurrency key will be "single-flighted" (only one will actually run)
 	ongoingCalls map[callConcurrencyKeys]*ongoingCall
+	// workingCalls are the runs of each call of a session whose resolvers still run, those
+	// that take no joins included, for a call to find that it is made by its own run
+	// (recursesLocked). Guarded by callsMu.
+	workingCalls map[sessionCall][]*ongoingCall
+	// scopedAnswers are the results that each session keeps for the calls whose
+	// keys don't find them, by session and call key. Guarded by callsMu, and
+	// dropped with the session (cache_scoped_results.go).
+	scopedAnswers map[string]map[string][]scopedAnswer
 
 	// sharedRunsByKey and sharedRunsBySelf index the runs that take callers of
 	// other sessions (indexSharedRunLocked), by the key and by the self digest of
@@ -3632,10 +3661,11 @@ type callConcurrencyKeys struct {
 	// loaded a module would get one's run, and one would not see why it failed.
 	recipe         string
 	concurrencyKey string
-	// session names the session of a run that only that session's callers join:
-	// the run a foreign waiter makes when it runs its call itself. It is empty
+	// scope is the execution scope of a run that only that scope's callers join:
+	// the run a foreign waiter makes when it runs its call itself, and the run of
+	// a call that found one of another scope that takes it no more. It is empty
 	// for every other run.
-	session string
+	scope executionScope
 }
 
 type OnReleaseFunc = func(context.Context) error
@@ -3853,12 +3883,11 @@ type sharedResult struct {
 	// share words.
 
 	// atomicBits are the entry's flags that are set once it is shared, by code
-	// that holds no lock for writing: entryRecipeRunLogged, and in the bits of
-	// entryReadMarksMask what the resolver that made the entry's value read of
-	// the commit its caller ran at from outside its inputs, when its call was
-	// keyed to its session (readMarkAmbientRevision): a later call in that
-	// session that this entry answers did the same read. The marks are set at
-	// publication.
+	// that holds no lock for writing: entryRecipeRunLogged, and what the resolver
+	// that made the entry's value read of the commit its caller ran at from
+	// outside its inputs, when its call was keyed to its session
+	// (entryReadMarksMask): a later call in that session that this entry answers
+	// did the same reads. The reads are set at publication.
 	atomicBits atomic.Uint32
 	// Origin is immutable; slots and graph revisions are guarded by egraphMu.
 	imported bool
@@ -4700,15 +4729,14 @@ type ongoingCall struct {
 	// pendingEdge is that edge until the last waiter creates it, shared with
 	// every waiter's cache evidence. Set with needsPersistedEdge.
 	pendingEdge *pendingRetention
-	// persistDecline is the resolver's DeclinePersistence, in sharedWorkCtx,
-	// and resDeclined the published entry's mark, read with the entry under
-	// egraphMu: a call that adopted a value another call declined doesn't
-	// persist it either.
-	persistDecline *persistDecline
-	resDeclined    bool
-	ttlSeconds     int64
-	// expiryLimit is the resolver's ExpireBy, in sharedWorkCtx.
-	expiryLimit *expiryLimit
+	// facts are what the resolver tells the run of its result, in
+	// sharedWorkCtx.
+	facts runFacts
+	// resDeclined is the published entry's DeclinePersistence mark, read with
+	// the entry under egraphMu: a call that adopted a value another call
+	// declined doesn't persist it either.
+	resDeclined bool
+	ttlSeconds  int64
 	// borrowed is the resolver's RequireSessionResourcesOf, in
 	// sharedWorkCtx.
 	borrowed *borrowedResults
@@ -4717,20 +4745,20 @@ type ongoingCall struct {
 	// it, under initCompletedResultOnce.
 	overMixed bool
 	// readCollector collects what the calls of the module function this call
-	// runs read, and is nil for any other call. resolverMarks are what the
-	// resolver of a call keyed to its session read of the commit it ran at
-	// (cachedReadContext).
+	// runs read, and is nil for any other call.
 	readCollector *ReadCollector
-	resolverMarks *readMarks
-	// readUnrecorded is why the call has no record of what its function read,
-	// when it has none: from the hook before the function ran, or from the
+	// readUnrecorded is why the call has no record of what its function read that answers a
+	// call at another commit, when it has none: from the hook before the function ran, or from the
 	// collector when it finished (finishReadWork, in the callback's
 	// goroutine, so read after the call completes).
 	readUnrecorded readUnrecorded
-	// readReport is the record the call made, or was answered by, when the call
-	// returned the entry of another call: it travels with the call
+	// readReports are the records the call made, or the one it was answered by, when the
+	// call returned the entry of another call: they travel with the call
 	// (CacheDecision.CallReads). Set with readUnrecorded.
-	readReport *callReadReport
+	readReports []*callReadReport
+	// bindingReport is what binds the call to the entry it returned (bindCallLocked), which
+	// it reports beside them.
+	bindingReport *callReadReport
 	// readServed is the record that answered the call before its callback
 	// ran, when one did (serveFromReads), and readHit is whether one did.
 	// Set in the run, so read after the call completes.
@@ -4788,6 +4816,30 @@ type ongoingCall struct {
 	producerSession  string
 	producerReq      *CallRequest
 	producerResolver TypeResolver
+	// producerWorld is the world of the call that started the run (scope).
+	producerWorld string
+	// reads is what the resolver read of that world, and scoped whether the call's
+	// key leaves some of it out, so that the result is good only in the scope of
+	// the run (CallRequest.keptToScope). Both are set as the resolver returns, and
+	// read after that.
+	reads  worldReads
+	scoped bool
+	// lookups are what the run looked up that the workspace's lock can pin, which the
+	// callers of other scopes that wait on the run compare (cache_lock_waiters.go).
+	lookups runLookups
+	// expiresAtUnix is when the calls that the run answers stop being answered with
+	// its result (0: never), and bound whether that is before the entry that the
+	// result is expires, which other calls returned as well: the call is only bound
+	// to the entry (Cache.bindCallLocked). Both are set by the publication.
+	expiresAtUnix int64
+	bound         bool
+	// madeEntry is whether the entry of the result has the value that this call made,
+	// and not one that the cache held. The publication sets it.
+	madeEntry bool
+	// ownScopeOnly is set under callsMu when the resolver first reads something
+	// of that world: the run takes callers of its own scope only from then on
+	// (keepRunToItsScope).
+	ownScopeOnly bool
 	// session is the run's own operation on the producer's session, held from
 	// the run's start until it ends. The session's cleanup waits for it, so
 	// releasing the session cannot collect what the callback loaded before
@@ -4800,10 +4852,10 @@ type ongoingCall struct {
 	// nothing down with it: the run releases its own hold when it ends.
 	publishing bool
 	published  bool
-	// foreign are the callers of other sessions than the producer's that joined
-	// the run (foreignWaiter), kept under callsMu, and foreignActive is how many
-	// of them still wait, read without the lock. Every join goes through
-	// joinRunLocked, which classifies the caller by its session.
+	// foreign are the callers of other scopes than the producer's that joined the
+	// run (foreignWaiter), kept under callsMu, and foreignActive is how many of
+	// other sessions still wait, read without the lock. Every join goes through
+	// joinRunLocked, which classifies the caller by its scope.
 	foreign       []*foreignWaiter
 	foreignActive atomic.Int32
 	// foreignOperations are the operations the run began on the sessions of its
@@ -4877,9 +4929,17 @@ type runPublication struct {
 	spanCtx trace.SpanContext
 }
 
+// answeredBy is the entry whose value the run was given, if a record answered it.
+func (oc *ongoingCall) answeredBy() *sharedResult {
+	if oc.readServed == nil {
+		return nil
+	}
+	return oc.readServed.target
+}
+
 func (oc *ongoingCall) waitEnded() bool { return oc.workEnded }
 
-func (oc *ongoingCall) waitReuseDeclined() bool { return oc.persistDecline.isReuseDeclined() }
+func (oc *ongoingCall) waitReuseDeclined() bool { return oc.facts.apart.Load() }
 
 // retireOngoingCallLocked closes the run oc to joins: it removes oc from
 // ongoingCalls if it is still the published call for its keys, since a
@@ -4895,18 +4955,39 @@ func (c *Cache) retireOngoingCallLocked(oc *ongoingCall) {
 }
 
 // errJoinedCallDeclinedReuse tells a caller that joined a call whose resolver
-// declined reuse (DeclineReuse) that the call's result isn't its own: it runs
-// the call itself (getOrInitCallTakingOver).
+// declined reuse (DeclineReuse), or read what has another answer for each call, that
+// the call's result isn't its own: it runs the call itself (getOrInitCallTakingOver).
 var errJoinedCallDeclinedReuse = errors.New("the call it joined declined reuse of its result")
 
 // releaseJoinersOfDeclinedReuse is the call's DeclineReuse: it takes oc out of
 // ongoingCalls, so no caller joins it from now on, and releases the callers
-// that joined it. Called once, by the resolver, so the channel closes once.
+// that joined it.
 func (c *Cache) releaseJoinersOfDeclinedReuse(oc *ongoingCall) {
 	c.callsMu.Lock()
 	defer c.callsMu.Unlock()
+	c.releaseJoinersLocked(oc)
+}
+
+// releaseJoinersOfLiveRead is releaseJoinersOfDeclinedReuse for a run whose resolver
+// read what has another answer for each call (readPerCall).
+func (c *Cache) releaseJoinersOfLiveRead(oc *ongoingCall) {
+	c.callsMu.Lock()
+	defer c.callsMu.Unlock()
+	if oc.workEnded {
+		// What reads it is something that the resolver left running, and nothing that the
+		// result came from (keepRunToItsScope).
+		return
+	}
+	c.releaseJoinersLocked(oc)
+}
+
+// releaseJoinersLocked keeps the run to its own call, once. callsMu must be held.
+func (c *Cache) releaseJoinersLocked(oc *ongoingCall) {
+	if oc.facts.apart.Swap(true) {
+		return
+	}
 	c.retireOngoingCallLocked(oc)
-	// What the run does from here is not for the waiters of other sessions
+	// What the run does from here is not for the waiters of other scopes
 	// either, whose copies of it end before it goes on. Each is marked in this hold
 	// of callsMu, before any is woken, so that no exclusion claims it from now on.
 	for _, fw := range oc.foreignWaitersLocked() {
@@ -5220,7 +5301,7 @@ func (c *Cache) attachResult(ctx context.Context, sessionID string, resolver Typ
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("attach dependency result: %w", err)
 	}
@@ -7937,14 +8018,13 @@ func (c *Cache) GetOrInitCall(
 	if report != nil {
 		ctx = withoutCallReport(ctx)
 	}
-	scopes := callScopesFrom(ctx)
-	if scopes != nil && scopes.record(req) {
-		// What stands for this call is bound to its session, so the run whose
-		// resolver made it is its session's own, whether or not the resolver says so
-		// itself at its end.
-		announceBoundRun(ctx)
-	}
+	runFactsFrom(ctx).takeCallBinding(ctx, req)
 	reads := readStateFrom(ctx)
+	if req != nil {
+		// Noted before the call is made, so that the callers of other scopes that
+		// wait on the run that makes it are released at once.
+		reads.world.observe(ctx, req.worldReads, false, readCallName(req))
+	}
 	// The call's row names the entries that took a run, of those no row has
 	// named yet, as it is written (CacheDecision.TakeRunAdoptions).
 	if req != nil && req.CacheEvidence != nil {
@@ -7956,11 +8036,21 @@ func (c *Cache) GetOrInitCall(
 		return nil, fmt.Errorf("get or init call: %w", err)
 	}
 	var cr callReads
+	if reads.collector != nil {
+		cr.began = reads.collector.tick()
+	}
 	res, callErr := c.getOrInitCall(ctx, sessionID, resolver, req, fn, &cr)
+	tainted := c.sessionTainted(sessionID)
 	if report != nil {
-		// So does every call of a tainted session (cache_mixed_run.go), so that
-		// the service keeps nothing of it.
-		report.reuseDeclined.Store(cr.reuseDeclined || c.sessionTainted(sessionID))
+		// So does every call of a tainted session (cache_mixed_run.go), and every one
+		// whose result is good only in its scope, or for a shorter time than the
+		// entry that it is, so that the service keeps nothing of it.
+		report.reuseDeclined.Store(cr.reuseDeclined || cr.scoped || cr.bound || tainted)
+	}
+	if tainted && req != nil && req.CacheEvidence != nil {
+		// Nothing a tainted session says of an entry is taught, though the record that it
+		// was answered by is one that another session made.
+		req.CacheEvidence.CallReads, req.CacheEvidence.ReuseRecorded = "", false
 	}
 	var hit *CacheDecision
 	if callErr == nil {
@@ -7969,10 +8059,7 @@ func (c *Cache) GetOrInitCall(
 			hit = ev
 			ctx = withHitLoad(ctx, ev.hitLoad)
 		}
-		c.recordCallResultExpiry(ctx, scopes, req, res)
 	}
-	// A call that declined reuse and failed stands alone as one that didn't.
-	scopes.recordCallReuseDeclined(req, cr.reuseDeclined)
 	if op.finish(callErr == nil && res != nil) {
 		res, callErr = nil, fmt.Errorf("get or init call: %w: %q", ErrCacheSessionReleased, sessionID)
 	}
@@ -7983,12 +8070,7 @@ func (c *Cache) GetOrInitCall(
 			res, callErr = nil, fmt.Errorf("get or init call: %w", err)
 		}
 	}
-	switch {
-	case reads.collector != nil:
-		c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, &cr)
-	case reads.marks != nil:
-		c.passMarksUp(ctx, reads.marks, req, res, &cr)
-	}
+	c.tellCaller(ctx, req, res, callErr, &cr)
 	if callErr != nil {
 		return nil, callErr
 	}
@@ -7996,6 +8078,30 @@ func (c *Cache) GetOrInitCall(
 		hit.HitServedAtUnixNano = time.Now().UnixNano()
 	}
 	return res, nil
+}
+
+// tellCaller tells the run that made the call under ctx, and the function whose reads are
+// collected there, what the call read, once it returned res or failed with callErr.
+func (c *Cache) tellCaller(ctx context.Context, req *CallRequest, res AnyResult, callErr error, cr *callReads) {
+	reads, failed := readStateFrom(ctx), callErr != nil
+	if req != nil {
+		world := cr.worldReadsOf(req, failed)
+		reads.world.observe(ctx, world, failed, readCallName(req))
+		reads.world.expireBy(cr.expiresAtFor(req, failed), failed)
+		cr.told = world | req.worldReads | cr.callMarks(req).worldReads()
+	}
+	planned := false
+	switch {
+	case reads.collector != nil:
+		planned = c.recordRead(ctx, reads.collector, req, res, callErr, reads.pinOnly, cr)
+	case reads.marks != nil:
+		c.passMarksUp(ctx, reads.marks, req, res, cr)
+	}
+	// A plan that makes the call again compares nothing of a read that has no answer to
+	// compare, whichever step the call is.
+	if !planned || cr.told&(readUnverifiable|readPerCall) != 0 {
+		reads.unplanned(cr.told, failed, readCallName(req))
+	}
 }
 
 func (c *Cache) getOrInitCall(
@@ -8064,13 +8170,14 @@ func (c *Cache) getOrInitCall(
 //
 //   - A caller released because the call declined reuse makes the call itself,
 //     in a call that joins no other, so it can't be released again.
-//   - A caller of another session that joined the run of a call (errRunOwnCall)
-//     runs the call itself in a run of its own session, which no other session
-//     can join, so that nobody joins what is already a second attempt. It
-//     joins, though, a run of its own session that another of the session's
-//     calls started meanwhile, as the session's calls always share one. The
-//     retry takes no budget, since a caller that is not a foreign waiter of a
-//     run never gets that error, and every run it starts is its own.
+//   - A caller of another execution scope that joined the run of a call
+//     (errRunOwnCall) runs the call itself in a run of its own scope, which no
+//     other scope can join, so that nobody joins what is already a second
+//     attempt. It joins, though, a run of its own scope that another of the
+//     scope's calls started meanwhile, as those always share one. The retry
+//     takes no budget, since a caller that is not a foreign waiter of a run
+//     never gets that error, and every run it joins or starts is its own
+//     scope's.
 //
 // Before either retry the caller's context and session are checked again: a
 // caller that is gone, or whose session is released, makes no call.
@@ -8149,36 +8256,6 @@ func withReadScope(ctx context.Context, scope partReadScope) context.Context {
 	return context.WithValue(ctx, partReadScopeCtx{}, scope)
 }
 
-// ReadScope is what the part reads made under a context count as, for a
-// nested client to carry from the call its requests are made under to those
-// requests, across the client's boundary, which a Go context value doesn't
-// cross: a module function's call, or the call of an exec whose process
-// calls back in. It is carried beside the call's recipe (CallerRecipe),
-// which can't stand for it: a session-bound call names itself there, and an
-// uncached call the call above it, while their reads count only when no
-// other cached call is above them (partReadScope). The zero ReadScope
-// carries nothing.
-type ReadScope struct {
-	scope partReadScope
-	ok    bool
-}
-
-// CurrentReadScope is what the part reads made under ctx count as, for the
-// requests of a nested client made under it to carry (ContextWithReadScope).
-func CurrentReadScope(ctx context.Context) ReadScope {
-	return ReadScope{scope: readScope(ctx), ok: true}
-}
-
-// ContextWithReadScope is ctx with its part reads counted as scope, which
-// CurrentReadScope took under the call a nested client's request is made
-// under. The zero ReadScope leaves ctx as it is.
-func ContextWithReadScope(ctx context.Context, scope ReadScope) context.Context {
-	if !scope.ok {
-		return ctx
-	}
-	return withReadScope(ctx, scope.scope)
-}
-
 // outsideCountedReads is ctx for the evaluation of a result a read reads: the
 // result's own call's work, which reads for that call, whether or not the read
 // counted.
@@ -8235,8 +8312,11 @@ func (c *Cache) getOrInitCallInner(
 
 		// An uncached call runs whenever the call above it does: its reads
 		// count as that call's do.
+		world := readStateFrom(ctx).world
+		worldBefore := world.count()
 		val, err := fn(uncachedReadContext(ctx, req, cr))
 		if err != nil {
+			cr.failedAfter = world.count().since(worldBefore)
 			return nil, err
 		}
 		if val == nil {
@@ -8355,28 +8435,18 @@ func (c *Cache) getOrInitCallInner(
 	if ctx.Value(cacheContextKey{callKey}) != nil {
 		return nil, ErrCacheRecursiveCall
 	}
-	callConcKeys := callConcurrencyKeys{
+	plainKeys := callConcurrencyKeys{
 		callKey:        callKey,
 		concurrencyKey: req.ConcurrencyKey,
 	}
 	if callDigest != requestKey {
-		callConcKeys.recipe = callDigest.String()
+		plainKeys.recipe = callDigest.String()
 	}
 	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook != nil && req.ConcurrencyKey != "" {
 		// A call that is asked to be answered from the cache alone fails when
 		// it is not, which a call that runs must not: it shares no work with
 		// the calls that do.
-		callConcKeys.concurrencyKey += "\x00read-verify"
-	}
-	// The run that a foreign waiter makes when it runs its call itself is keyed
-	// by its session too, and only that session's callers find it. A call looks
-	// for such a run of its own session first, and only then for one that other
-	// sessions can join.
-	plainKeys := callConcKeys
-	ownKeys := callConcKeys
-	ownKeys.session = sessionID
-	if ownRun {
-		callConcKeys = ownKeys
+		plainKeys.concurrencyKey += "\x00read-verify"
 	}
 	identity := requestIdentity{key: requestKey, ownKey: ownKey, self: requestSelf, inputs: requestInputs, inputRefs: requestInputRefs}
 
@@ -8386,11 +8456,11 @@ func (c *Cache) getOrInitCallInner(
 	// A call that is asked to be answered from the cache alone is neither: it
 	// ends in a miss where a call that runs does not, so it waits on no run of
 	// another session, and none waits on its run, as within a session
-	// (callConcKeys).
+	// (plainKeys).
 	shareable := !ownRun && req.CrossSessionJoin && req.ConcurrencyKey != "" &&
 		req.ConcurrencyKey == sessionID && !req.ListItem && !req.ReadVerifyNoExec
 	var missInputs [][]digest.Digest
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, &missInputs)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, &missInputs, cr)
 	if err != nil {
 		return nil, err
 	}
@@ -8403,6 +8473,11 @@ func (c *Cache) getOrInitCallInner(
 		}
 		c.captureSessionLazySpanContext(ctx, sessionID, hitRes)
 		c.captureSessionResultInstallSpan(ctx, sessionID, hitRes)
+		if req.ResultCall.SessionBound() {
+			reads := c.sessionLifecycle(sessionID).reads.of(requestKey, hitRes.cacheSharedResult())
+			cr.world |= reads.world
+			cr.resolver = cr.resolver.and(reads.lock)
+		}
 		return hitRes, nil
 	}
 	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook == nil {
@@ -8428,28 +8503,63 @@ func (c *Cache) getOrInitCallInner(
 		c.testAfterLookupMiss(req)
 	}
 
+	// A run that takes only the callers of its own scope from the start is keyed by
+	// the scope too, and only they find it. A call looks for such a run first, and
+	// only then for one that other scopes can join.
+	ownScope := c.scopeOfCall(ctx, sessionID)
+	ownKeys := plainKeys
+	ownKeys.scope = ownScope
 	var (
-		confirmed   *sharedCandidate
-		sharedTries int
+		callConcKeys callConcurrencyKeys
+		confirmed    *sharedCandidate
+		sharedTries  int
 	)
 	for {
 		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
 		if c.ongoingCalls == nil {
 			c.ongoingCalls = make(map[callConcurrencyKeys]*ongoingCall)
 		}
+		callConcKeys = plainKeys
+		if ownRun {
+			callConcKeys = ownKeys
+		}
 		var oc *ongoingCall
 		if req.ConcurrencyKey != "" {
 			oc = c.ongoingCalls[ownKeys]
 			if oc == nil {
 				oc = c.ongoingCalls[plainKeys]
-				if ownRun && oc != nil && oc.producerSession != sessionID {
-					// A call that runs itself after it waited for another session's
-					// run joins no run of another session again. A run of its own
-					// session is another matter: that session's calls share one, as
-					// they always did.
+				if oc != nil && !oc.takesLocked(ownScope, ownRun) {
+					// That run goes on under these keys, for the callers of its own
+					// scope. The run this call starts takes those of its own.
 					oc = nil
+					callConcKeys = ownKeys
 				}
 			}
+		}
+		if oc == nil || oc.scope() != ownScope {
+			// What the scope has for the key already comes before a run of another
+			// one, which can end up being for that one alone.
+			if answer, ok := c.scopedAnswerLocked(ownScope, callKey); ok {
+				c.callsMu.Unlock()
+				res, hit, err := c.serveScopedAnswer(ctx, sessionID, resolver, req, answer, cr)
+				if err != nil {
+					return nil, err
+				}
+				if !hit {
+					c.dropScopedAnswer(ownScope, callKey, answer)
+					continue
+				}
+				if ev != nil {
+					ev.Outcome = CacheOutcomeHit
+				}
+				c.captureSessionLazySpanContext(ctx, sessionID, res)
+				c.captureSessionResultInstallSpan(ctx, sessionID, res)
+				return res, nil
+			}
+		}
+		if c.recursesLocked(ctx, sessionCall{session: sessionID, callKey: callKey}) {
+			c.callsMu.Unlock()
+			return nil, ErrCacheRecursiveCall
 		}
 		if oc == nil && confirmed != nil {
 			// The run was checked with callsMu released: it joins only if it still
@@ -8474,7 +8584,7 @@ func (c *Cache) getOrInitCallInner(
 		if oc == nil {
 			break
 		}
-		foreign, err := c.joinRunLocked(ctx, oc, sessionID, req, identity)
+		foreign, err := c.joinRunLocked(ctx, oc, ownScope, req, identity)
 		c.callsMu.Unlock()
 		askMiss()
 		if err != nil {
@@ -8555,14 +8665,8 @@ func (c *Cache) getOrInitCallInner(
 		}
 		return nil, fmt.Errorf("acquire shared operation lease: %w", err)
 	}
-	decline := &persistDecline{}
-	sharedWorkCtx = context.WithValue(sharedWorkCtx, persistDeclineKey{}, decline)
-	expiry := &expiryLimit{}
-	sharedWorkCtx = context.WithValue(sharedWorkCtx, expiryLimitKey{}, expiry)
 	borrowed := &borrowedResults{}
 	sharedWorkCtx = context.WithValue(sharedWorkCtx, borrowedResultsKey{}, borrowed)
-	sharedWorkCtx = withoutCallScopes(sharedWorkCtx)
-	sharedWorkCtx, resolverMarks := cachedReadContext(sharedWorkCtx, req)
 	// The run publishes its result with a copy of the producer's request, so
 	// what the producer's caller does with its own request after it leaves
 	// cannot reach the publication. The copy shares the request's frame, which
@@ -8570,9 +8674,10 @@ func (c *Cache) getOrInitCallInner(
 	// per-invocation evidence.
 	producerReq := *req
 	producerReq.CacheEvidence = nil
-	// No other session waits on a tainted session's run, whose result is that
-	// session's own (cache_mixed_run.go).
-	shared := shareable && !c.sessionTainted(sessionID)
+	// No other session waits on a run that only the callers of its own scope
+	// join, or on a tainted session's run, whose result is that session's own
+	// (cache_mixed_run.go).
+	shared := shareable && callConcKeys.scope == (executionScope{}) && !c.sessionTainted(sessionID)
 	var runTelemetry RunTelemetrySource
 	if shared {
 		runTelemetry = c.beginRunTelemetry(ctx, req)
@@ -8587,14 +8692,12 @@ func (c *Cache) getOrInitCallInner(
 		waiters:                 1,
 		clientScopeLease:        clientScopeLease,
 		sharedWorkCtx:           sharedWorkCtx,
-		persistDecline:          decline,
-		expiryLimit:             expiry,
 		borrowed:                borrowed,
-		resolverMarks:           resolverMarks,
 		releaseOperationLeaseFn: releaseOperationLease,
 		producerSession:         sessionID,
 		producerReq:             &producerReq,
 		producerResolver:        resolver,
+		producerWorld:           ownScope.world,
 		session:                 runSession,
 		profOpID:                execOp.ID(),
 		// snapshot the target's skip decision for the OTel wait condition (oc.res is not
@@ -8603,9 +8706,17 @@ func (c *Cache) getOrInitCallInner(
 		// joiner must not emit a wait into it. Native is unaffected (full detail).
 		profSkip: req.ResultCall.ProfileSkip,
 	}
+	oc.sharedWorkCtx = withRunFacts(oc.sharedWorkCtx, &oc.facts)
+	oc.sharedWorkCtx = cachedReadContext(oc.sharedWorkCtx, req, &oc.facts)
 	oc.sharedWorkCtx = withWaitNode(oc.sharedWorkCtx, oc)
-	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
-	decline.bindRun = func() { c.bindRunToProducer(oc) }
+	oc.facts.releaseAll = func() { c.releaseJoinersOfDeclinedReuse(oc) }
+	oc.facts.releaseSessions = func() { c.bindRunToProducer(oc) }
+	if req.TTL <= 0 {
+		// A TTL says how long the call's result stands, whatever its resolver
+		// reads: it is for the callers of every scope.
+		oc.facts.releaseScopes = func() { c.keepRunToItsScope(oc) }
+		oc.facts.releaseCalls = func() { c.releaseJoinersOfLiveRead(oc) }
+	}
 	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
 	// The call that starts the run waits on it, and is not one that joined it.
 	addWaitLocked(ctx, oc, false, nil)
@@ -8621,11 +8732,12 @@ func (c *Cache) getOrInitCallInner(
 	if req.ConcurrencyKey != "" {
 		c.ongoingCalls[callConcKeys] = oc
 	}
+	c.beginWorkLocked(oc)
 	if shared {
 		c.indexSharedRunLocked(oc, identity)
 	}
 
-	go c.runCall(oc, callDigest, callKey, fn, execOp, execSpan)
+	go c.runCall(oc, callDigest, identity, callKey, fn, execOp, execSpan)
 
 	c.callsMu.Unlock()
 	askMiss()
@@ -8646,6 +8758,7 @@ func (c *Cache) getOrInitCallInner(
 func (c *Cache) runCall(
 	oc *ongoingCall,
 	recipe digest.Digest,
+	identity requestIdentity,
 	callKey string,
 	fn func(context.Context) (AnyResult, error),
 	execOp *wcprof.Op,
@@ -8665,7 +8778,8 @@ func (c *Cache) runCall(
 		if req.ResultCall.SessionBound() {
 			oc.readUnrecorded = readUnrecorded{code: ReadUnrecordedKeyedToSession}
 		} else {
-			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe, digest.Digest(callKey))
+			oc.readCollector, oc.readUnrecorded = c.beginReadRecord(stripReadPlanScopes(oc.sharedWorkCtx), req, recipe, identity)
+			oc.compareLocks()
 		}
 	}
 
@@ -8690,11 +8804,25 @@ func (c *Cache) runCall(
 		}
 		val, err = fn(fnCtx)
 	}
+	// The calls made from here on, as publication makes them, are not the
+	// resolver's.
+	oc.facts.standsForCalls.Store(false)
 	oc.err = err
 	oc.val = val
 	EndProfSpan(execSpan, &err)
+	oc.reads = oc.facts.worldReads()
+	if oc.scoped = err == nil && oc.producerReq.keptToScope(oc.reads); oc.scoped {
+		slog.Debug("a call read what its key does not name", "field", readCallName(oc.producerReq), "recipe", recipe, "reads", oc.reads.String())
+	}
 
 	if err != nil {
+		if oc.facts.worldReadCount() != (worldReadCount{}) {
+			// What it failed for can be of its own world alone, though its result
+			// would have been for the callers of others: a TTL says how long a
+			// result stands, and a read that the resolver left out said nothing of
+			// one.
+			c.keepRunToItsScope(oc)
+		}
 		wcprof.Lock(oc.sharedWorkCtx, &c.callsMu, callsMuIdent)
 		// A failed call takes no more joiners: a caller that arrives now runs
 		// the call itself, not the failure of the one that ended.
@@ -8717,7 +8845,7 @@ func (c *Cache) runCall(
 	// Whether it succeeded or failed, the call's work is over, so what the work
 	// left running, such as a service, makes requests under the call that wait on
 	// nothing the call's end depends on.
-	oc.workEnded = true
+	c.endWorkLocked(oc)
 	// The value is published only for a waiter that is still there to receive
 	// it. A waiter that leaves from now on does not stop the publication,
 	// which the run ends itself.
@@ -8864,25 +8992,30 @@ func (c *Cache) publishRun(oc *ongoingCall) {
 	if c.testBeforePublicationLock != nil {
 		c.testBeforePublicationLock()
 	}
+	answers := c.claimScopedAnswer(context.WithoutCancel(oc.sharedWorkCtx), oc)
 	wcprof.Lock(pubCtx, &c.callsMu, callsMuIdent)
 	oc.needsPersistedEdge = oc.initCompletedResultErr == nil &&
 		oc.res != nil &&
 		oc.isPersistable.Load() &&
-		!oc.persistDecline.isDeclined() &&
-		!oc.resDeclined
+		!oc.facts.noPersist.Load() &&
+		!oc.resDeclined &&
+		oc.findable()
 	if oc.needsPersistedEdge {
 		oc.pendingEdge = &pendingRetention{expiresAtUnix: oc.persistedEdgeExpiresAtUnix}
 	}
 	// Publication runs under the producer's scope too; see the callback.
 	oc.producerClosed = oc.initCompletedResultErr != nil && oc.clientScopeLease.SessionClosing()
 	// The run takes no join from here on, so the foreign waiters it decides for
-	// are those it has now. A run that declined reuse released every joiner
+	// are those it has now. A run that is for its own call alone released every joiner
 	// already, so it decides for none: a claim made for a waiter that is gone
 	// would take an entry for a session that discards the decision.
 	c.retireOngoingCallLocked(oc)
+	if answers {
+		c.keepScopedAnswerLocked(oc)
+	}
 	var foreign []*foreignWaiter
-	if oc.initCompletedResultErr == nil && !oc.persistDecline.isReuseDeclined() {
-		foreign = oc.foreignWaitersLocked()
+	if oc.initCompletedResultErr == nil && !oc.facts.apart.Load() {
+		foreign = oc.otherSessionWaitersLocked()
 	}
 	c.callsMu.Unlock()
 	if pubOp != nil {
@@ -8948,7 +9081,7 @@ func (c *Cache) lookupCallRequest(
 		requestInputs = append(requestInputs, dig)
 	}
 
-	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil)
+	hitRes, hit, err := c.lookupCacheForRequest(ctx, sessionID, resolver, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, nil, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -9132,13 +9265,14 @@ func (c *Cache) wait(
 	cr *callReads,
 ) (AnyResult, error) {
 	defer c.removeWait(ctx, oc, joined, fw)
+	otherSession := fw != nil && fw.otherSession
 	// The caller of the call reads its mark whatever the call's outcome: a call
 	// that declined reuse and then failed, as a prompt that was cancelled does,
-	// still stands alone, and so does what stands for it (CallScopes). A caller
+	// still stands alone, and so does what stands for it (StandForCalls). A caller
 	// that joined the call never ran it: it reads the mark of the call it makes
 	// itself once released (getOrInitCallTakingOver).
 	if !joined {
-		defer func() { cr.reuseDeclined = oc.persistDecline.isReuseDeclined() }()
+		defer func() { cr.reuseDeclined = oc.facts.alone.Load() }()
 	}
 	var (
 		completionErr error
@@ -9151,10 +9285,25 @@ func (c *Cache) wait(
 	// that is released, or whose context ends, leaves without it.
 	defer func() {
 		if !joined || completed {
-			cr.resolver |= oc.resolverMarks.load()
+			cr.resolver = cr.resolver.and(oc.facts.marks.load())
+			cr.world |= oc.facts.worldReads()
+			if completed && oc.err != nil {
+				cr.failedAfter |= oc.facts.worldReadCount().since(worldReadCount{})
+			}
 		}
 		// A call that failed or was published has its resolver's own report
-		// and what publication found.
+		// and what publication found. A waiter of another session has what the
+		// decision that the run made for it found (finishForeignWait).
+		if completed && !otherSession {
+			cr.scoped, cr.bound = oc.scoped, oc.bound
+			cr.answeredBy = oc.answeredBy()
+			cr.expiresAtUnix = oc.expiresAtUnix
+			if oc.err != nil {
+				// It failed for what it was given, which says as much of the
+				// failure as of a result.
+				cr.expiresAtUnix = oc.facts.callsExpireAt.at.Load()
+			}
+		}
 		if completed {
 			cr.overMixed = oc.overMixed || oc.borrowed.sawMixed()
 		}
@@ -9178,10 +9327,10 @@ func (c *Cache) wait(
 	// cache layer because a telemetry-suppressed caller never enters AroundFunc,
 	// and absolute Unix nanos so the loader can rebase to the trace epoch.
 	waitStart := time.Now()
-	// A foreign waiter's span says, while it runs, that the call waits on
-	// another session: the wait edge above is emitted only when the wait ends.
+	// A waiter of another session has a span that says so while it waits: the
+	// wait edge above is emitted only when the wait ends.
 	var sessionWait trace.Span
-	if fw != nil {
+	if otherSession {
 		sessionWait = beginOTelSessionWait(ctx)
 	}
 	// A caller that joined the call is released when the resolver declines
@@ -9190,31 +9339,41 @@ func (c *Cache) wait(
 	if joined {
 		released = oc.reuseDeclinedCh
 	}
-	// A foreign waiter's own session can be released while it waits: nothing is
-	// left to serve it, and the run's decision for it is moot. The run can also
-	// exclude it while it goes on, because the run's result is not for the
-	// waiter's session.
+	// The session of a waiter of another session can be released while it waits:
+	// nothing is left to serve it, and the run's decision for it is moot. The run
+	// can also exclude a foreign waiter while it goes on, because the run's result
+	// is not for the waiter's scope.
 	var (
 		sessionReleased <-chan struct{}
 		excluded        <-chan struct{}
 	)
 	var runCopy RunTelemetryCopy
 	if fw != nil {
-		sessionReleased = c.sessionLifecycle(sessionID).released
 		excluded = fw.excluded
+	}
+	if otherSession {
+		sessionReleased = c.sessionLifecycle(sessionID).released
 		runCopy = c.followRun(ctx, oc, fw, req)
 	}
-	select {
-	case <-oc.waitCh:
-		completed = true
-	case <-released:
-		canceledErr = errJoinedCallDeclinedReuse
-	case <-excluded:
-		canceledErr = errRunOwnCall
-	case <-sessionReleased:
-		canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
-	case <-ctx.Done():
-		canceledErr = context.Cause(ctx)
+	var lookedUp <-chan struct{}
+	if fw != nil {
+		lookedUp = c.compareLookups(ctx, oc, fw)
+	}
+	for !completed && canceledErr == nil {
+		select {
+		case <-lookedUp:
+			lookedUp = c.compareLookups(ctx, oc, fw)
+		case <-oc.waitCh:
+			completed = true
+		case <-released:
+			canceledErr = errJoinedCallDeclinedReuse
+		case <-excluded:
+			canceledErr = errRunOwnCall
+		case <-sessionReleased:
+			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
+		case <-ctx.Done():
+			canceledErr = context.Cause(ctx)
+		}
 	}
 	// The wait ends where the select does. What the waiter does after it, such
 	// as stopping its copy of the run's telemetry, is not a wait on the run, and
@@ -9230,6 +9389,10 @@ func (c *Cache) wait(
 		c.testAfterWaitSelect(completed)
 	}
 	c.endCallWait(ctx, oc, reason, profWait, joined, waitStart)
+	var taken takenByReads
+	if completed && fw != nil {
+		taken = c.takeByReads(ctx, sessionID, resolver, oc, req, fw, cr)
+	}
 	if runCopy != nil {
 		// The copy of the run's telemetry is complete before the call returns,
 		// so the waiter's call span ends after it. Only a waiter that takes the
@@ -9240,8 +9403,14 @@ func (c *Cache) wait(
 		// waiter, which is after the run set it, and joined is set only on a
 		// decision that found the run's result (foreignDecision).
 		takesRun := completed && ctx.Err() == nil && !c.sessionIsReleased(sessionID) &&
-			fw.decision.joined
+			(fw.decision.joined || taken.joined)
 		runCopy.Stop(ctx, takesRun)
+	}
+	if taken.res != nil {
+		// What the call read is what its own comparison did, and is in cr.
+		completed = false
+		c.leaveForeign(oc, fw, nil)
+		return taken.res, nil
 	}
 
 	if fw != nil && (completed || canceledErr == errRunOwnCall || canceledErr == errJoinedCallDeclinedReuse) {
@@ -9257,13 +9426,18 @@ func (c *Cache) wait(
 			canceledErr = fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 		}
 	}
-	if completed && joined && oc.persistDecline.isReuseDeclined() {
-		// The call finished as it declined reuse, before this caller was
+	if completed && joined && oc.facts.apart.Load() {
+		// The call finished as it was kept to its own caller, before this one was
 		// released: its outcome isn't this caller's either. Leaving through
 		// the path below, as a caller that stops waiting does, whatever the
 		// outcome was.
 		completed = false
 		canceledErr = errJoinedCallDeclinedReuse
+	}
+	if completed && fw != nil && c.excludedReason(fw) != "" {
+		// The run ended after it excluded the waiter, and before the waiter woke.
+		completed = false
+		canceledErr = errRunOwnCall
 	}
 	if completed {
 		completionErr = oc.err
@@ -9275,9 +9449,9 @@ func (c *Cache) wait(
 			// itself: the cache counts it as it counts one released at the run's end.
 			switch canceledErr {
 			case errJoinedCallDeclinedReuse:
-				c.noteSharedRelease(ctx, oc, sessionID, sharedReleaseReuseDeclined, fw.waited)
+				c.noteSharedRelease(ctx, oc, fw, sharedReleaseReuseDeclined)
 			case errRunOwnCall:
-				c.noteSharedRelease(ctx, oc, sessionID, c.excludedReason(fw), fw.waited)
+				c.noteSharedRelease(ctx, oc, fw, c.excludedReason(fw))
 			}
 		}
 		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
@@ -9307,9 +9481,14 @@ func (c *Cache) wait(
 		return nil, canceledErr
 	}
 
-	if fw != nil {
+	if otherSession {
 		// The run's decision for a caller of another session is the caller's.
-		return c.finishForeignWait(ctx, sessionID, resolver, oc, req, fw)
+		res, err := c.finishForeignWait(ctx, sessionID, resolver, oc, req, fw, cr)
+		if errors.Is(err, errRunOwnCall) {
+			// Nothing of the run is the caller's.
+			completed = false
+		}
+		return res, err
 	}
 
 	if completionErr != nil {
@@ -9320,7 +9499,7 @@ func (c *Cache) wait(
 			ev.Outcome = ""
 		}
 		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
-		oc.waiters--
+		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
 		if lastWaiter {
 			c.retireOngoingCallLocked(oc)
@@ -9332,7 +9511,7 @@ func (c *Cache) wait(
 
 	if oc.initCompletedResultErr != nil {
 		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
-		oc.waiters--
+		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
 		if lastWaiter && oc.handoffHoldActive {
@@ -9344,7 +9523,7 @@ func (c *Cache) wait(
 	}
 	if oc.res == nil {
 		wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
-		oc.waiters--
+		c.leaveRunLocked(oc, fw)
 		lastWaiter := oc.waiters == 0
 		c.callsMu.Unlock()
 		if lastWaiter && oc.handoffHoldActive {
@@ -9363,11 +9542,7 @@ func (c *Cache) wait(
 		// waiter that isn't shares an edge another waiter asked for.
 		ev.pendingEdge = oc.pendingEdge
 		ev.Persisted = req.IsPersistable && oc.pendingEdge != nil
-		ev.Adopted = oc.adopted
-		ev.AdoptedRemote = oc.adoptedRemote
-		ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
-		ev.AdoptedMergedRoute = oc.adoptedRoute
-		c.noteReadOutcome(ev, oc)
+		c.noteRunOutcome(ev, oc)
 		if !joined {
 			// What the work cost is the caller's that did it, and a span of
 			// each waiter would count it again.
@@ -9391,7 +9566,7 @@ func (c *Cache) wait(
 		c.testBeforeWaiterLeave()
 	}
 	wcprof.Lock(ctx, &c.callsMu, callsMuIdent)
-	oc.waiters--
+	c.leaveRunLocked(oc, fw)
 	lastWaiter := oc.waiters == 0
 	c.callsMu.Unlock()
 	var handoffErr error
@@ -9595,7 +9770,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	oc.persistedEdgeExpiresAtUnix = oc.candidateExpiryUnix(nowUnix)
 	// One decision for the whole publication: whether the resolver declined
 	// reuse (DeclineReuse) is read once, so the stamp and the indexing agree.
-	reuseDeclined := oc.persistDecline.isReuseDeclined()
+	reuseDeclined := oc.facts.alone.Load()
+	// Whether the call's key says nothing of the result: other calls with the key
+	// are not answered with it, or only those of the run's scope are, which find
+	// it elsewhere (scopedAnswer).
+	untaught := reuseDeclined || oc.scoped
 	var (
 		resultTermSelf   digest.Digest
 		resultTermInputs []digest.Digest
@@ -9702,8 +9881,8 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if !resWasCacheBacked {
 		oc.res.onRelease = joinOnRelease(c.resultSnapshotLeaseCleanup(oc.res), oc.res.onRelease)
 		// Set before the result is indexed, so every hit sees it.
-		oc.res.persistDeclined = oc.persistDecline.isDeclined()
-		if oc.persistDecline.isBound() {
+		oc.res.persistDeclined = oc.facts.noPersist.Load()
+		if oc.facts.bound.Load() {
 			handle, err := c.boundSessionHandle(sessionID)
 			if err != nil {
 				return fmt.Errorf("bind result to session: %w", err)
@@ -9724,6 +9903,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			}
 			oc.res.storeResultCall(stamped)
 			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_declined_reuse_frame", frame, stamped)
+		} else if oc.scoped {
+			frame := cmp.Or(oc.res.loadResultCall(), req.ResultCall)
+			stamped := scopedResultFrame(frame)
+			oc.res.storeResultCall(stamped)
+			c.traceResultCallFrameUpdated(ctx, oc.res, "init_completed_result_scoped_frame", frame, stamped)
 		}
 	}
 	requestForIndex := req
@@ -9990,23 +10174,25 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	// call returned or adopted, and computed over a mixed run for.
 	heldOverMixed := resWasCacheBacked && oc.overMixed
 	oc.resDeclined = oc.res.persistDeclined || heldOverMixed
+	// Before the call is indexed, so that every call the entry answers finds them.
+	oc.res.atomicBits.Or(oc.facts.entryBits(req))
 	// A returned cache-backed result can already be visible to lookups.
-	// TTL merge policy for shared results:
-	// - 0 means "no TTL for this writer", not necessarily "never expire globally".
-	// - if any writer provides TTL, we keep the earliest non-zero expiry.
-	// - 0 only remains when all writers are 0.
+	// It is left as it is by a call whose key says nothing of it, and by one that
+	// stands for a shorter time than it does: it is shared with every call that
+	// reaches it, so the call neither lowers its expiry nor is taught to it. So is
+	// one returned or adopted by a call that computed over a mixed run.
 	//
-	// A result the cache already held, returned by a call that declined reuse,
-	// is left as it is: it is shared with every call that reaches it, so the
-	// call neither lowers its expiry nor is taught to it. So is one returned
-	// or adopted by a call that computed over a mixed run.
-	leftAsHeld := (reuseDeclined && resWasCacheBacked) || heldOverMixed
+	// An entry that is the call's own takes the earliest expiry of the runs of the
+	// call that it stands for.
+	oc.madeEntry = !resWasCacheBacked
+	expiresAtUnix := oc.candidateExpiryUnix(nowUnix)
+	oc.expiresAtUnix = mergeSharedResultExpiryUnix(oc.res.expiresAtUnix, expiresAtUnix)
+	oc.bound = resWasCacheBacked && !adoptedCurrent && !untaught && !heldOverMixed &&
+		oc.expiresAtUnix != oc.res.expiresAtUnix
+	leftAsHeld := (untaught && resWasCacheBacked) || heldOverMixed || oc.bound
 	if !leftAsHeld {
 		c.noteSavedEntryLocked(oc.res.id)
-		oc.res.expiresAtUnix = mergeSharedResultExpiryUnix(
-			oc.res.expiresAtUnix,
-			oc.candidateExpiryUnix(nowUnix),
-		)
+		oc.res.expiresAtUnix = oc.expiresAtUnix
 	}
 	resultCall := oc.res.loadResultCall()
 	var (
@@ -10016,11 +10202,11 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 		indexErr error
 	)
 	if !leftAsHeld {
-		// A new result that declined reuse is indexed under its own recipe
-		// alone: the request's recipe and term, which another call at the same
-		// request would find it by, are left out (requestFrame nil).
+		// A new result that the call's key says nothing of is indexed under its
+		// own recipe alone: the request's recipe and term, which another call at
+		// the same request would find it by, are left out (requestFrame nil).
 		indexedRequest := requestForIndex.ResultCall
-		if reuseDeclined {
+		if untaught {
 			indexedRequest = nil
 		}
 		if !resWasCacheBacked {
@@ -10060,6 +10246,15 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				c.postKeyLocked(ctx, oc.res, entryOwn)
 			}
 		}
+	}
+	if oc.bound {
+		binding := c.bindCallLocked(oc.res, oc.expiresAtUnix, requestDigest, requestOwn)
+		oc.bindingReport = c.bindingReportLocked(binding, requestDigest, oc.res, nowUnix)
+	}
+	if indexErr == nil && req.ResultCall.SessionBound() {
+		// In the hold that has the key find the result, so that every call it
+		// answers finds what was read as well.
+		c.sessionLifecycle(sessionID).reads.keep(requestDigest, oc.res, runReads{world: oc.reads, lock: oc.facts.marks.load().ofLockOnly()})
 	}
 	ofRun := !resWasCacheBacked && c.graph.Made(egraph.EntryID(oc.res.id)) != 0
 	// Indexing registers the fresh result and makes it lookup-visible, but
@@ -10456,10 +10651,16 @@ func sortedResultIDs(ids resultIDSet) []uint64 {
 	return out
 }
 
-// candidateExpiryUnix is the expiry the call's result gets from its TTL and
-// its resolver's ExpireBy.
+// candidateExpiryUnix is when the call stops being answered with its result: when
+// its TTL has passed, or, for a call with none, once the first of the results that
+// its resolver was given by its calls expires. The author of a TTL said how long
+// the result stands, whatever it was made from. ExpireBy limits either.
 func (oc *ongoingCall) candidateExpiryUnix(nowUnix int64) int64 {
-	return mergeSharedResultExpiryUnix(candidateSharedResultExpiryUnix(nowUnix, oc.ttlSeconds), oc.expiryLimit.load())
+	expiresAt := oc.facts.callsExpireAt.at.Load()
+	if oc.ttlSeconds > 0 {
+		expiresAt = candidateSharedResultExpiryUnix(nowUnix, oc.ttlSeconds)
+	}
+	return mergeSharedResultExpiryUnix(expiresAt, oc.facts.expiresAt.at.Load())
 }
 
 func candidateSharedResultExpiryUnix(nowUnix, ttlSeconds int64) int64 {
@@ -10467,6 +10668,15 @@ func candidateSharedResultExpiryUnix(nowUnix, ttlSeconds int64) int64 {
 		return 0
 	}
 	return nowUnix + ttlSeconds
+}
+
+// latestExpiryUnix is the later of two expiries: that of what stands for as long as
+// one of two things does. 0 is never.
+func latestExpiryUnix(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	return max(a, b)
 }
 
 func mergeSharedResultExpiryUnix(existingExpiresAtUnix, candidateExpiresAtUnix int64) int64 {

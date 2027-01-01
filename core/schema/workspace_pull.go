@@ -285,7 +285,7 @@ func (s *workspaceSchema) pullDirectory(ctx context.Context, parent dagql.Object
 // replayable recipe: public withContents must not infer it from arbitrary
 // supplied storage.
 //
-// The pulled storage is a complete checkout (Workspace.git.__checkout carries
+// The pulled storage is a complete checkout (core.GitStorageCheckout has the
 // full history), so it retains no owned-shallow HistorySource: shallow
 // storage without one is rejected by the incremental planner, which then
 // takes the full checkout.

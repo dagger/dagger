@@ -48,7 +48,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	// callers can save the plan ID and reuse the same preview for export.
 	migrateField := dagql.Func("migrate", s.migrate).
 		View(AfterVersion("v1.0.0-0")).
-		WithInput(dagql.PerCallInput).
+		WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 		Doc("Plan the explicit migration needed for the current workspace.",
 			"Include installed local modules and their local dependencies. Other module candidates remain unchanged unless selected.",
 			"The returned plan has an empty changeset and no steps when no migration is needed.").
@@ -65,7 +65,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	// engine.IdentifierCasingVersion.
 	withSDKField := dagql.NodeFunc("withSdk", s.withSDK).
 		View(AfterVersion("v1.0.0-0")).
-		WithInput(dagql.PerClientInput).
+		WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 		Doc("Return this workspace with an SDK installed in its config.").
 		Args(
 			dagql.Arg("ref").Doc("SDK module reference to install."),
@@ -75,7 +75,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		)
 	withoutSDKField := dagql.NodeFunc("withoutSdk", s.withoutSDK).
 		View(AfterVersion("v1.0.0-0")).
-		WithInput(dagql.PerClientInput).
+		WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 		Doc("Return this workspace with an SDK removed from its config.").
 		Args(
 			dagql.Arg("name").Doc("Name of the installed SDK entry to remove."),
@@ -91,7 +91,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	withCommitsFromField := func(view dagql.ViewFilter, identityDoc string) dagql.Field[*core.Workspace] {
 		return dagql.NodeFunc("withCommitsFrom", s.withCommitsFrom).
 			View(view).
-			DoNotCache("Captures local receivers before integrating commits").Reevaluate().
+			DoNotCache("Captures local receivers before integrating commits").World(dagql.WorldInherited).Reevaluate().
 			Doc("Integrate source commits into this workspace and return the result, preserving this workspace's uncommitted changes and metadata.",
 				"Fast-forward when the selected commits include all new ancestors of their tip; otherwise cherry-pick them oldest first. Already integrated commits and patches already present are skipped. Any conflict fails the operation. Source uncommitted changes are not transferred; merge them explicitly if needed. Use compareCommitsFrom to preview the integration.",
 				"A local receiver is snapshotted automatically; untracked files require interactive approval. The checkout is not modified. Export the result with an explicit path to write it to a checkout.",
@@ -103,7 +103,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 	withCommitField := func(view dagql.ViewFilter, identityDoc, authorNameDoc, authorEmailDoc string) dagql.Field[*core.Workspace] {
 		return dagql.NodeFunc("withCommit", s.withCommit).
 			View(view).
-			DoNotCache("Freezes host-backed receivers before committing").Reevaluate().
+			DoNotCache("Freezes host-backed receivers before committing").World(dagql.WorldInherited).Reevaluate().
 			Doc("Create a Git commit from a changeset and return a stable workspace with HEAD advanced.",
 				"The changeset is three-way merged into both HEAD and the frozen working tree. Compatible unselected edits remain uncommitted; incoming changes need not already be in the working tree. Conflicts with either tree fail without modifying the workspace. Empty changesets, or changes already present in HEAD, fail with nothing to commit.",
 				"A local workspace is snapshotted automatically before committing; untracked files require interactive approval. The host checkout is not modified.",
@@ -128,12 +128,12 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("value").Doc("A DAG address, or an external reference.")),
 		dagql.NodeFunc("withInitialized", s.withInitialized).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a native configuration, without changing an existing configuration.",
 				"Fail if legacy configuration needs workspace migration."),
 		dagql.Func("migrateModule", s.migrateModule).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldInherited).
 			Doc("Plan migration of one local module without migrating its dependencies or creating a workspace configuration.",
 				"Include SDK registration when a workspace configuration exists and remove obsolete generated-file ignore rules.").
 			Args(
@@ -142,7 +142,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			PassthroughTelemetry(),
 		dagql.NodeFunc("compareCommitsFrom", s.compareCommitsFrom).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Captures local receivers before planning integration").
+			DoNotCache("Captures local receivers before planning integration").World(dagql.WorldInherited).
 			Doc("Preview which source commits withCommitsFrom would apply, skip, or report as conflicting.",
 				"Results are ordered oldest first and account for earlier applicable commits in the same preview. The preview does not apply commits or write to the checkout.",
 				"A local receiver is snapshotted automatically; untracked files require interactive approval. Source uncommitted changes are ignored. Exceeding maxCommits fails rather than returning a partial preview. Divergent merge commits require manual integration.").
@@ -166,7 +166,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			"Author and committer email. Defaults to git config user.email in the calling client's working directory, otherwise dagger@localhost. A module or agent gets that default only with the owner's approval, otherwise <agent>@<trace ID>."),
 		dagql.NodeFunc("withReset", s.withReset).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Freezes host-backed receivers before resetting").Reevaluate().
+			DoNotCache("Freezes host-backed receivers before resetting").World(dagql.WorldInherited).Reevaluate().
 			Doc("Move this workspace's Git HEAD to a commit and return the resulting stable workspace.",
 				"A local workspace is snapshotted automatically before resetting; untracked files require interactive approval. The host checkout is not modified. By default the difference between the previous working tree and the target commit stays uncommitted, as with git reset --mixed, so history can be reworked and reapplied with withCommit — e.g. to amend the latest commit message, reset to its parent and commit again.",
 				"With hard, the working tree is reset to the commit and every uncommitted change is discarded.",
@@ -177,7 +177,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("snapshot", s.snapshot).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Captures the client's current Git state after approval").Reevaluate().
+			DoNotCache("Captures the client's current Git state after approval").World(dagql.WorldInherited).Reevaluate().
 			Experimental("Best-effort capture for resumable sessions; capture and fallback behavior may change.").
 			Doc("Return a snapshot of this workspace as a stable value.",
 				"Git capture is a progressive enhancement: if the workspace has no Git repository or commits, or the client cannot capture Git, return this workspace unchanged. Approval rejections and capture failures remain errors.",
@@ -194,7 +194,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("name").Doc("Environment name, or empty to clear the selection.")),
 		dagql.NodeFunc("withUserConfig", s.withUserConfig).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads the calling client's user config").Reevaluate().
+			DoNotCache("Reads the calling client's user config").World(dagql.WorldInherited).Reevaluate().
 			Doc("Return this workspace with the calling client's user-level config re-read and applied.",
 				"User-level config (the [workspaces.*] section of the Dagger config file) is read when a session loads its workspace, and snapshots keep that configuration. Call this to pick up edits made since, for example when an agent reloads its modules.",
 				"The entry is matched by the workspace's git origin remote. A workspace without one, or without a matching entry, gets no user-level config."),
@@ -219,7 +219,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.Func("initialized", s.legacyInitialized).
 			View(BeforeVersion("v1.0.0-0")).
 			Doc("Whether .dagger/config.toml exists."),
-		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).
+		dagql.NodeFuncWithDynamicInputs("directory", s.directory, workspaceDirectoryReadCacheKey).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Returns a Directory from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
@@ -228,20 +228,20 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc(`Include only artifacts that match the given pattern (e.g., ["app/", "package.*"]).`),
 				dagql.Arg("gitignore").Doc(`Apply .gitignore filter rules inside the directory.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).
+		dagql.NodeFuncWithDynamicInputs("file", s.file, workspaceFileReadCacheKey).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Returns a File from the workspace.`,
 				`Relative paths resolve from the workspace cwd. Absolute paths resolve from the workspace root.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve. Relative paths (e.g., "go.mod") resolve from the workspace cwd; absolute paths (e.g., "/go.mod") resolve from the workspace root.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("glob", s.glob, workspaceFilesReadCacheKey[workspaceGlobArgs]).
+		dagql.NodeFuncWithDynamicInputs("glob", s.glob, workspaceFilesReadCacheKey[workspaceGlobArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Returns a list of files and directories that match the given pattern.`,
 				`Patterns match paths relative to the workspace root.`).
 			Args(
 				dagql.Arg("pattern").Doc(`Pattern to match (e.g., "*.md").`),
 			),
-		dagql.NodeFuncWithDynamicInputs("search", s.search, workspaceReadCacheKey[workspaceSearchArgs]).
+		dagql.NodeFuncWithDynamicInputs("search", s.search, workspaceReadCacheKey[workspaceSearchArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Searches for content matching the given regular expression or literal string.`,
@@ -256,7 +256,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				args = append(args, (core.SearchOpts{}).Args()...)
 				return args
 			})()...),
-		dagql.NodeFuncWithDynamicInputs("findUp", s.findUp, workspaceFilesReadCacheKey[workspaceFindUpArgs]).
+		dagql.NodeFuncWithDynamicInputs("findUp", s.findUp, workspaceFilesReadCacheKey[workspaceFindUpArgs]).World(dagql.WorldExternal).ReadsOwner().
 			Doc(`Search for a file or directory by walking up from the start path within the workspace.`,
 				`Returns the absolute workspace path if found, or null if not found.`,
 				`Relative start paths resolve from the workspace cwd.`,
@@ -265,7 +265,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc(`The name of the file or directory to search for.`),
 				dagql.Arg("from").Doc(`Path to start the search from. Relative paths resolve from the workspace cwd; absolute paths resolve from the workspace root.`),
 			),
-		dagql.NodeFuncWithDynamicInputs("findRoots", s.findRoots, workspaceFilesReadCacheKey[workspaceFindRootsArgs]).
+		dagql.NodeFuncWithDynamicInputs("findRoots", s.findRoots, workspaceFilesReadCacheKey[workspaceFindRootsArgs]).World(dagql.WorldExternal).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Find project roots marked by any of the given filenames, starting from a path relative to the workspace cwd.`,
 				`Returns cwd-relative directory paths for every marked directory at or below start, plus the nearest marked ancestor when start itself is not marked.`,
@@ -275,7 +275,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("markers").Doc(`File basenames that mark a project root (e.g. ["go.mod"] or ["deno.json", "deno.jsonc"]).`),
 				dagql.Arg("exclude").Doc(`Glob patterns pruning the walk below start (e.g. ["**/node_modules/**"]).`),
 			),
-		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().
+		dagql.NodeFuncWithDynamicInputs("git", s.git, workspaceFilesReadCacheKey[struct{}]).FollowsFromInputs().World(dagql.WorldExternal).ReadsOwner().PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Git state for this workspace. Errors if the workspace is not in a git repository."),
 		dagql.NodeFunc("withNewFile", s.withNewFile).
@@ -344,7 +344,8 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("onConflict").
 					Doc(`How to handle hunks that no longer apply to the target content: fail (default), or apply what fits and leave git-style conflict markers where it doesn't.`),
 			),
-		dagql.NodeFunc("withWorkdir", s.withWorkdir).
+		// It is the same workspace, and what is read through it is that one's.
+		dagql.NodeFunc("withWorkdir", s.withWorkdir).PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with its working directory pointed at the given workspace-relative path.").
 			Args(
@@ -379,7 +380,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			// selection, which travels in client metadata rather than the
 			// workspace ID, so a recipe recorded under one env must not be reused
 			// under another.
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a module installed in its config.",
 				"When the session selects an env, the module is recorded in that env's overlay and the env is created if missing.").
 			Args(
@@ -389,7 +390,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withoutModule", s.withoutModule).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a module removed from its config.",
 				"When the session selects an env, only that env's overlay entry is removed.").
 			Args(
@@ -402,7 +403,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		legacyField(withoutSDKField, "withoutSDK"),
 		dagql.NodeFunc("withMain", s.withMain).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with an installed module selected as its main.",
 				"Every other main selection is cleared. The main module lives in the base workspace config.").
 			Args(
@@ -410,7 +411,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withEntrypoint", s.withMain).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Deprecated("Use withMain.").
 			Doc("Compatibility alias for withMain.").
 			Args(
@@ -418,14 +419,14 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withoutMain", s.withoutMain).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with no module selected as its main."),
 		dagql.NodeFunc("withoutEntrypoint", s.withoutMain).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Deprecated("Use withoutMain.").
 			Doc("Compatibility alias for withoutMain."),
-		dagql.NodeFunc("withInitModule", s.withSDKModuleInitialized).
+		dagql.NodeFunc("withInitModule", s.withSDKModuleInitialized).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a location initialized as a module scope.",
 				"The selected SDK module records the scope and generates the module source.").
@@ -438,7 +439,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("entrypoint").View(AfterVersion("v1.0.0-0")).Deprecated("Use main.").Doc("Compatibility alias for main."),
 				dagql.Arg("settings").Doc("Explicit SDK-module constructor setting overrides for this scope."),
 			),
-		dagql.NodeFunc("detectScope", s.sdkModuleDetectScope).
+		dagql.NodeFunc("detectScope", s.sdkModuleDetectScope).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return the selected SDK module's current scope at this workspace location.").
 			Args(
@@ -447,7 +448,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("withClient", s.withSDKModuleClient).
 			// Adding or refreshing a client can resolve its module live, through the
 			// calling client.
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a generated module client added to one SDK scope.",
 				"Select the deepest detected or registered scope. Fail if several SDKs have that deepest scope.").
@@ -456,7 +457,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("sdk").Doc("Optional SDK name. Inspect all installed SDKs when omitted."),
 				dagql.Arg("settings").Doc("Explicit SDK-module constructor setting overrides for this scope. Requires an explicit SDK name."),
 			),
-		dagql.NodeFunc("withoutClient", s.withoutSDKModuleClient).
+		dagql.NodeFunc("withoutClient", s.withoutSDKModuleClient).PinCaller().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a module client removed from the deepest matching recorded scope.",
 				"Fail if several SDKs have that deepest scope. The selected SDK module regenerates the complete scope.",
@@ -468,7 +469,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("withUpdatedClients", s.withUpdatedSDKModuleClients).
 			// Adding or refreshing a client can resolve its module live, through the
 			// calling client.
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with the selected module clients updated.",
 				"The engine re-reads the source of each selected client target and writes the lock entries that those targets reach.",
@@ -480,7 +481,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withConfigValue", s.withConfigValue).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a configuration value written.",
 				"When the session selects an env, the key is scoped to that env's overlay and the env is created if missing.").
 			Args(
@@ -491,7 +492,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withoutConfigValue", s.withoutConfigValue).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a configuration value removed.",
 				"Errors when the key is not currently set.",
 				"When the session selects an env, the key is scoped to that env's overlay.").
@@ -501,7 +502,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withConfigEnv", s.withConfigEnv).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a named config environment created.").
 			Args(
 				dagql.Arg("name").Doc("Environment name."),
@@ -509,7 +510,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withoutConfigEnv", s.withoutConfigEnv).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with a named config environment removed.").
 			Args(
 				dagql.Arg("name").Doc("Environment name."),
@@ -517,7 +518,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withUpdatedLock", s.withUpdatedLock).
 			// Refreshing resolves versions live, through the calling client.
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with refreshed lockfile state.",
 				"SDK client scopes are regenerated unless noGenerate is true.").
@@ -526,7 +527,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("__withUpdatedLock", s.withSelectedUpdatedLock).
 			// Refreshing resolves versions live, through the calling client.
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with selected lockfile entries refreshed.").
 			Args(
@@ -541,7 +542,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("withUpdatedModules", s.withUpdatedModules).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Return this workspace with updated module sources, versions and lockfile state.",
 				"An SDK client scope is regenerated when it targets an updated module.").
 			Args(
@@ -567,7 +568,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("export", s.export).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Writes workspace commits and changes to the calling client's host").
+			DoNotCache("Writes workspace commits and changes to the calling client's host").World(dagql.WorldNeutral).
 			Doc("Write this workspace's commits and pending changes to a checkout on the calling client.",
 				"Path selects the destination; omitting it uses the calling client's current local workspace root, including when exporting a snapshot or committed workspace. Exported file paths are relative to the workspace root regardless of its working directory. This writes only to the client making the call, never the source's client.",
 				"A live workspace exported to its own checkout applies only its overlay edits, without capturing the whole checkout. This also applies with an explicit path. Pass from with the same live base to apply only changes since that overlay state.",
@@ -578,7 +579,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.Func("configRead", s.configRead).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Doc("Read a configuration value from dagger.toml.",
 				"If key is empty, returns the full config.",
 				"If key points to a scalar, returns the value.",
@@ -589,28 +590,28 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.Func("main", s.main).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Doc("Installed name of the module selected as the workspace main, or an empty string when none is selected.",
 				"Reflects the selected env's effective view. Fails if several modules are selected."),
 		dagql.Func("entrypoint", s.main).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Deprecated("Use main.").
 			Doc("Compatibility alias for main."),
 		dagql.Func("envList", s.envList).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Doc("List named environments defined in the workspace configuration."),
 		dagql.NodeFunc("modules", s.modules).
 			View(AfterVersion("v1.0.0-0")).
 			// The listing is the env-effective view, and the selected env comes
 			// from client metadata rather than the workspace ID.
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Doc("List modules defined in the workspace configuration.",
 				"Reflects the selected env's effective view."),
 		dagql.NodeFunc("module", s.module).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Reads live config from host").Reevaluate().
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).Reevaluate().
 			Doc("Return a module defined in the workspace configuration.",
 				"Reflects the selected env's effective view.").
 			Args(
@@ -618,7 +619,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("moduleSource", s.moduleSource).
 			View(AfterVersion("v1.0.0-0")).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("Load a module source from a path within the workspace.",
 				`Relative paths (e.g., "foo") resolve from the workspace cwd; absolute paths (e.g., "/foo") resolve from the workspace root.`,
 				"Fails if the path does not point to an initialized module.").
@@ -631,7 +632,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Doc("Current location within the workspace root.",
 				`The workspace root is returned as "/".`,
 				"Relative paths in workspace APIs resolve from here."),
-		dagql.NodeFuncWithDynamicInputs("artifacts", s.artifacts, s.artifactsCacheKey).
+		dagql.NodeFuncWithDynamicInputs("artifacts", s.artifacts, s.artifactsCacheKey).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Discover static object artifacts from workspace modules without evaluating their values.",
 				"Omits the paths that the workspace's check.skip, generate.skip, and up.skip settings skip.").
@@ -639,7 +640,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 				dagql.Arg("include").Doc("Include whole matrix addresses or path patterns. A path selects itself and its children."),
 			),
 		dagql.NodeFunc("__doctor", s.workspaceDoctor).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldInherited).
 			Doc("(Internal-only) Validate workspace module loading and configured settings."),
 		migrateField,
 	})).Install(srv)
@@ -663,18 +664,24 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("commits").Doc("Full names of the commits, besides HEAD, whose trees the repository holds: sorted, without repeats. Empty for HEAD's tree alone. Unset for the whole repository."),
 			),
-		dagql.NodeFunc("head", s.workspaceGitHead).
+		dagql.NodeFunc("__refs", s.workspaceGitRefs).
+			Doc("(Internal-only) The git repository of this workspace's refs, commits and trees.",
+				"For a local checkout it holds what the client says of the checkout's refs. The client packs their objects when a read first needs one, and what is uncommitted is read when something asks for it. Any other workspace has one repository, the one __repository returns."),
+		// The checkout and its HEAD are the workspace's, seen as a repository: a
+		// function that only reads the tags at HEAD, say, is not one that reads
+		// which commit HEAD is.
+		dagql.NodeFunc("head", s.workspaceGitHead).ReadsOwner().PassthroughHandle().
 			Doc("The checked-out HEAD of this workspace."),
 		dagql.NodeFunc("__checkout", s.workspaceGitFullCheckout).
-			WithInput(core.GitCheckoutTimesInput).
+			WithInput(core.GitCheckoutTimesInput, core.GitCheckoutTagsInput).
 			IsPersistable().
-			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained."),
-		dagql.NodeFunc("directory", s.workspaceGitDirectory).
-			IsPersistable().
+			Doc("(Internal-only) Materialize a clean full-history checkout with Git metadata retained, without tags."),
+		dagql.NodeFuncWithDynamicInputs("directory", s.workspaceGitDirectory, s.workspaceGitDirectoryCacheKey).
+			IsPersistable().ReadsOwner().PlannedReads().
 			Doc("Return a self-contained Git metadata directory for this workspace's HEAD, including its full reachable history and an index matching HEAD.",
 				"Mount this directory at .git alongside workspace.directory(\"/\") to create a usable checkout. Pending workspace edits remain uncommitted; the original checkout's staging state is not preserved.",
 				"This is a snapshot: Git writes to a mounted copy do not update the workspace. The workspace must have a Git repository with a HEAD commit."),
-		dagql.NodeFunc("uncommitted", s.workspaceGitUncommitted).
+		dagql.NodeFunc("uncommitted", s.workspaceGitUncommitted).ReadsOwner().PassthroughHandle().
 			Doc("Uncommitted changes in this workspace, using the same rules as GitRepository.uncommitted."),
 	}.Install(srv)
 
@@ -683,10 +690,10 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Deprecated("Use main.").
 			Doc("Compatibility alias for main."),
 		dagql.NodeFunc("settings", s.moduleSettings).
-			DoNotCache("Reads live config and module metadata from the workspace").
+			DoNotCache("Reads live config and module metadata from the workspace").World(dagql.WorldInherited).
 			Doc("List constructor-backed settings for this module."),
 		dagql.NodeFunc("functions", s.moduleFunctions).
-			DoNotCache("Reads live config and module metadata from the workspace").
+			DoNotCache("Reads live config and module metadata from the workspace").World(dagql.WorldInherited).
 			Doc("List the functions of this module's main object, in GraphQL field form."),
 	}.Install(srv)
 	dagql.Fields[*core.WorkspaceModuleSetting]{}.Install(srv)
@@ -694,14 +701,14 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 		return &core.Generator{Receiver: sdk, Function: "generate"}, nil
 	}).View(AfterVersion(core.GeneratorProjectionVersion)).Doc("Generate the modules and clients managed by this SDK.")
 	sdkGenerate.Spec.Directives = append(sdkGenerate.Spec.Directives, &ast.Directive{Name: "generate"})
-	legacyGenerate := dagql.Func("generate", s.sdkGenerate).View(BeforeVersion(core.GeneratorProjectionVersion)).Doc(sdkGenerate.Spec.Description)
+	legacyGenerate := dagql.Func("generate", s.sdkGenerate).PinCaller().View(BeforeVersion(core.GeneratorProjectionVersion)).Doc(sdkGenerate.Spec.Description)
 	legacyGenerate.Spec.Directives = sdkGenerate.Spec.Directives
 	dagql.Fields[*core.WorkspaceSDK]{
 		legacyGenerate,
 		sdkGenerate,
 		dagql.Func("scopeSetting", s.sdkScopeSetting).
 			View(AfterVersion("v1.0.0-beta.26")).
-			DoNotCache("Reads live config from host").
+			DoNotCache("Reads live config from host").World(dagql.WorldInherited).
 			Doc("The value a setting records in this SDK's scope settings, as a native JSON value.",
 				`Reads [sdks.<name>.scopes."<scope>".settings] from the workspace config, in the scope whose key resolves to path. The setting key is matched without regard to case.`,
 				"Null when no scope resolves to path, or the scope records no such setting. Fails when the config is invalid, path escapes the workspace root, key matches several recorded settings, or the value cannot be represented as JSON.",
@@ -840,7 +847,6 @@ func (s *workspaceSchema) currentWorkspace(
 	// workspace, so module tools observe edits the agent has applied. This
 	// mirrors loadWorkspaceArg's preference for the bound workspace.
 	if boundWS, ok := core.WorkspaceFromContext(ctx); ok {
-		markUncheckableWorkspace(ctx, boundWS.Self())
 		return boundWS, nil
 	}
 
@@ -848,7 +854,6 @@ func (s *workspaceSchema) currentWorkspace(
 	if err != nil {
 		return inst, err
 	}
-	markUncheckableWorkspace(ctx, ws)
 	// Artifact discovery also lists the modules the client served beside the
 	// workspace's own, so they are part of a workspace identified by content.
 	if ws.HasContentIdentity() {
@@ -870,17 +875,6 @@ func (s *workspaceSchema) currentWorkspace(
 	// Each call is keyed separately, since a host checkout can change between
 	// calls. A workspace that holds its own content can't.
 	return withWorkspaceContentIdentity(ctx, inst)
-}
-
-// markUncheckableWorkspace notes that a function that reads through ws reads
-// what no plan made again at another commit can check, when ws is read from a
-// client's host, where its files change between calls whatever the commit is.
-// A workspace that holds its own content is read at the commit it holds, which
-// a plan checks by what it returns.
-func markUncheckableWorkspace(ctx context.Context, ws *core.Workspace) {
-	if !ws.HasContentIdentity() {
-		dagql.MarkUncheckableRead(ctx)
-	}
 }
 
 // withWorkspaceContentIdentity identifies a workspace that holds its own
@@ -1853,12 +1847,24 @@ func workspaceFilterWithDirectoryArgs(dirID *call.ID, filter core.CopyFilter, gi
 //
 // Any other workspace reads a client's host, whose files can change between
 // clients and after an export (see invalidateExportedWorkspace), so its reads
-// stay keyed per client, with the same input dagql.PerClientInput gives.
+// stay keyed per client, with the same input dagql.PerClientInput gives, and per
+// read epoch of the workspace's client, so that a client that exported reads what
+// it wrote.
 func workspaceReadCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Workspace], _ A, req *dagql.CallRequest) error {
 	if !parent.Self().HasContentIdentity() {
 		client, err := dagql.PerClientInput.Resolver(ctx, nil)
 		if err != nil {
 			return err
+		}
+		// A workspace whose client is gone can't be read. Its read says so.
+		if hostCtx, err := core.WorkspaceClientContext(ctx, parent.Self()); err == nil {
+			epoch, err := core.WorkspaceReadEpoch(hostCtx)
+			if err != nil {
+				return err
+			}
+			if epoch != "" {
+				client = dagql.NewString(fmt.Sprintf("%s:exports=%s", client, epoch))
+			}
 		}
 		return req.SetImplicitInput(ctx, dagql.PerClientInput.Name, client)
 	}
@@ -4742,6 +4748,100 @@ func (s *workspaceSchema) workspaceGitRepository(
 	return inst, nil
 }
 
+// workspaceGitRefs is the repository that the workspace's refs, commits and
+// trees are read from. That of a local checkout is what the client says of the
+// checkout's refs, without their objects and the working tree (see
+// core.LiveGitCheckout). Reading those takes a pack of the checkout's history, a
+// checkout of HEAD and the client's uncommitted changes, and a read of a ref's
+// name, commit or release tag needs none of them.
+//
+// The checkout is read once in a read epoch, apart from the repository that holds
+// the working tree (__repository). Each is one moment of the checkout, and the
+// two can be of different ones when the host commits in between: a read that
+// combines them checks that they aren't.
+func (s *workspaceSchema) workspaceGitRefs(
+	ctx context.Context,
+	parent dagql.ObjectResult[*core.WorkspaceGit],
+	_ struct{},
+) (inst dagql.ObjectResult[*core.GitRepository], _ error) {
+	ws := parent.Self().Workspace.Self()
+	if ref, ok := ws.SourceGitRef(); ok {
+		return ref.Self().Repo, nil
+	}
+	if err := s.ensureWorkspaceGitDirectory(ctx, ws); err != nil {
+		return inst, err
+	}
+	repo, err := s.liveCheckoutRepository(ctx, parent)
+	if err != nil {
+		return inst, fmt.Errorf("workspace git refs: %w", err)
+	}
+	if repo == nil {
+		return s.selectWorkspaceGitRepository(ctx, parent)
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
+	if err != nil {
+		return inst, err
+	}
+	recordCheckoutRepository(ctx, ws, inst)
+	return inst, nil
+}
+
+// liveCheckoutRepository is the repository of the host checkout that the
+// workspace is read from, as its client describes it. It is nil where the
+// workspace's repository can't be told from that: the workspace isn't a host
+// checkout, its own edits change .git, the checkout has no commit yet, or its
+// client predates describing it.
+func (s *workspaceSchema) liveCheckoutRepository(
+	ctx context.Context,
+	workspaceGit dagql.ObjectResult[*core.WorkspaceGit],
+) (*core.GitRepository, error) {
+	ws := workspaceGit.Self().Workspace.Self()
+	if ws.HostPath() == "" || !ws.ClientLocalBase() {
+		return nil, nil
+	}
+	if changes, ok := ws.OverlayChanges(); ok && overlayEditsGitDir(ctx, changes) {
+		return nil, nil
+	}
+	clientCtx, err := s.withWorkspaceClientContext(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := engine.ClientMetadataFromContext(clientCtx)
+	if err != nil {
+		return nil, err
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	epoch, err := core.WorkspaceReadEpoch(clientCtx)
+	if err != nil {
+		return nil, err
+	}
+	state, err := core.PinnedHostGitCheckout(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
+	if errors.Is(err, engineutil.ErrGitPackUnsupported) || errors.Is(err, engineutil.ErrGitCheckoutMetadataUnsupported) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if state.HeadSha == "" {
+		return nil, nil
+	}
+	return core.NewLiveGitRepository(&core.LiveGitCheckout{
+		Git:       workspaceGit,
+		SessionID: owner.SessionID,
+		Owner:     core.HostGitCheckoutOwner(owner),
+		ClientID:  owner.ClientID,
+		Epoch:     epoch,
+		State:     state,
+	})
+}
+
 // recordCheckoutRepository remembers a repository made of the calling client's
 // own checkout, so that a workspace of one of its commits can be told apart
 // (see withWorkspaceDotEnv). One that can't be remembered only loses that, so it
@@ -4822,29 +4922,25 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	if err != nil {
 		return nil, err
 	}
-	var scratch dagql.ObjectResult[*core.Directory]
-	if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
-		return nil, err
-	}
+	// canonical holds the checkout's .git, and no working tree.
 	var canonical dagql.ObjectResult[*core.Directory]
 	scoped := false
 	if scope != nil {
-		canonical, err = core.MaterializeHostGitTrees(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch, *scope)
-		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
-			canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
-		} else {
-			scoped = err == nil
+		var scratch dagql.ObjectResult[*core.Directory]
+		if err := srv.Select(clientCtx, srv.Root(), &scratch, dagql.Selector{Field: "directory"}); err != nil {
+			return nil, err
 		}
-	} else {
-		canonical, err = core.MaterializeHostGitCheckout(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch)
+		canonical, err = core.MaterializeHostGitTrees(clientCtx, srv, scratch, ws.HostPath(), "epoch:"+epoch, *scope)
+		scoped = err == nil
+	}
+	if scope == nil || errors.Is(err, engineutil.ErrGitPackUnsupported) {
+		canonical, err = core.PinnedHostGitDir(clientCtx, srv, ws.HostPath(), "epoch:"+epoch)
+		if errors.Is(err, engineutil.ErrGitPackUnsupported) {
+			return nil, nil // fall back to the full-directory path
+		}
 	}
 	if err != nil {
 		return nil, err
-	}
-	if _, err := canonical.Self().Stat(clientCtx, canonical, srv, ".git", true); err != nil {
-		// MaterializeHostGitCheckout leaves scratch unchanged for clients that
-		// do not implement checkout packing.
-		return nil, nil //nolint:nilerr // fall back to the full-directory path
 	}
 
 	var repoResult dagql.ObjectResult[*core.GitRepository]
@@ -4873,14 +4969,7 @@ func (s *workspaceSchema) materializeWorkspaceGitUncommitted(
 	if scoped {
 		clean, err = scopedHeadCheckout(clientCtx, srv, canonical, headObject)
 	} else {
-		err = srv.Select(clientCtx, headObject, &clean, dagql.Selector{
-			Field: "tree",
-			Args: []dagql.NamedInput{
-				{Name: "discardGitDir", Value: dagql.NewBoolean(false)},
-				{Name: "depth", Value: dagql.NewInt(0)},
-				{Name: "includeTags", Value: dagql.NewBoolean(true)},
-			},
-		})
+		err = srv.Select(clientCtx, headObject, &clean, treeSelector(treeArgs{Depth: 0, IncludeTags: true}))
 	}
 	if err != nil {
 		return nil, err
@@ -5001,15 +5090,11 @@ func (s *workspaceSchema) workspaceGitHead(
 	if ref, ok := parent.Self().Workspace.Self().SourceGitRef(); ok {
 		return ref, nil
 	}
-	repo, err := s.selectWorkspaceGitRepository(ctx, parent)
-	if err != nil {
-		return inst, err
-	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
 	}
-	if err := srv.Select(ctx, repo, &inst, dagql.Selector{Field: "head"}); err != nil {
+	if err := srv.Select(ctx, parent, &inst, dagql.Selector{Field: "__refs"}, dagql.Selector{Field: "head"}); err != nil {
 		return inst, err
 	}
 	return inst, nil
@@ -5941,17 +6026,26 @@ func (s *workspaceSchema) withWorkspaceClientContext(ctx context.Context, ws *co
 // afterwards land in a fresh namespace and re-read the live host instead of
 // returning a per-client snapshot cached earlier in the same session. Use it
 // for host reads that must reflect on-disk content (Workspace.file /
-// Workspace.directory and the baseline of edits and exports).
+// Workspace.directory and the baseline of edits and exports). A later read of the
+// workspace makes the same reads of its host (dagql.WithRepeatableReads).
 func (s *workspaceSchema) withWorkspaceHostReadContext(ctx context.Context, ws *core.Workspace) (context.Context, error) {
 	ctx, err := withWorkspaceClientContext(ctx, ws)
 	if err != nil {
 		return nil, err
 	}
+	return hostReadContext(ctx)
+}
+
+// hostReadContext is ctx, of the client whose host is read, for a read of its files that
+// is made again after an export (withWorkspaceHostReadContext). A read plan finds what
+// the function read, and the other way around: such a read does nothing besides.
+func hostReadContext(ctx context.Context) (context.Context, error) {
 	epoch, err := core.WorkspaceReadEpoch(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return dagql.WithNamedPerClientCacheScope(ctx, epoch), nil
+	ctx = dagql.WithPlanCacheScope(ctx, false)
+	return dagql.WithRepeatableReads(dagql.WithNamedPerClientCacheScope(ctx, epoch)), nil
 }
 
 // withWorkspaceClientContext stamps owner metadata for host/resource routing;

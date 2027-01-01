@@ -236,6 +236,54 @@ func (WorkspaceSuite) TestWorkspaceReadsSharedAcrossClients(ctx context.Context,
 	require.Equal(t, 1, hostSessions, "the host session must report its reads")
 }
 
+// TestASharedDependencyIsLoadedOnce asserts that a session loads a module of a host
+// workspace once, however many of the workspace's modules depend on it. Loading it reads
+// its files as the host has them then, which nothing that the session read before stands
+// in for, and which its other loads share all the same.
+func (WorkspaceSuite) TestASharedDependencyIsLoadedOnce(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	dependents := []string{"one", "two", "three", "four"}
+	work := core.NewQuery(c).Container().From(alpineImage).
+		WithExec([]string{"apk", "add", "git"}).
+		WithWorkdir("/work").
+		WithNewFile("shared/dagger.json", `{"name":"shared","engineVersion":"latest","sdk":{"source":"dang"}}`).
+		WithNewFile("shared/main.dang", "type Shared {\n  pub name: String! { \""+rand.Text()+"\" }\n}\n")
+	var config strings.Builder
+	for _, name := range dependents {
+		config.WriteString("[modules." + name + "]\nsource = \"" + name + "\"\n")
+		work = work.
+			WithNewFile(name+"/dagger.json", `{"name":"`+name+`","engineVersion":"latest","sdk":{"source":"dang"},"dependencies":[{"name":"shared","source":"../shared"}]}`).
+			WithNewFile(name+"/main.dang", "type "+strings.ToUpper(name[:1])+name[1:]+" {\n  pub name: String! { shared.name }\n}\n")
+	}
+	work = work.WithNewFile("dagger.toml", config.String()).WithExec([]string{"git", "init", "-q"})
+
+	cloud := newTelemetrySplitCloud(t, c)
+	engine, err := devEngineContainerAsService(telemetrySplitEngineWithoutCloud(c, devEngineContainer(c))).Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = engine.Stop(ctx) })
+	_, err = telemetrySplitClient(ctx, t, c, daggerCliFile(t, c), engine, cloud).
+		WithMountedDirectory("/work", work.Directory("/work")).
+		WithWorkdir("/work").
+		WithNewFile("/query.graphql", "{ "+strings.Join(dependents, " { name } ")+" { name } }").
+		WithExec([]string{"/bin/dagger", "query", "--doc", "/query.graphql"}, core.ContainerWithExecOpts{DisableDaggerInDagger: true}).
+		Sync(ctx)
+	require.NoError(t, err)
+
+	type span struct {
+		SpanID string            `json:"spanID"`
+		Name   string            `json:"name"`
+		Attrs  map[string]string `json:"attrs"`
+	}
+	loads := map[string]bool{}
+	for _, s := range readTelemetrySplitLines[span](ctx, t, cloud, "v1/traces.json.spans") {
+		if s.Name == "ModuleSource.asModule" && s.Attrs["dagger.io/cache.outcome"] == "executed" {
+			loads[s.SpanID] = true
+		}
+	}
+	require.Len(t, loads, len(dependents)+1, "the session loads each of its modules, and the one that they share, once")
+}
+
 // TestWorkspaceReadsThroughWorkdirSharedAcrossSessions asserts that a
 // workspace made from a Git workspace by withWorkdir shares its reads across
 // sessions as the Git workspace does, its files being decided by the commit

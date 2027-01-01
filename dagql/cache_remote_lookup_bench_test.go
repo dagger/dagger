@@ -321,7 +321,7 @@ func BenchmarkRemoteMiss(b *testing.B) {
 // getOrInitCall does, and returns what the miss did.
 func benchRemoteMiss(tb testing.TB, c *Cache, ctx context.Context, req *CallRequest, recipe, self digest.Digest, inputs []digest.Digest, refs []ResultCallStructuralInputRef) string {
 	var classes [][]digest.Digest
-	_, hit, err := c.lookupCacheForRequest(ctx, "test-session", noopTypeResolver{}, req, recipe, "", self, inputs, refs, &classes)
+	_, hit, err := c.lookupCacheForRequest(ctx, "test-session", noopTypeResolver{}, req, recipe, "", self, inputs, refs, &classes, nil)
 	if err != nil || hit {
 		tb.Fatalf("lookup: hit %v, err %v, want a miss", hit, err)
 	}

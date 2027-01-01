@@ -10,6 +10,7 @@ import (
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/dagql/call"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/stretchr/testify/require"
@@ -400,36 +401,38 @@ func TestFilesOfARemoteRepositoryAreOneValueOnEveryEngine(t *testing.T) {
 
 // A git tree's call says it follows from its inputs, as the engine's own
 // cache counts two trees of one commit as the same, .git included: git reads
-// the same objects from either's pack. One that keeps .git with tags in it
-// doesn't (gitTreeFollowsFromInputs): its tags are those the repository has
-// when it's fetched, which no hash in its key addresses. A tree with its full
-// history has them whether it asks or not, since its checkout copies every
-// tag that points into that history. GitRef.tree takes such a tree from
-// __fullCheckout, which doesn't declare it follows; GitCommit.tree makes its
-// own.
+// the same objects from either's pack. gitTreeFollowsFromInputs says which of
+// those that keep .git don't: a remote's with tags, and a local repository's with
+// its full history. GitRef.tree takes a remote's full history from
+// __fullCheckout, which is declared the same way.
 func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 	e := newFollowsTestEngine(t, transferTestSalt(t), "follows-tree")
-	for _, typ := range []string{"GitRef", "GitCommit"} {
-		class, ok := e.srv.ObjectType(typ)
-		require.True(t, ok, typ)
-		spec, ok := class.FieldSpec("tree", "")
-		require.True(t, ok, typ)
-		require.True(t, spec.FollowsFromInputs, typ+".tree")
-		require.NotNil(t, spec.FollowsWithdrawn, typ+".tree")
+	for _, field := range []struct {
+		typ, name string
+		follows   bool
+	}{
+		{"GitRef", "tree", true},
+		{"GitCommit", "tree", true},
+		{"GitRef", "__fullCheckout", true},
+		{"GitRef", "__taggedCheckout", false},
+	} {
+		name := field.typ + "." + field.name
+		class, ok := e.srv.ObjectType(field.typ)
+		require.True(t, ok, name)
+		spec, ok := class.FieldSpec(field.name, "")
+		require.True(t, ok, name)
+		require.Equal(t, field.follows, spec.FollowsFromInputs, name)
+		require.Equal(t, field.follows, spec.FollowsWithdrawn != nil, name)
 	}
-	refClass, ok := e.srv.ObjectType("GitRef")
-	require.True(t, ok)
-	full, ok := refClass.FieldSpec("__fullCheckout", "")
-	require.True(t, ok, "GitRef.__fullCheckout")
-	require.False(t, full.FollowsFromInputs, "GitRef.__fullCheckout")
 
 	ctx, srv, cache, _ := resolverOutputFixture(t)
 	srv.InstallObject(dagql.NewClass[*core.GitRef](srv))
 	srv.InstallObject(dagql.NewClass[*core.GitCommit](srv))
 	s := &gitSchema{}
+	installGitTagSnapshot(srv)
 	// GitRef.__fullCheckout declared as the schema declares it (above),
 	// without the checkout it would fetch.
-	fullCheckout := dagql.NodeFunc("__fullCheckout", func(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], _ struct{}) (inst dagql.ObjectResult[*core.Directory], err error) {
+	fullCheckout := dagql.NodeFuncWithDynamicInputs("__fullCheckout", func(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], _ struct{}) (inst dagql.ObjectResult[*core.Directory], err error) {
 		srv, err := core.CurrentDagqlServer(ctx)
 		if err != nil {
 			return inst, err
@@ -444,58 +447,151 @@ func TestGitTreeFollowsFromItsInputsUnlessItKeepsTags(t *testing.T) {
 			Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
 			Lazy:     &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, KeepGitDir: true},
 		})
-	}).IsPersistable()
+	}, s.fullCheckoutCacheKey).FollowsFromInputs().IsPersistable()
 	dagql.Fields[*core.GitRepository]{dagql.NodeFunc("ref", s.ref).View(AllVersion).IsPersistable()}.Install(srv)
 	dagql.Fields[*core.GitRef]{
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().View(AllVersion).IsPersistable(),
 		dagql.NodeFunc("targetCommit", s.targetCommit).View(AllVersion),
 		fullCheckout,
+		dagql.NodeFuncWithDynamicInputs("__taggedCheckout", s.taggedCheckout, s.taggedCheckoutCacheKey).IsPersistable(),
 	}.Install(srv)
 	dagql.Fields[*core.GitCommit]{dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().View(AllVersion).IsPersistable()}.Install(srv)
+	sha := strings.Repeat("a", 40)
 	u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
 	require.NoError(t, err)
-	repo := resolverAttach(t, ctx, srv, cache, "repository", &core.GitRepository{Backend: &core.RemoteGitRepository{URL: u}, URL: dagql.NonNull(dagql.String(u.Remote()))})
-	var ref dagql.ObjectResult[*core.GitRef]
-	require.NoError(t, srv.Select(ctx, repo, &ref, dagql.Selector{Field: "ref", Args: []dagql.NamedInput{{Name: "name", Value: dagql.String(strings.Repeat("a", 40))}}}))
-	var commit dagql.ObjectResult[*core.GitCommit]
-	require.NoError(t, srv.Select(ctx, ref, &commit, dagql.Selector{Field: "targetCommit"}))
-	for _, parent := range []dagql.AnyObjectResult{ref, commit} {
-		typ := parent.Type().Name()
-		for _, tc := range []struct {
+	listing := &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/tags/v1", SHA: sha}}}
+	cacheGitRemoteListing(t, ctx, cache, u, listing)
+	remote := &core.GitRepository{Backend: &core.RemoteGitRepository{URL: u}, URL: dagql.NonNull(dagql.String(u.Remote()))}
+	storage := resolverAttach(t, ctx, srv, cache, "storage", &core.Directory{})
+	local := &core.GitRepository{Backend: &core.LocalGitRepository{Directory: storage}, Remote: listing}
+	discard, tags := followsArg("discardGitDir", dagql.Boolean(true)), followsArg("includeTags", dagql.Boolean(true))
+	for _, tc := range []struct {
+		name          string
+		args          []dagql.NamedInput
+		remote, local bool
+	}{
+		{"without .git", []dagql.NamedInput{discard}, true, true},
+		{"without .git, tags asked", []dagql.NamedInput{discard, tags}, true, true},
+		{"without .git, full history", []dagql.NamedInput{discard, followsArg("depth", dagql.Int(0))}, true, true},
+		{"with .git", nil, true, true},
+		{"with .git, two commits deep", []dagql.NamedInput{followsArg("depth", dagql.Int(2))}, true, true},
+		{"with .git and tags", []dagql.NamedInput{tags}, false, false},
+		{"with .git, full history", []dagql.NamedInput{followsArg("depth", dagql.Int(0))}, true, false},
+		{"with .git, full history and tags", []dagql.NamedInput{followsArg("depth", dagql.Int(0)), tags}, false, false},
+	} {
+		for _, of := range []struct {
 			name    string
-			args    []dagql.NamedInput
+			repo    *core.GitRepository
 			follows bool
-		}{
-			{"without .git", []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}, true},
-			{"without .git, tags asked", []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}, {Name: "includeTags", Value: dagql.Boolean(true)}}, true},
-			{"without .git, full history", []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}, {Name: "depth", Value: dagql.Int(0)}}, true},
-			{"with .git", nil, true},
-			{"with .git, two commits deep", []dagql.NamedInput{{Name: "depth", Value: dagql.Int(2)}}, true},
-			{"with .git and tags", []dagql.NamedInput{{Name: "includeTags", Value: dagql.Boolean(true)}}, false},
-			{"with .git, full history", []dagql.NamedInput{{Name: "depth", Value: dagql.Int(0)}}, false},
-		} {
-			name := typ + ".tree " + tc.name
-			var tree dagql.ObjectResult[*core.Directory]
-			require.NoError(t, srv.Select(ctx, parent, &tree, dagql.Selector{Field: "tree", Args: tc.args}), name)
-			frame, err := tree.ResultCall()
-			require.NoError(t, err, name)
-			require.Equal(t, tc.follows, frame.FollowsFromInputs, name)
-			// Written from the tree's ID, the call says the same. A full
-			// history that keeps .git is another field's entry, which
-			// declares nothing.
-			id, err := tree.RecipeID(ctx)
-			require.NoError(t, err, name)
-			if id.Field() == "tree" {
-				require.Equal(t, !tc.follows, gitTreeIDMayDiffer(id), name)
+		}{{"remote", remote, tc.remote}, {"local", local, tc.local}} {
+			backend, err := of.repo.Backend.Get(ctx, &gitutil.Ref{SHA: sha})
+			require.NoError(t, err)
+			repo := resolverAttach(t, ctx, srv, cache, of.name, of.repo)
+			ref := resolverAttach(t, ctx, srv, cache, of.name+"-ref", &core.GitRef{Repo: repo, Ref: &gitutil.Ref{SHA: sha, Name: sha}, Backend: backend})
+			commit := resolverAttach(t, ctx, srv, cache, of.name+"-commit", &core.GitCommit{Repo: repo, Ref: &gitutil.Ref{SHA: sha}, Backend: backend})
+			for _, parent := range []dagql.AnyObjectResult{ref, commit} {
+				name := of.name + " " + parent.Type().Name() + ".tree " + tc.name
+				var tree dagql.ObjectResult[*core.Directory]
+				require.NoError(t, srv.Select(ctx, parent, &tree, dagql.Selector{Field: "tree", Args: tc.args}), name)
+				frame, err := tree.ResultCall()
+				require.NoError(t, err, name)
+				require.Equal(t, of.follows, frame.FollowsFromInputs, name)
+				// Written from the tree's ID, a call that follows from its
+				// inputs for neither kind of repository, or for one of them,
+				// isn't taken to. The others' full histories are entries of
+				// other fields.
+				id, err := tree.RecipeID(ctx)
+				require.NoError(t, err, name)
+				if id.Field() == "tree" && !of.follows {
+					require.True(t, gitTreeIDMayDiffer(id), name)
+				}
 			}
+		}
+	}
+	for _, args := range [][]*call.Argument{
+		{call.NewArgument("discardGitDir", call.NewLiteralBool(true), false)},
+		nil,
+		{call.NewArgument("depth", call.NewLiteralInt(2), false)},
+	} {
+		id := call.New().Append(new(core.Directory).Type(), "tree", call.WithArgs(args...))
+		require.False(t, gitTreeIDMayDiffer(id), id.Display())
+	}
+}
+
+// Storage that was derived from a remote has its own tags, and a tree of it takes
+// the remote's too. A shallow one takes them only when it asks, so reading a commit
+// that is stored here doesn't need the remote, and its call says that it follows
+// from its inputs.
+func TestShallowTreeOfOwnedStorageAsksNoRemote(t *testing.T) {
+	ctx, srv, cache, _ := resolverOutputFixture(t)
+	srv.InstallObject(dagql.NewClass[*core.GitRef](srv))
+	srv.InstallObject(dagql.NewClass[*core.GitCommit](srv))
+	s := &gitSchema{}
+	installGitTagSnapshot(srv)
+	dagql.Fields[*core.GitRef]{
+		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().View(AllVersion),
+		dagql.NodeFuncWithDynamicInputs("__taggedCheckout", s.taggedCheckout, s.taggedCheckoutCacheKey),
+	}.Install(srv)
+	dagql.Fields[*core.GitCommit]{dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().View(AllVersion)}.Install(srv)
+
+	sha := strings.Repeat("a", 40)
+	u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
+	require.NoError(t, err)
+	upstream := resolverAttach(t, ctx, srv, cache, "upstream", &core.GitRepository{Backend: &core.RemoteGitRepository{URL: u}, URL: dagql.NonNull(dagql.String(u.Remote()))})
+	repo := resolverAttach(t, ctx, srv, cache, "owned", &core.GitRepository{
+		Backend: &core.LocalGitRepository{Directory: resolverAttach(t, ctx, srv, cache, "storage", &core.Directory{}), Upstream: upstream},
+		Remote:  &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/tags/local", SHA: sha}}},
+	})
+	backend, err := repo.Self().Backend.Get(ctx, &gitutil.Ref{SHA: sha})
+	require.NoError(t, err)
+	parents := []dagql.AnyObjectResult{
+		resolverAttach(t, ctx, srv, cache, "ref", &core.GitRef{Repo: repo, Ref: &gitutil.Ref{SHA: sha, Name: sha}, Backend: backend}),
+		resolverAttach(t, ctx, srv, cache, "commit", &core.GitCommit{Repo: repo, Ref: &gitutil.Ref{SHA: sha}, Backend: backend}),
+	}
+	tagsOf := func(parent dagql.AnyObjectResult, args ...dagql.NamedInput) (names []string, follows bool) {
+		t.Helper()
+		var tree dagql.ObjectResult[*core.Directory]
+		require.NoError(t, srv.Select(ctx, parent, &tree, dagql.Selector{Field: "tree", Args: args}))
+		var listed *core.JSONValue
+		switch lazy := tree.Self().Lazy.(type) {
+		case *core.DirectoryGitTreeLazy:
+			listed = lazy.Tags.Self()
+		case *core.DirectoryGitCommitTreeLazy:
+			listed = lazy.Tags.Self()
+		}
+		tags, err := core.GitTagsFromJSONValue(listed)
+		require.NoError(t, err)
+		for _, tag := range tags {
+			names = append(names, tag.Name)
+		}
+		frame, err := tree.ResultCall()
+		require.NoError(t, err)
+		return names, frame.FollowsFromInputs
+	}
+	// The remote can't be reached, so a tree that lists its tags would fail here.
+	for _, parent := range parents {
+		names, follows := tagsOf(parent)
+		require.Equal(t, []string{"refs/tags/local"}, names, parent.Type().Name())
+		require.True(t, follows, parent.Type().Name())
+	}
+	cacheGitRemoteListing(t, ctx, cache, u, &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/tags/remote", SHA: sha}}})
+	for _, parent := range parents {
+		for name, arg := range map[string]dagql.NamedInput{
+			"tags asked":   followsArg("includeTags", dagql.Boolean(true)),
+			"full history": followsArg("depth", dagql.Int(0)),
+		} {
+			names, follows := tagsOf(parent, arg)
+			require.Equal(t, []string{"refs/tags/local", "refs/tags/remote"}, names, "%s %s", parent.Type().Name(), name)
+			require.False(t, follows, "%s %s", parent.Type().Name(), name)
 		}
 	}
 }
 
-// The Check and Generator fields that dispatch a module function inside their
-// resolver declare that a call of them pins the module function that makes it.
-// The fields that don't dispatch one declare nothing.
-func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
+// The fields that dispatch a module function inside their resolver, of checks,
+// generators, comparisons of artifacts and SDK modules, declare that a call of them
+// pins the module function that makes it. The fields that don't dispatch one declare
+// nothing.
+func TestFieldsThatRunModuleFunctionsPinTheirCaller(t *testing.T) {
 	t.Parallel()
 	e := newTransferTestEngine(t, transferTestSalt(t))
 	for _, tc := range []struct {
@@ -511,6 +607,11 @@ func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
 		{"Check", "__reads", false},
 		{"Check", "__withAddress", false},
 		{"Generator", "stale", false},
+		{"Workspace", "withInitModule", true},
+		{"Workspace", "detectScope", true},
+		{"Workspace", "withoutClient", true},
+		{"Workspace", "sdk", false},
+		{"Artifacts", "changes", true},
 		{"Container", "withExec", false},
 	} {
 		typ, ok := e.dag.ObjectType(tc.typ)
@@ -518,5 +619,14 @@ func TestCheckAndGeneratorFieldsPinTheirCaller(t *testing.T) {
 		spec, ok := typ.FieldSpec(tc.field, "")
 		require.True(t, ok, tc.typ+"."+tc.field)
 		require.Equal(t, tc.pins, spec.ReadMetadata.PinCaller, tc.typ+"."+tc.field)
+	}
+
+	// The field of older views generates, and that of later ones returns a generator.
+	sdk, ok := e.dag.ObjectType("WorkspaceSDK")
+	require.True(t, ok)
+	for view, pins := range map[call.View]bool{"v1.0.0-beta.20": true, "": false} {
+		spec, ok := sdk.FieldSpec("generate", view)
+		require.True(t, ok, view)
+		require.Equal(t, pins, spec.ReadMetadata.PinCaller, "WorkspaceSDK.generate at %q", view)
 	}
 }

@@ -821,12 +821,15 @@ const (
 	// and its inputs' equivalence classes), or CacheHitRouteReadRecord (a
 	// module function's call at another commit, which read the same as this
 	// call does: the calls the function made were made again here, and
-	// returned what they did there).
+	// returned what they did there), or CacheHitRouteScope (an earlier call of
+	// the same session, whose result depends on more than the call's key names,
+	// and is reused only there).
 	CacheHitRouteAttr       = "dagger.io/cache.hit.route"
 	CacheHitRouteRecipe     = "recipe"
 	CacheHitRouteDigest     = "digest"
 	CacheHitRouteStructural = "structural"
 	CacheHitRouteReadRecord = "read-record"
+	CacheHitRouteScope      = "scope"
 
 	// CacheHitFoundOnlyAttr ("true", hits only, absent otherwise) records that
 	// only a digest that only finds results reached the entry, so the engine
@@ -967,7 +970,8 @@ const (
 	// none was: a
 	// fixed code, such as "uncheckable_read" or "hook_declined", for the rule
 	// that ended the function's chance of one. Without a record no call of
-	// the function at another commit is answered from this one. The detail
+	// the function at another commit is answered from this one, though the same call can be
+	// (CacheReuseRecordedAttr). The detail
 	// of the reason stays in the engine's log, and no value of the call is
 	// reported. CacheReadUnrecordedCallAttr is the call that ended the chance
 	// ("Query.currentWorkspace"), absent when the function's own result or the
@@ -976,14 +980,16 @@ const (
 	CacheReadUnrecordedCallAttr = "dagger.io/cache.read.unrecorded_call"
 
 	// CallReadsAttr (calls of module functions that returned the entry of
-	// another call, absent otherwise) is the record of what the function read
+	// another call, and calls that are answered with one for a time, absent
+	// otherwise) is the records of what the function read
 	// that the call made or was answered by, for the remote cache to send
 	// with the call it keeps to an engine that runs the function at another
-	// commit: a JSON record (dagql.TransferredRead) that
-	// names its classes by digests, compressed with zstd and base64 encoded.
-	// The record is at most 16 KiB compressed. A larger one is left out, and
+	// commit: a JSON list of records (dagql.TransferredRead) that
+	// name their classes by digests, compressed with zstd and base64 encoded.
+	// What binds the call to the entry for a time is the first of them. They
+	// are at most 16 KiB compressed. If they are more, the last ones are left out, and
 	// CacheReadOmittedBytesAttr (a decimal string, as the other cache facts
-	// are) says how large it was compressed, so a trace shows why an engine
+	// are) says how large they all were compressed, so a trace shows why an engine
 	// that started fresh ran the function.
 	CallReadsAttr             = "dagger.io/cache.call.reads"
 	CacheReadOmittedBytesAttr = "dagger.io/cache.read_omitted_bytes"
@@ -1152,6 +1158,17 @@ const (
 	// content digest to the result, and must learn the result only under its
 	// own recipe (dag.output).
 	CacheReuseDeclinedAttr = "dagger.io/cache.reuse_declined"
+
+	// CacheReuseRecordedAttr ("true", absent otherwise) rides beside
+	// CacheReuseDeclinedAttr on a call whose result can answer a later call all
+	// the same, though not by the call's key: the result was made of more than
+	// the key says, such as where a Git ref was, or the call stands for a
+	// shorter time than the entry it returned. The record that says when it can
+	// is in the entry's own, or on the span as CallReadsAttr. A reader that keeps
+	// entries for later calls keeps this one with its record, and still nothing of
+	// the request. One that doesn't know the attribute keeps nothing, as for any
+	// call that declined reuse.
+	CacheReuseRecordedAttr = "dagger.io/cache.reuse_recorded"
 
 	// CacheResultIDAttr is the decimal-string engine-local result number of
 	// the call's cache-backed result, stamped for any stamped outcome that

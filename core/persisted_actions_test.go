@@ -222,7 +222,7 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 	}
 	planned := env.attach(t, ctx, cache, srv, "planned-check", &Check{
 		Assertion: dagql.NonNull(dagql.String("lints")),
-		Receiver:  receiver, Function: "lint", Inputs: inputs, CacheTTL: 60,
+		Receiver:  receiver, Function: "lint", Inputs: inputs,
 	}).(dagql.ObjectResult[*Check])
 	// The plan holds no workspace, as equal plans of every caller share it. The
 	// label for one caller holds that caller's.
@@ -274,7 +274,6 @@ func TestPersistedCheckKeepsInputsThroughRestart(t *testing.T) {
 		require.Equal(t, want, literals(ctx, cache, srv, restored.Inputs), "round %d", round)
 		require.Equal(t, "lint", restored.Function)
 		require.Equal(t, "lints", restored.Assertion.Value.String())
-		require.Equal(t, int64(60), restored.CacheTTL)
 		require.Equal(t, receiverID, persistedRowID(t, cache, restored.Receiver))
 		require.Nil(t, restored.Workspace.Self(), "round %d: a plan holds no workspace", round)
 		restoredAddressed := load("addressed")

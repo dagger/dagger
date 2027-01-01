@@ -122,17 +122,11 @@ type ContainerExecState struct {
 	// runMetadata). Persist the supplied input.
 	originalExecMD *engineutil.ExecutionMetadata
 
-	// callerRecipe is the cached call the exec was made under
-	// (dagql.CallerRecipe), the withExec's own once the cache installed it:
-	// the calls a process in the exec makes are made under it
-	// (ExecutionMetadata.CallerRecipe). It isn't persisted: an exec loaded
-	// from the cache names none, as before.
-	callerRecipe digest.Digest
-
-	// readScope is what the part reads made under the exec's call count as
-	// (dagql.CurrentReadScope), captured and carried like callerRecipe
-	// (ExecutionMetadata.ReadScope).
-	readScope dagql.ReadScope
+	// madeUnder is the run context of the call the exec was made under, the
+	// withExec's own, without its work: the calls a process in the exec makes
+	// are made under it (ExecutionMetadata.RunContext). It isn't persisted: an
+	// exec loaded from the cache names none, as before.
+	madeUnder dagql.RunContext
 }
 
 type ContainerExecLazy struct {
@@ -361,13 +355,10 @@ func (state *ContainerExecState) runMetadata(
 	// this ctx's mark (see ExecutionMetadata.UserFacingSpanCtx).
 	execMD.UserFacingSpanCtx = dagql.UserFacingSpanContext(ctx)
 	// Same in-process pattern: the calls a process in the exec makes through
-	// its nested client name the exec's call as their caller.
-	execMD.CallerRecipe = state.callerRecipe
-	execMD.ReadScope = state.readScope
-	// Unlike the two above, which name the call that set the exec up, this is
-	// the work that runs it: a lazy evaluation, or a function runtime's run,
-	// and ctx is the context of that work.
-	execMD.WaitNode = dagql.CurrentWaitNode(ctx)
+	// its nested client name the call that set the exec up as their caller, and
+	// their waits are those of the work that runs it now, a lazy evaluation or a
+	// function runtime's run, which is what ctx runs.
+	execMD.RunContext = state.madeUnder.WithWorkOf(ctx)
 	// Same in-process pattern; a module runtime's parent metadata already
 	// names the function call instead.
 	SetExecutionIdentity(ctx, execMD)
@@ -393,7 +384,7 @@ func (state *ContainerExecState) runMetadata(
 			// marked can be answered from the cache, and its call records
 			// nothing (withExecDynamicInputs).
 			if fnCall.MarksModuleProcess() {
-				execMD.ReadCollector = fnCall.ReadCollector()
+				execMD.RunContext = execMD.RunContext.WithReadsOf(fnCall.runContext)
 			}
 		}
 	}
@@ -1518,8 +1509,7 @@ func (container *Container) WithExec(
 		// entrypoint starts its module's process.
 		EngineWork:     functionCall.EngineWork() || IsEngineWork(ctx),
 		originalExecMD: copyExecInputMetadata(execMD),
-		callerRecipe:   dagql.CallerRecipe(ctx),
-		readScope:      dagql.CurrentReadScope(ctx),
+		madeUnder:      dagql.CurrentRunContext(ctx).WithoutWork(),
 	}
 	container.Lazy = &ContainerExecLazy{State: state}
 	container.ImageRef = ""

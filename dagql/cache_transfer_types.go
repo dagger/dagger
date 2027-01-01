@@ -125,7 +125,11 @@ type ImportedValue struct {
 // once it has one (TransferredValue.Run), a held row and a call name what an
 // entry holds (HeldRow, TransferredCall.Key), and an item of a list has no
 // content digest of the list's.
-const ValueBundleVersion = 20
+// 21: what a call read of the world isn't in its key, so a call that read some is
+// sent as a record alone (TransferredValue.Reads, ReturnedReads), and a record says
+// until when it answers calls (Read.ExpiresAtUnix). An older bundle teaches the key
+// of such a call.
+const ValueBundleVersion = 21
 
 // PersistedTransferCodec operates only on encoded copies, without resolving
 // schemas, operations, result references or storage.

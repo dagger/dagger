@@ -343,4 +343,7 @@ type Read struct {
 	// member of it: its V first, then its labeled digests.
 	NonRev  [][]string `json:"nonRev,omitempty"`
 	Answers [][]string `json:"answers,omitempty"`
+	// ExpiresAtUnix is when the record stops answering calls with the entry, or 0 for
+	// never. The entry can expire before.
+	ExpiresAtUnix int64 `json:"expiresAtUnix,omitempty"`
 }

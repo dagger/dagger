@@ -35,6 +35,7 @@ func (l *Loader) loadBuiltinGoSDK(
 	root *core.Query,
 	sdk *core.SDKConfig,
 ) (*module, error) {
+	ctx = core.WithBuiltinSDK(ctx)
 	dag, err := root.Server.Server(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get dag for sdk %s: %w", sdk.Source, err)

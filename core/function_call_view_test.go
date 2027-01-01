@@ -19,16 +19,16 @@ import (
 // its function's result to the call.
 func TestFunctionCallAPIView(t *testing.T) {
 	ctx, srv := declineReuseTestServer(t)
-	var node dagql.WaitNode
+	var work dagql.RunContext
 	dagql.Fields[*Query]{
 		dagql.NodeFunc("runsAFunction", func(ctx context.Context, _ dagql.ObjectResult[*Query], _ struct{}) (res dagql.ObjectResult[*Agent], err error) {
-			node = dagql.CurrentWaitNode(ctx)
+			work = dagql.CurrentRunContext(ctx)
 			return res, errors.New("the function ended")
 		}),
 	}.Install(srv)
 	var res dagql.ObjectResult[*Agent]
 	require.Error(t, srv.Select(ctx, srv.Root(), &res, dagql.Selector{Field: "runsAFunction"}))
-	require.False(t, node.IsZero())
+	require.False(t, work.WithoutWork() == work, "the work of a cached call is a run")
 
 	// A call that holds a run, as ModuleFunction.Call makes it.
 	fnCall := newFunctionCall(FunctionCall{
@@ -37,10 +37,9 @@ func TestFunctionCallAPIView(t *testing.T) {
 		Parent:     JSON(`{"a":1}`),
 		InputArgs:  []*FunctionCallArgValue{{Name: "x", Value: JSON(`2`)}},
 	})
-	fnCall.waitNode = node
+	fnCall.runContext = work
 	fnCall.trackBorrowing(func(dagql.AnyResult) {})
 	fnCall.declineReuseWhenPrompted(ctx)
-	fnCall.callerRecipe = "xxh3:caller"
 	fnCall.processSpan = trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}})
 	fnCall.engineWork = true
 	fnCall.cacheTTLSeconds = 5
@@ -70,7 +69,7 @@ func TestFunctionCallAPIView(t *testing.T) {
 	t.Run("it holds nothing of the run", func(t *testing.T) {
 		// The call this is made from does hold it, so what follows is not
 		// true of every call.
-		require.False(t, fnCall.waitNode.IsZero())
+		require.True(t, fnCall.runContext == work)
 		require.NotNil(t, fnCall.borrowed)
 		require.NotNil(t, fnCall.prompted.onFirst.Load())
 		require.NotNil(t, fnCall.ownerSecretRead)

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/dagger/dagger/dagql/call"
-	"github.com/dagger/dagger/engine/remotecache/protocol"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
@@ -103,8 +102,7 @@ func TestACallAnsweredByALeafReportsTheDigestOfItsClass(t *testing.T) {
 	require.Equal(t, resultID(made), resultID(served), "the entry the function returned at commit 1")
 	require.Equal(t, 1, w.evidence.ReadStepsByManifest)
 	require.NotEmpty(t, w.evidence.CallReads, "the call returned the entry of another call")
-	reported, err := protocol.DecodeCallReads(w.evidence.CallReads)
-	require.NoError(t, err)
+	reported := onlyCallRead(t, w.evidence.CallReads)
 	require.Len(t, reported.Answers, 2)
 	require.True(t, slices.ContainsFunc(reported.Answers, func(class []string) bool { return slices.Contains(class, manifest) }),
 		"the class of the leaf, which no entry holds, has its manifest digest")

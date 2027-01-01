@@ -31,6 +31,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
 	"github.com/dagger/dagger/engine/filesync"
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	enginetel "github.com/dagger/dagger/engine/telemetry"
@@ -90,7 +91,8 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Host]{
 		dagql.NodeFunc("directory", s.directory).
 			NotReplayable("Reads a directory from the originating client").
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Accesses a directory on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the directory to access (e.g., ".").`),
@@ -102,7 +104,8 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("file", s.file).
 			NotReplayable("Reads a file from the originating client").
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Accesses a file on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the file to retrieve (e.g., "README.md").`),
@@ -110,7 +113,8 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("findUp", s.findUp).
-			WithInput(dagql.RequestedCacheInput("noCache")).
+			WithInput(dagql.RequestedCacheInput("noCache")).World(dagql.WorldUnverifiable).
+			ReadsOwnWork(core.ReadsOwnContainer).
 			Doc(`Search for a file or directory by walking up the tree from system workdir. Return its relative path. If no match, return null`).
 			Args(
 				dagql.Arg("name").Doc(`name of the file or directory to search for`),
@@ -118,14 +122,14 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("unixSocket", s.socket).
 			NotReplayable("Uses a socket on the originating client").
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Accesses a Unix socket on the host.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the Unix socket (e.g., "/var/run/docker.sock").`),
 			),
 
 		dagql.NodeFunc("_sshAuthSocket", s.sshAuthSocket).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			Doc(`Accesses the SSH auth socket on the host and returns a socket scoped to SSH identities.`).
 			Args(
 				dagql.Arg("source").Doc(`Optional source socket to scope. If not set, uses the caller's SSH_AUTH_SOCK.`),
@@ -134,7 +138,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.Func("tunnel", s.tunnelEndpoints).FollowsFromInputs().
 			View(AfterVersion(engine.ServiceEndpointsVersion)).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Make the TCP endpoints of a service available on the host, at their TCP ports.`,
 				`The tunnel listens on 127.0.0.1 by default. Port 0 selects a free host port.`,
 				`It fails for an endpoint at the forward level IP. It skips UDP endpoints.`).
@@ -145,7 +149,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 
 		dagql.Func("tunnel", s.tunnel).FollowsFromInputs().
 			View(BeforeVersion(engine.ServiceEndpointsVersion)).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			Doc(`Creates a tunnel that forwards traffic from the host to a service.`).
 			Args(
 				dagql.Arg("service").Doc(`Service to send traffic from the tunnel.`),
@@ -163,9 +167,9 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("service", s.service).
-			WithInput(dagql.PerSessionInput).     // host services shouldn't cross sessions
-			WithInput(core.CachePerCallerModule). // services should be shared from different function calls in a module
-			WithInput(inertCallerInput).          // but never with a client that has no host of its own
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral). // host services shouldn't cross sessions
+			WithInput(core.CachePerCallerModule).                       // services should be shared from different function calls in a module
+			WithInput(inertCallerInput).                                // but never with a client that has no host of its own
 			Doc(`Creates a service that forwards traffic to a specified address via the host.`).
 			Args(
 				dagql.Arg("ports").Doc(
@@ -177,7 +181,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("containerImage", s.containerImage).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldUnverifiable).
 			Doc(`Accesses a container image on the host.`).
 			Args(
 				dagql.Arg("name").Doc(`Name of the image to access.`),
@@ -194,6 +198,16 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
 				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
 			),
+		dagql.NodeFunc("__describedGitDir", s.describedGitDir).
+			NotReplayable("Reconstructs a Git checkout from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) The __gitDir directory of a client checkout in a state that its client described (see __gitCheckoutMetadata), once the checkout has left that state too.`,
+				`The client then packs the checkout as it was, by its own description, for as long as its repository holds what the state named. Nothing that the checkout gained since is part of the directory.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout to reconstruct a .git directory for.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state.`),
+			),
 		dagql.NodeFunc("__gitTrees", s.gitTrees).
 			NotReplayable("Reconstructs the trees of a Git checkout from the originating client").
 			WithInput(hostGitCheckoutInput).
@@ -206,8 +220,19 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The pack must match it.`),
 				dagql.Arg("commits").Doc(`Full names of the commits, besides HEAD, whose trees are packed: sorted, without repeats.`),
 			),
+		dagql.NodeFunc("__gitCheckoutMetadata", s.gitCheckoutMetadata).
+			NotReplayable("Reads a Git checkout's state from the originating client").
+			WithInput(hostGitCheckoutInput).
+			IsPersistable().
+			Doc(`(Internal-only) What the client says of its checkout at path: its HEAD and HEAD commit, refs, remotes and shallow boundary, as an encoded CheckoutMetadata message.`,
+				`The client reads it without packing the checkout. A read that needs the objects its refs lead to gets them from __gitDir, by the same digest.`,
+				`It is shared and kept as __gitDir is: a checkout is described once for each state it is in.`).
+			Args(
+				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
+				dagql.Arg("stateDigest").Doc(`Digest of the checkout's ref state. The checkout must still be in it.`),
+			),
 		dagql.NodeFunc("__glob", s.glob).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldExternal).
 			Doc(`(Internal-only) The paths under path on the client's host that match pattern.`,
 				`Cached per client, like directory: callers reading a workspace on a client's host select it as that client, so every module call shares one walk per pattern.`).
 			Args(
@@ -216,13 +241,14 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 		dagql.NodeFunc("__gitCheckoutPin", s.gitCheckoutPin).
 			NotReplayable("Reads a Git checkout's state from the originating client").
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldExternal).
 			Doc(`(Internal-only) The ref state of the client checkout at path, read once per token: a session's stable view of a checkout that may move.`,
-				`Reading it also reconstructs that state: its .git directory (see __gitDir), or with commits its scoped .git directory (see __gitTrees).`).
+				`Reading it also reads that state from the client: its .git directory (see __gitDir), with commits its scoped .git directory (see __gitTrees), or with metadata only what the client says of it (see __gitCheckoutMetadata).`).
 			Args(
 				dagql.Arg("path").Doc(`Absolute host path of the client checkout.`),
 				dagql.Arg("token").Doc(`Selects the pin. A new token reads the checkout's live state again.`),
 				dagql.Arg("commits").Doc(`Reconstruct the scoped .git directory of the trees of HEAD and of these commits, not the whole checkout's. A pin is kept per list of commits.`),
+				dagql.Arg("metadata").Doc(`Read what the client says of the checkout, and reconstruct nothing. Its pin is kept apart from those of reconstructions.`),
 			),
 	}.Install(srv)
 }
@@ -369,11 +395,12 @@ func (s *hostSchema) directory(ctx context.Context, host dagql.ObjectResult[*cor
 		excludePatterns = append(excludePatterns, exclude)
 	}
 
-	ws, err := query.CurrentWorkspace(ctx)
+	// Exclude the lockfile to avoid cache busts from automatic writes. Where the client's
+	// workspace is on the host says which file that is, and no commit decides it.
+	ws, err := query.CurrentWorkspace(dagql.WithoutReadState(ctx))
 	if err != nil && !errors.Is(err, core.ErrNoCurrentWorkspace) {
 		return inst, fmt.Errorf("failed to get current workspace: %w", err)
 	}
-	// Exclude the lockfile to avoid cache busts from automatic writes.
 	if lockExclude, ok := workspaceLockExcludePattern(ws, clientMetadata.ClientID, absRootCopyPath, initialAbsCopyPath); ok {
 		explicitlyIncluded := false
 		for _, include := range includePatterns {
@@ -1126,6 +1153,8 @@ type hostGitCheckoutPinArgs struct {
 	Path    string
 	Token   string
 	Commits dagql.Optional[dagql.ArrayInput[dagql.String]]
+	// Metadata excludes Commits.
+	Metadata bool `default:"false"`
 }
 
 func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitCheckoutPinArgs) (dagql.String, error) {
@@ -1134,15 +1163,39 @@ func (s *hostSchema) gitCheckoutPin(ctx context.Context, _ dagql.ObjectResult[*c
 		return "", err
 	}
 	var state string
-	if args.Commits.Valid {
+	switch {
+	case args.Metadata:
+		_, state, err = core.SelectHostGitCheckout(ctx, srv, args.Path)
+	case args.Commits.Valid:
 		_, state, err = core.SelectHostGitTrees(ctx, srv, args.Path, hostGitTreesCommits(args.Commits.Value))
-	} else {
+	default:
 		_, state, err = core.SelectHostGitDir(ctx, srv, args.Path)
 	}
 	if err != nil {
 		return "", err
 	}
 	return dagql.NewString(state), nil
+}
+
+// gitCheckoutMetadata asks the client what its checkout at Path is, in the state
+// that StateDigest is the digest of. A client that can't say fails it, and an
+// error is not kept: a newer client of the same host is asked again.
+func (s *hostSchema) gitCheckoutMetadata(ctx context.Context, _ dagql.ObjectResult[*core.Host], args hostGitDirArgs) (_ dagql.String, rerr error) {
+	ctx, span := core.Tracer(ctx).Start(ctx, "read host git checkout metadata", telemetry.Internal())
+	defer telemetry.EndWithCause(span, &rerr)
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return "", err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return "", fmt.Errorf("failed to get engine client: %w", err)
+	}
+	state, err := bk.GitCheckoutMetadata(ctx, args.Path, args.StateDigest)
+	if err != nil {
+		return "", err
+	}
+	return core.EncodeHostGitCheckout(state)
 }
 
 func hostGitTreesCommits(commits dagql.ArrayInput[dagql.String]) []string {
@@ -1233,12 +1286,47 @@ func (s *hostSchema) gitDir(ctx context.Context, host dagql.ObjectResult[*core.H
 		base, haves = nil, nil
 	}
 	dir, err := reconstructOnLastOrWhole(ctx, args.Path, base, haves, func(base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
-		return reconstructHostGitDir(ctx, bk, args, base, haves)
+		return reconstructHostGitDir(ctx, bk, args, base, haves, nil)
 	})
 	if err != nil {
 		return inst, err
 	}
 	if err := core.RecordHostGitCheckout(ctx, args.Path, args.StateDigest); err != nil {
+		return inst, err
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
+}
+
+// describedGitDir is gitDir for a state that the client described. The checkout
+// may have left it before anything needed its objects: a commit made while a
+// long run is going is enough. The client then packs that state from what it said
+// of it. The pack is of the whole checkout, because an earlier reconstruction may
+// be of a later state, whose commits are no part of this one.
+func (s *hostSchema) describedGitDir(ctx context.Context, host dagql.ObjectResult[*core.Host], args hostGitDirArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
+	}
+	inst, err = core.SelectHostGitDirAt(ctx, srv, args.Path, args.StateDigest)
+	if !errors.Is(err, engineutil.ErrGitCheckoutStateChanged) {
+		return inst, err
+	}
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	bk, err := query.Engine(ctx)
+	if err != nil {
+		return inst, fmt.Errorf("failed to get engine client: %w", err)
+	}
+	// The session holds the description. Asked again, the client would refuse to
+	// describe a state that the checkout has left.
+	earlier, err := core.SelectHostGitCheckoutAt(ctx, srv, args.Path, args.StateDigest)
+	if err != nil {
+		return inst, err
+	}
+	dir, err := reconstructHostGitDir(ctx, bk, args, nil, nil, earlier)
+	if err != nil {
 		return inst, err
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
@@ -1260,10 +1348,11 @@ func reconstructOnLastOrWhole(ctx context.Context, path string, base bkcache.Imm
 
 // reconstructHostGitDir packs the client checkout at args.Path, relative to
 // haves when there are any, and reconstructs its canonical .git directory,
-// on base for a relative pack.
-func reconstructHostGitDir(ctx context.Context, bk *engineutil.Client, args hostGitDirArgs, base bkcache.ImmutableRef, haves []string) (*core.Directory, error) {
+// on base for a relative pack. With earlier, a checkout that has left the state
+// of args is packed as it was (see engineutil.Client.PackGitCheckout).
+func reconstructHostGitDir(ctx context.Context, bk *engineutil.Client, args hostGitDirArgs, base bkcache.ImmutableRef, haves []string, earlier *gitsession.CheckoutMetadata) (*core.Directory, error) {
 	packCtx, packSpan := core.Tracer(ctx).Start(ctx, "pack host git checkout", telemetry.Internal())
-	pack, err := bk.PackGitCheckout(packCtx, args.Path, args.StateDigest, haves)
+	pack, err := bk.PackGitCheckout(packCtx, args.Path, args.StateDigest, haves, earlier)
 	if pack != nil {
 		packSpan.SetAttributes(attribute.Bool("dagger.git.checkout.pack.relative", pack.RelativeToHaves))
 	}

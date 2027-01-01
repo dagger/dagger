@@ -24,10 +24,15 @@ type liveDefaultLLMServer struct {
 	sessionContexts atomic.Int64
 	moduleLookups   atomic.Int64
 	serviceLookups  atomic.Int64
+	// onServices, if set, runs as the ListServices tool does, with its context.
+	onServices func(context.Context)
 }
 
-func (s *liveDefaultLLMServer) Services(context.Context) (*core.Services, error) {
+func (s *liveDefaultLLMServer) Services(ctx context.Context) (*core.Services, error) {
 	s.serviceLookups.Add(1)
+	if s.onServices != nil {
+		s.onServices(ctx)
+	}
 	return core.NewServices(), nil
 }
 
@@ -117,6 +122,63 @@ func TestLLMStepsRetainCredentialSource(t *testing.T) {
 					require.Positive(t, firstReads)
 				}
 				require.Equal(t, firstReads, reads, "subsequent turns must reuse the credential source")
+			}
+		})
+	}
+}
+
+// A conversation that went on is one value, whatever its tools read: each selection of it
+// is answered with the same, and neither asks the model again nor runs a tool again.
+func TestConversationGoesOnOnce(t *testing.T) {
+	for name, read := range map[string]func(context.Context){
+		"nothing":                              func(context.Context) {},
+		"what is another at each call":         dagql.MarkLiveRead,
+		"what is no other call's":              dagql.DeclineReuse,
+		"what the workspace's lock pins":       dagql.MarkWorkspaceLockRead,
+		"the host, and it stands for a second": func(ctx context.Context) { dagql.MarkHostRead(ctx); dagql.ExpireBy(ctx, 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config, env, requests := compactionProvider(t, func(n int, w http.ResponseWriter, _ *http.Request) {
+				toolID := ""
+				if n == 1 {
+					toolID = "call_1"
+				}
+				compactionReply(w, fmt.Sprintf("reply %d", n), toolID)
+			})
+			ctx, dag, srv := newLiveLLMMetadataTest(t, false, config, env)
+			dagql.Fields[*core.Query]{
+				dagql.Func("readsTheWorld", func(ctx context.Context, _ *core.Query, _ struct{}) (dagql.Int, error) {
+					read(ctx)
+					return 1, nil
+				}),
+			}.Install(dag)
+			srv.onServices = func(ctx context.Context) {
+				var out dagql.Int
+				require.NoError(t, dag.Select(ctx, dag.Root(), &out, dagql.Selector{Field: "readsTheWorld"}))
+			}
+
+			var base dagql.ObjectResult[*core.LLM]
+			require.NoError(t, dag.Select(ctx, dag.Root(), &base, compactionSeed()[0], autoCompactionSelector(false), promptSelector("list the services")))
+			after := 0
+			for _, tc := range []struct {
+				sels     []dagql.Selector
+				requests int
+			}{
+				{[]dagql.Selector{{Field: "step"}}, 1},
+				{[]dagql.Selector{{Field: "step"}, {Field: "loop"}}, 1},
+				{[]dagql.Selector{{Field: "step"}, {Field: "loop"}, {Field: "compact"}}, 1},
+			} {
+				after += tc.requests
+				var first, again dagql.ObjectResult[*core.LLM]
+				require.NoError(t, dag.Select(ctx, base, &first, tc.sels...))
+				require.NoError(t, dag.Select(ctx, base, &again, tc.sels...))
+				require.Len(t, requests(), after, "the model was asked once for each step")
+				require.EqualValues(t, 1, srv.serviceLookups.Load(), "the tool ran once")
+				want, err := first.RecipeDigest(ctx)
+				require.NoError(t, err)
+				got, err := again.RecipeDigest(ctx)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
 			}
 		})
 	}

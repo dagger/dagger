@@ -153,7 +153,8 @@ CREATE TABLE IF NOT EXISTS read_plan_slots (
 -- (read_term_inputs). They are not terms of the e-graph (terms): two with the
 -- same plan and classes are two answers to one question. return_json is how a
 -- call at another commit is given the target, empty when it is given the
--- target itself, and own_call whether the call made its target's entry.
+-- target itself, own_call whether the call made its target's entry, and
+-- expires_at_unix when the term stops answering calls (0: never).
 CREATE TABLE IF NOT EXISTS read_terms (
     id INTEGER PRIMARY KEY,
     target_result_id INTEGER NOT NULL,
@@ -162,6 +163,7 @@ CREATE TABLE IF NOT EXISTS read_terms (
     non_rev_count INTEGER NOT NULL,
     return_json BLOB NOT NULL DEFAULT X'',
     own_call INTEGER NOT NULL DEFAULT 0,
+    expires_at_unix INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(target_result_id) REFERENCES results(id) ON DELETE CASCADE,
     FOREIGN KEY(base_self_digest, plan_digest) REFERENCES read_plan_slots(base_self_digest, plan_digest) ON DELETE CASCADE
 ) STRICT;

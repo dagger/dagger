@@ -173,6 +173,10 @@ func (*currentTypeDefsTestServer) WithHostlessClient(context.Context, func(conte
 	panic("unexpected WithHostlessClient")
 }
 
+func (*currentTypeDefsTestServer) OpenReplayClient(context.Context, dagql.ObjectResult[*core.Module]) (func(context.Context) (context.Context, error), func() error, error) {
+	panic("unexpected OpenReplayClient")
+}
+
 func (s *currentTypeDefsTestServer) Auth(context.Context) (*auth.RegistryAuthProvider, error) {
 	return nil, nil
 }

@@ -47,6 +47,7 @@ type capturedRead struct {
 	plan            *ReadPlan
 	ret             *ReadReturn
 	nonRev, answers []capturedClass
+	expiresAtUnix   int64
 }
 
 // capturedClass is a class of a captured term: what its digests are made from.
@@ -165,16 +166,19 @@ func (c *Cache) captureReadTermLocked(term *ReadTerm, nowUnix int64) capturedRea
 		ret:     term.rebuild,
 		nonRev:  classes(term.inputEqIDs[:term.nonRev]),
 		answers: classes(term.inputEqIDs[term.nonRev:]),
+
+		expiresAtUnix: term.expiresAtUnix,
 	}
 }
 
-// captureOwnReadsLocked copies the terms of the calls that made the entry id.
+// captureOwnReadsLocked copies the terms of the calls that made the entry id, but
+// those that have expired.
 // Requires egraphMu, for reading or writing.
 func (c *Cache) captureOwnReadsLocked(id sharedResultID, nowUnix int64) []capturedRead {
 	var reads []capturedRead
 	for termID := range c.reads.termsByResult.All(id) {
 		term := c.reads.terms[termID]
-		if term == nil || !term.ownCall {
+		if term == nil || !term.ownCall || expiredAt(term.expiresAtUnix, nowUnix) {
 			continue
 		}
 		reads = append(reads, c.captureReadTermLocked(term, nowUnix))
@@ -223,7 +227,7 @@ func (c *Cache) transferredReads(reads []capturedRead, steps map[*ReadPlan]json.
 			}
 			return out
 		}
-		sent := TransferredRead{Base: read.base, Plan: read.plan.Digest, Steps: raw, NonRev: digests(read.nonRev), Answers: digests(read.answers)}
+		sent := TransferredRead{Base: read.base, Plan: read.plan.Digest, Steps: raw, NonRev: digests(read.nonRev), Answers: digests(read.answers), ExpiresAtUnix: read.expiresAtUnix}
 		if read.ret != nil {
 			ret, err := encodeReadReturn(read.ret)
 			if err != nil {
@@ -247,6 +251,7 @@ func sortTransferredReads(reads []TransferredRead) {
 			cmp.Compare(a.Plan, b.Plan),
 			slices.Compare(flatReadClasses(a.NonRev), flatReadClasses(b.NonRev)),
 			slices.Compare(flatReadClasses(a.Answers), flatReadClasses(b.Answers)),
+			cmp.Compare(a.ExpiresAtUnix, b.ExpiresAtUnix),
 		)
 	})
 }
@@ -258,6 +263,7 @@ type decodedRead struct {
 	plan            *ReadPlan
 	ret             ReadReturn
 	nonRev, answers [][]string
+	expiresAtUnix   int64
 }
 
 // decodeTransferredRead makes the plan and the return of a record again, as a
@@ -276,7 +282,7 @@ func (c *Cache) decodeTransferredRead(read TransferredRead, plans map[digest.Dig
 		}
 		plans[read.Plan] = plan
 	}
-	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers}
+	out := &decodedRead{base: read.Base, plan: plan, nonRev: read.NonRev, answers: read.Answers, expiresAtUnix: read.ExpiresAtUnix}
 	if len(read.Return) > 0 {
 		ret, err := decodeReadReturn(read.Return, plan)
 		if err != nil {
@@ -333,9 +339,14 @@ func (c *Cache) prepareMergedReads(bundle ValueBundle) (reads, returned map[uint
 
 // indexMergedReadLocked indexes a record a merge brought as a term of target,
 // the entry a call returned: of the calls that made it when own is set, as the
-// record of a value is. A record the cache refuses is left out, with a log.
-// Requires egraphMu for writing.
-func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult, read *decodedRead, own bool) {
+// record of a value is. It answers calls until it expires, or until the Unix time
+// until if that is before (0: never), and one that has expired at now is left out.
+// So is a record the cache refuses, with a log. Requires egraphMu for writing.
+func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult, read *decodedRead, own bool, until, now int64) {
+	expiresAtUnix := mergeSharedResultExpiryUnix(read.expiresAtUnix, until)
+	if expiredAt(expiresAtUnix, now) {
+		return
+	}
 	var pins []egraph.PinID
 	for _, digests := range slices.Concat(read.nonRev, read.answers) {
 		pins = append(pins, c.pinEqualDigestsLocked(ctx, digests))
@@ -349,6 +360,7 @@ func (c *Cache) indexMergedReadLocked(ctx context.Context, target *sharedResult,
 		AnswerEqIDs:      classes[len(read.nonRev):],
 		Return:           read.ret,
 		OwnCall:          own,
+		ExpiresAtUnix:    expiresAtUnix,
 	}, target, time.Now().UnixNano()); err != nil {
 		slog.Warn("a merged read record is left out: the cache refused it", "target", target.id, "plan", read.plan.Digest, "err", err)
 	}

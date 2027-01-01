@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/dagql/egraph"
@@ -197,13 +198,16 @@ func readRecipeArg(field string) ReadStepArg {
 	}}}
 }
 
-var readLockStep = ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+var (
+	readLockStep   = ReadStep{Kind: ReadStepWorkspaceLock, Frontier: true}
+	readLookupStep = ReadStep{Kind: ReadStepWorkspaceLock, Field: `["oci-sha",["docker.io/library/alpine:3"]]`, Frontier: true}
+)
 
 // Read records are back after a restart, as the calls they answer find them:
 // by the classes of their answers, under the number they were saved under,
-// with the plan they read by, the base's last use of it, and how a call at
-// another commit is given the target. The next save writes nothing, as the
-// database holds what the restore made.
+// with the plan they read by, the base's last use of it, how a call at
+// another commit is given the target, and until when they answer. The next save
+// writes nothing, as the database holds what the restore made.
 func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 	t.Parallel()
 	h := newReadPersistTest(t)
@@ -211,7 +215,9 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		readFileStep(ReadStepRef{Kind: ReadRefSlot}, "notes/a.md", readRecipeArg("recipe")),
 		readFileStep(ReadStepRef{Kind: ReadRefStep, Index: 0}, "notes/b.md"),
 	)
-	lock := h.plan(readLockStep)
+	lookupWithLock := readLookupStep
+	lookupWithLock.WithPrevious = true
+	lock := h.plan(readLockStep, lookupWithLock)
 	rebuild := ReadReturn{
 		Reusable: true,
 		Rebind:   true,
@@ -232,7 +238,8 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		rec.OwnCall, rec.Return = true, rebuild
 	})
 	foreignTerm := h.index("fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-c"}, foreign, 300)
-	lockTerm := h.index("fn-lock", lock, nil, []string{"lock-1"}, locked, 200)
+	until := time.Now().Add(time.Hour).Unix()
+	lockTerm := h.index("fn-lock", lock, nil, []string{"lock-1", "pin-1"}, locked, 200, func(rec *ReadRecord) { rec.ExpiresAtUnix = until })
 	// the base used the plan last at 300, whichever term it was
 	require.EqualValues(t, 300, ownTerm.slot.lastUsedAtUnixNano.Load())
 	require.Same(t, ownTerm.slot, foreignTerm.slot)
@@ -247,10 +254,11 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		nonRev, answers  []string
 		lastUsed         int64
 		ownCall, rebuilt bool
+		expires          int64
 	}{
-		{ownTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-b"}, 300, true, true},
-		{foreignTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-c"}, 300, false, false},
-		{lockTerm, "fn-lock", lock, nil, []string{"lock-1"}, 200, false, false},
+		{ownTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-b"}, 300, true, true, 0},
+		{foreignTerm, "fn-files", files, []string{"input-1"}, []string{"answer-a", "answer-c"}, 300, false, false, 0},
+		{lockTerm, "fn-lock", lock, nil, []string{"lock-1", "pin-1"}, 200, false, false, until},
 	} {
 		found := h.find(want.base, want.plan, want.nonRev, want.answers)
 		require.Len(t, found, 1, "the call that read %v is answered by its record", want.answers)
@@ -265,6 +273,7 @@ func TestReadRecordsAreBackAfterARestart(t *testing.T) {
 		require.Equal(t, string(wantSteps), string(gotSteps), "the plan has the steps it was saved with")
 		require.Equal(t, want.lastUsed, got.slot.lastUsedAtUnixNano.Load())
 		require.Equal(t, want.ownCall, got.ownCall)
+		require.Equal(t, want.expires, got.expiresAtUnix)
 		if want.rebuilt {
 			require.Equal(t, &rebuild, got.rebuild)
 		} else {

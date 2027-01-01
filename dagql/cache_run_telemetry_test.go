@@ -502,7 +502,7 @@ func TestCacheRunTelemetryIsNotFollowedByAWaiterThatTheRunLeftAlready(t *testing
 		followed bool
 	}{
 		{"excluded", func(_ *ongoingCall, fw *foreignWaiter) { fw.excludedBy = "borrowed" }, false},
-		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.persistDecline.reuseDeclined.Store(true) }, false},
+		{"reuse declined", func(oc *ongoingCall, _ *foreignWaiter) { oc.facts.apart.Store(true) }, false},
 		{"neither", func(*ongoingCall, *foreignWaiter) {}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -513,7 +513,7 @@ func TestCacheRunTelemetryIsNotFollowedByAWaiterThatTheRunLeftAlready(t *testing
 			_, rootCtx, root := newRecordingRoot("run-telemetry")
 			req := f.request("b")
 			ctx, span := f.ownCtx("b", rootCtx, "Query.foreign", req)
-			oc := &ongoingCall{runTelemetry: rt.BeginRun(ctx, RunSpans{Call: span.SpanContext()}), persistDecline: &persistDecline{}}
+			oc := &ongoingCall{runTelemetry: rt.BeginRun(ctx, RunSpans{Call: span.SpanContext()})}
 			fw := &foreignWaiter{}
 			tc.setup(oc, fw)
 

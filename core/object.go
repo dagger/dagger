@@ -1862,6 +1862,7 @@ func (obj *ModuleObject) installMainMethods(ctx context.Context, dag *dagql.Serv
 			Args:           dagql.NewInputSpecs(constructorArgs...),
 			DoNotCache:     "Pure routing; the inner module constructor has its own caching policy.",
 			NoTelemetry:    true,
+			ReadMetadata:   dagql.ReadMetadata{World: dagql.WorldNeutral},
 		}
 		dag.Root().ObjectType().Extend(
 			withSpec,
@@ -1916,6 +1917,7 @@ func (obj *ModuleObject) installMainMethods(ctx context.Context, dag *dagql.Serv
 		proxySpec.ModuleProvider = moduleProvider
 		proxySpec.DoNotCache = "Workspace main proxy is pure routing; the inner constructor and method calls cache on their own."
 		proxySpec.ReadMetadata.PlanHook = nil
+		proxySpec.ReadMetadata.World = dagql.WorldInherited
 		proxySpec.NoTelemetry = true
 
 		methodName := proxySpec.Name
@@ -2019,6 +2021,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 			// The generator is the receiver, the function and the arguments.
 			spec.FollowsFromInputs = true
 			spec.ReadMetadata.PlanHook = nil
+			spec.ReadMetadata.World = dagql.WorldNeutral
 			fields = append(fields, dagql.Field[*ModuleObject]{
 				Spec: &spec,
 				Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -2082,6 +2085,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 		// it is a call of its own.
 		projectionSpec.FollowsFromInputs = true
 		projectionSpec.ReadMetadata.PlanHook = nil
+		projectionSpec.ReadMetadata.World = dagql.WorldNeutral
 		fields = append(fields, dagql.Field[*ModuleObject]{
 			Spec: &projectionSpec,
 			Func: func(ctx context.Context, receiver dagql.ObjectResult[*ModuleObject], args map[string]dagql.Input, _ call.View) (dagql.AnyResult, error) {
@@ -2090,8 +2094,9 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				// cached across sessions. The check holds no workspace: equal
 				// calls share it, so it would hold the first planner's. A
 				// caller's label of it holds that caller's (see
-				// Check.__withAddress).
-				workspace, _ := WorkspaceFromContext(ctx)
+				// Check.__withAddress). What it is planned in decides how long
+				// it is kept, and not what it is.
+				workspace, _ := WorkspaceFromContext(dagql.WithoutReadState(ctx))
 				if workspace.Self() == nil || !workspace.Self().HasContentIdentity() || dagql.CurrentCall(ctx).SessionBound() {
 					dagql.DeclinePersistence(ctx)
 				}
@@ -2100,7 +2105,7 @@ func (obj *ModuleObject) functions(ctx context.Context, dag *dagql.Server) ([]da
 				// wrap it.
 				return dagql.NewObjectResultForCurrentCall(ctx, installed.orCurrent(ctx), &Check{
 					Assertion: dagql.NonNull(dagql.String(fun.Description)),
-					Receiver:  receiver, Function: fun.Name, Inputs: inputs, CacheTTL: field.Spec.TTL,
+					Receiver:  receiver, Function: fun.Name, Inputs: inputs,
 				})
 			},
 		})

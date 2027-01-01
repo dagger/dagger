@@ -6376,7 +6376,8 @@ func TestCacheLatePersistableJoinCommitsBeforeHandoffRelease(t *testing.T) {
 			// publication handoff before the test selects the final waiter.
 			c.callsMu.Lock()
 			oc := c.ongoingCalls[callConcKeys]
-			expectedExpiry := time.Now().Unix() + 3600
+			// sooner than the result itself expires, which nothing is kept past
+			expectedExpiry := time.Now().Unix() + 30
 			if oc != nil {
 				oc.isPersistable.Store(true)
 				oc.waiters += tc.lateWaiters

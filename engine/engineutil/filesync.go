@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -65,6 +66,7 @@ func (mc metadataCarrier) Keys() []string {
 }
 
 func (c *Client) diffcopy(ctx context.Context, opts engine.LocalImportOpts, msg any) error {
+	dagql.MarkHostRead(ctx)
 	ctx, cancel, err := c.withClientCloseCancel(ctx)
 	if err != nil {
 		return err
@@ -148,6 +150,7 @@ const findUpMethod = "/moby.filesync.v1.FileSync/FindUp"
 // caller. It returns start as an absolute path and, for each name found, the
 // absolute path of the nearest directory holding it.
 func (c *Client) FindUpCallerHostPaths(ctx context.Context, start string, names []string) (string, map[string]string, error) {
+	dagql.MarkHostRead(ctx)
 	ctx, cancel, err := c.withClientCloseCancel(ctx)
 	if err != nil {
 		return "", nil, err

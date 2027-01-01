@@ -106,6 +106,9 @@ func (l *Loader) externalSDKForModule(
 	sdk *core.SDKConfig,
 	parentSrc *core.ModuleSource,
 ) (core.SDK, error) {
+	if err := core.RefusePlanClient(ctx, "the module's SDK is a module"); err != nil {
+		return nil, err
+	}
 	bk, err := query.Engine(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get engine client for sdk %s: %w", sdk.Source, err)
@@ -225,6 +228,7 @@ func (l *Loader) loadBuiltinSDK(
 	sdk *core.SDKConfig,
 	filesDigest string,
 ) (*module, error) {
+	ctx = core.WithBuiltinSDK(ctx)
 	dag, err := root.Server.Server(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get dag for sdk %s: %w", sdk.Source, err)

@@ -103,9 +103,10 @@ func TestGitContentsCheckoutBaseRefusesCheckoutFromOlderEngine(t *testing.T) {
 	parent := gitCheckoutIdentityParent(t, env, ctx, cache, srv)
 	checkout := env.directory(t, ctx, cache, srv, "checkout-seed", "checkout-snapshot")
 	gitDir := attachStoredSnapshotTestValue(t, ctx, cache, srv, env.session, "git-dir-seed", storedSnapshotTestValue("Directory", "git-dir-snapshot", "/.git", false), true).(dagql.ObjectResult[*Directory])
-	dagql.Fields[*GitRef]{dagql.Func("__fullCheckout", func(context.Context, *GitRef, struct{}) (*Directory, error) {
-		return checkout.Self(), nil
-	}).WithInput(gitCheckoutTimesInputForTest).IsPersistable()}.Install(srv)
+	fullCheckout := func(context.Context, *GitRef, struct{}) (*Directory, error) { return checkout.Self(), nil }
+	for _, field := range []string{"__fullCheckout", "__taggedCheckout"} {
+		dagql.Fields[*GitRef]{dagql.Func(field, fullCheckout).WithInput(gitCheckoutTimesInputForTest).IsPersistable()}.Install(srv)
+	}
 	dagql.Fields[*Directory]{dagql.Func("directory", func(context.Context, *Directory, struct{ Path string }) (*Directory, error) {
 		return gitDir.Self(), nil
 	}).IsPersistable()}.Install(srv)
@@ -113,17 +114,19 @@ func TestGitContentsCheckoutBaseRefusesCheckoutFromOlderEngine(t *testing.T) {
 	older := context.WithValue(ctx, savedByOlderEngine{}, true)
 	for _, tc := range []struct {
 		name      string
+		field     string
 		ctx       context.Context
 		kind      string
 		worktree  string
 		supported bool
 	}{
-		{"current", ctx, "checkout", "/", true},
-		{"older", older, "checkout-without-object-id-times", "", false},
+		{"current", "__fullCheckout", ctx, "checkout", "/", true},
+		{"current with tags", "__taggedCheckout", ctx, "checkout", "/", true},
+		{"older", "__fullCheckout", older, "checkout-without-object-id-times", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var retained, retainedGit dagql.ObjectResult[*Directory]
-			require.NoError(t, srv.Select(tc.ctx, parent, &retained, dagql.Selector{Field: "__fullCheckout"}))
+			require.NoError(t, srv.Select(tc.ctx, parent, &retained, dagql.Selector{Field: tc.field}))
 			base, worktree, kind, err := gitContentsCheckoutBase(ctx, srv, retained)
 			require.NoError(t, err)
 			require.Equal(t, tc.kind, kind)

@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	"github.com/dagger/dagger/engine/wcprof"
 )
@@ -14,11 +15,11 @@ import (
 // others, would wait forever, so each join looks for the cycle it would close.
 //
 // A wait is made from a context: the node it belongs to is the one the context
-// runs the work of (CurrentWaitNode). A request that a module function's
-// runtime, or a process in an exec, makes through its nested client is a new
-// request that carries nothing of the context it was started from, so the
-// engine hands the node over beside the call's recipe (ContextWithWaitNode),
-// and the request's waits are recorded under it.
+// runs the work of (waitNodeOf). A request that a module function's runtime, or
+// a process in an exec, makes through its nested client is a new request that
+// carries nothing of the context it was started from, so the engine hands the
+// node over beside the call's recipe (RunContext), and the request's waits are
+// recorded under it.
 //
 // Every edge is guarded by callsMu, as the graph of runs always was.
 
@@ -44,16 +45,16 @@ type waitSet struct {
 }
 
 // waitEdge is the waits of one node on another. A wait that is a call of
-// another session joining a run (a foreign call join) is a breakable one: the
-// engine can release its waiter to run its call itself. Every other wait is
-// not.
+// another execution scope joining a run (a foreign call join) is a breakable
+// one: the engine can release its waiter to run its call itself. Every other
+// wait is not.
 type waitEdge struct {
 	// to is the node the edge goes to.
 	to waitNode
 	// local counts the waits that cannot be broken and that nothing releases: the
 	// call that started a run waiting on it, and the waits on lazy evaluations.
 	local int
-	// joins counts the waits of callers of the run's own session that joined it.
+	// joins counts the waits of callers of the run's own scope that joined it.
 	// They cannot be broken either, but the run releases them when it declines
 	// reuse of its result, and they count for nothing from then (held).
 	joins int
@@ -217,40 +218,14 @@ func waitPathLocked(from, to waitNode, usable func(*waitEdge) bool) ([]waitStep,
 	return nil, false
 }
 
-// WaitNode is the run of a call or the attempt of a lazy evaluation whose work
-// a context runs, for the cache's wait graph. The engine hands it from a call
-// to the requests of the nested client the call starts, which carry nothing of
-// its context otherwise. Its zero value is no node.
-type WaitNode struct {
-	node waitNode
-}
-
-// IsZero reports whether the value is no node.
-func (w WaitNode) IsZero() bool { return w.node == nil }
-
 type waitNodeContextKey struct{}
-
-// CurrentWaitNode returns the node whose work ctx runs, or the zero value for a
-// context that runs no cached work.
-func CurrentWaitNode(ctx context.Context) WaitNode {
-	node, _ := ctx.Value(waitNodeContextKey{}).(waitNode)
-	return WaitNode{node: node}
-}
-
-// ContextWithWaitNode returns ctx running the work of the node, as a context
-// that does not belong to the work itself, such as a nested client's request,
-// is made to. A zero node leaves ctx as it is.
-func ContextWithWaitNode(ctx context.Context, w WaitNode) context.Context {
-	if w.node == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, waitNodeContextKey{}, w.node)
-}
 
 func withWaitNode(ctx context.Context, node waitNode) context.Context {
 	return context.WithValue(ctx, waitNodeContextKey{}, node)
 }
 
+// waitNodeOf returns the node whose work ctx runs, or nil for a context that
+// runs no cached work.
 func waitNodeOf(ctx context.Context) waitNode {
 	node, _ := ctx.Value(waitNodeContextKey{}).(waitNode)
 	return node
@@ -283,11 +258,12 @@ func (c *Cache) removeWait(ctx context.Context, to waitNode, joined bool, fw *fo
 }
 
 // sharedReleaseCycle is the reason a foreign waiter is released to break a cycle
-// between runs of different sessions.
+// between runs of different scopes.
 const sharedReleaseCycle = "cycle"
 
 // checkJoinCycleLocked decides whether the work ctx runs under may join the run
-// target, which would make it wait on it. A join that closes no cycle goes on.
+// target with a call of the scope, which would make it wait on it. A join that
+// closes no cycle goes on.
 //
 //   - A foreign call join that would close one is refused whole, whatever else
 //     the cycle holds: the caller runs its call itself (errRunOwnCall) and waits
@@ -299,17 +275,20 @@ const sharedReleaseCycle = "cycle"
 //     on.
 //
 // callsMu must be held.
-func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, foreign bool) error {
+func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, scope executionScope) error {
 	waiter := waitNodeOf(ctx)
 	if waiter == nil || waiter.waitEnded() {
 		return nil
 	}
-	if foreign {
+	if scope != target.scope() {
 		if _, found := waitPathLocked(target, waiter, (*waitEdge).active); found {
-			c.sharedCycleRefusals.Add(1)
-			slog.InfoContext(ctx, "a call of another session would close a cycle by joining a run, so it runs itself",
+			if scope.session != target.producerSession {
+				c.sharedCycleRefusals.Add(1)
+			}
+			slog.InfoContext(ctx, "a call of another execution scope would close a cycle by joining a run, so it runs itself",
 				"key", target.callConcurrencyKeys.callKey,
 				"producerSession", target.producerSession,
+				"session", scope.session,
 			)
 			return errRunOwnCall
 		}
@@ -320,6 +299,52 @@ func (c *Cache) checkJoinCycleLocked(ctx context.Context, target *ongoingCall, f
 	}
 	c.breakCyclesLocked(target, waiter)
 	return nil
+}
+
+// sessionCall names a call of a session by its key, whichever scope and concurrency key
+// its runs have.
+type sessionCall struct {
+	session, callKey string
+}
+
+// beginWorkLocked and endWorkLocked keep oc among the runs of its call while its resolver
+// runs, for recursesLocked. A run that takes no more joins, as one that read what has
+// another answer for each call, is one of them all the same. callsMu must be held.
+func (c *Cache) beginWorkLocked(oc *ongoingCall) {
+	if c.workingCalls == nil {
+		c.workingCalls = make(map[sessionCall][]*ongoingCall)
+	}
+	call := sessionCall{session: oc.producerSession, callKey: oc.callConcurrencyKeys.callKey}
+	c.workingCalls[call] = append(c.workingCalls[call], oc)
+}
+
+func (c *Cache) endWorkLocked(oc *ongoingCall) {
+	oc.workEnded = true
+	call := sessionCall{session: oc.producerSession, callKey: oc.callConcurrencyKeys.callKey}
+	runs := slices.DeleteFunc(c.workingCalls[call], func(run *ongoingCall) bool { return run == oc })
+	if len(runs) == 0 {
+		delete(c.workingCalls, call)
+		return
+	}
+	c.workingCalls[call] = runs
+}
+
+// recursesLocked reports whether the call that the work under ctx makes is one that this
+// work is itself part of: whether a run of the call in the session waits for the work, by
+// waits that the engine can't end. Another run of the call would make the call again, and
+// so on, each time in another world, as a function does whose exec calls it: the process in
+// each exec is a client of its own. So the session fails such a call, as it does one made
+// in the run's own world. Several runs of the call can be there, each for a world of its
+// own, and any of them can be the one. callsMu must be held.
+func (c *Cache) recursesLocked(ctx context.Context, call sessionCall) bool {
+	waiter := waitNodeOf(ctx)
+	if waiter == nil || waiter.waitEnded() {
+		return false
+	}
+	return slices.ContainsFunc(c.workingCalls[call], func(run *ongoingCall) bool {
+		_, found := waitPathLocked(run, waiter, (*waitEdge).unbreakable)
+		return found
+	})
 }
 
 // checkLazyJoinCycleLocked is checkJoinCycleLocked for the wait of the work ctx

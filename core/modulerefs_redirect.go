@@ -74,14 +74,17 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 	}
 
 	lockInputs := []any{sourceURL}
-	if lock != nil {
-		if resolvedURL, ok := lock.GetLookup(
-			workspace.CoreLockNamespace,
-			workspace.LockOperationVanityURL,
-			lockInputs,
-		); ok {
-			return sourceURLWithVersion(resolvedURL, version), nil
+	note := func(resolvedURL string) {
+		if !lockOverridden && queryErr == nil {
+			NoteWorkspaceLookup(ctx, lock, workspace.LockOperationVanityURL, lockInputs, resolvedURL)
 		}
+	}
+	resolvedURL, pinned := lock.GetLookup(workspace.CoreLockNamespace, workspace.LockOperationVanityURL, lockInputs)
+	note(resolvedURL)
+	if pinned {
+		return sourceURLWithVersion(resolvedURL, version), nil
+	}
+	if lock != nil {
 		if !lockOverridden && queryErr == nil {
 			_, lockWritable, err := query.CurrentWorkspaceLock(ctx, true)
 			if err != nil {
@@ -133,7 +136,15 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 	if resolvedRef == sourceURL {
 		return refString, nil
 	}
+	note(resolvedRef)
 	if setLookup == nil {
+		return sourceURLWithVersion(resolvedRef, version), nil
+	}
+	if _, replaying := ActiveModuleCallFromContext(ctx); replaying {
+		// A read plan that is made again records nothing.
+		if err := RefuseUnpinnedReplay(ctx, workspace.LockOperationVanityURL); err != nil {
+			return "", err
+		}
 		return sourceURLWithVersion(resolvedRef, version), nil
 	}
 	// Store the destination before applying the caller's version. A version in

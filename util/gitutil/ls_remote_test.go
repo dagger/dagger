@@ -22,6 +22,35 @@ func TestRemoteLookupPeelsTagWithoutMutation(t *testing.T) {
 	require.Equal(t, "refs/tags/v1.0.0^{}", remote.Refs[1].Name)
 }
 
+func TestRemoteEncoding(t *testing.T) {
+	const sha = "1111111111111111111111111111111111111111"
+	for name, remote := range map[string]*Remote{
+		"empty":   {},
+		"no refs": {Refs: []*Ref{}, Symrefs: map[string]string{}},
+		"names": {
+			Refs:    []*Ref{{Name: "HEAD", SHA: sha}, {Name: "refs/tags/v1", SHA: sha}},
+			Symrefs: map[string]string{"HEAD": "refs/heads/main"},
+			Head:    &Ref{Name: "refs/tags/v1", SHA: sha},
+		},
+		"names that aren't UTF-8": {
+			Refs:    []*Ref{{Name: "refs/tags/v\xe9", SHA: sha}, {Name: "refs/tags/v\xea", SHA: sha}, {Name: "refs/tags/v\ufffd", SHA: sha}},
+			Symrefs: map[string]string{"HEAD": "refs/heads/\xe9", "refs/heads/\xea": "refs/heads/main", "refs/heads/a": "refs/heads/b"},
+			Head:    &Ref{Name: "refs/tags/v\xe9", SHA: sha},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := EncodeRemote(remote)
+			require.NoError(t, err)
+			decoded, err := DecodeRemote(data)
+			require.NoError(t, err)
+			require.Equal(t, remote, decoded)
+		})
+	}
+	data, err := EncodeRemote(nil)
+	require.NoError(t, err)
+	require.Equal(t, "null", string(data))
+}
+
 func TestRemoteLookupHEAD(t *testing.T) {
 	const sha = "1111111111111111111111111111111111111111"
 	for _, tc := range []struct {

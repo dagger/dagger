@@ -534,7 +534,10 @@ names a class.
    value was replaced in place comes last then, and after a restart those behind the
    first go by number
 2. the others equal to the key, by number
-3. the results that the extra digests find, by number
+3. the result that the calls with the key are bound to for a time, if they are
+   (`takeBindingLocked`, see `cachebasics.md`)
+4. the results that the extra digests find, by number, unless what the call was bound
+   to has expired (`lookupMatchForRequestLocked`). Nor does its term find it one then
 
 If the request is a simple pure key hit, on a result posted under the key:
 
@@ -755,7 +758,7 @@ the run it would have joined had ended. The collector sees each call
 the function makes directly, as it exits `GetOrInitCall`, whether the call was
 answered by the cache, joined a call that was running, or ran. It does not see
 the calls a cached call's own resolver makes: that call's result stands for
-them, as `CallScopes` treats them. A call that is not cached runs whenever
+them, as `StandForCalls` treats them. A call that is not cached runs whenever
 the function does, but from a context of its own, which a plan could not make
 its calls again from, so the calls its resolver makes are not steps: the
 collector only decides whether they leave the function a record
@@ -784,7 +787,9 @@ collector only decides whether they leave the function a record
   recipe of its own that holds no entry of the cache. A result made from the
   plan (`reached`), a recipe that names one or one that has a place, a recipe
   with a sensitive argument, and one with a call that is not a field's, cannot
-  be a plan's: a kept call that takes one pins the function. The collector
+  be a plan's: a kept call that takes one pins the function. An argument is
+  sensitive if its field says so, or if it is a URL that has a credential in it
+  (`urlHasCredential`), since a record is saved and sent to other engines. The collector
   decides this from the calls it saw, not from the frame of the entry a
   result has: when the cache answers a derivation, the entry it returns keeps
   the frame of the call that made it first, which names the results of that
@@ -828,9 +833,30 @@ collector only decides whether they leave the function a record
   class whatever they returned. So does an effect whose answers differ.
 - The steps are in the same order for the same reads, whatever order the calls
   returned in (`finish`): by depth, and by the digests of the steps within it.
-- Anything else the function does that a plan cannot make again pins the
-  function: it has no record, and caches as it does without a hook. The
-  reasons are listed at the top of the file.
+  A plan that is made again makes the steps of one depth at once
+  (`ReadStep.WithPrevious`), since the function made none of them that can read the
+  world again after another had returned (`recordedReadStep.asks`). What a step read when
+  the function ran doesn't say that: a call of another function can be answered by a plan
+  that asks a remote though the last did not, and a checkout can have a remote that the
+  last did not have. A step that changes what the client is served is made by itself.
+- Anything else the function does with its commit that a plan cannot make again pins the
+  function: it has no record that answers a call at another commit. The reasons are
+  listed at the top of the file.
+- The call's own key says what its commit is. So a function that is pinned and that read
+  its world still has a record, which answers the same call alone in a later session
+  (`ReadCollector.narrowed`). It is kept by what the cache looks the call up by
+  (`sameCallKey`), and its plan has only what the key doesn't fix: the steps that read the
+  world, those that read through what one of them returned uncompared
+  (`recordedReadStep.handsOn`), and those that say what the workspace's lock pins, for the
+  function itself or for one that it calls (`recordedReadStep.ofLock`). A read of the world
+  that no step makes again leaves no record of either kind, and nor does something that no
+  plan makes again and that took what a step handed on, or read the lock in a function that
+  it called.
+
+  An example: `engineDev` lists the modules of the workspace that it is given, which no
+  plan does again, and loads one of them, `github.com/dagger/go-sdk@<commit>`. At another
+  commit of the workspace it runs. In another session at the same commit, the plan loads
+  that module again, and the function is answered.
 - The collector keeps results and digests while the function runs. The class
   of each answer is taken in the hold of the cache that indexes the record
   (`finishReadRecord`), as no class number may be kept across a hold.
@@ -843,25 +869,109 @@ collector only decides whether they leave the function a record
   so a later call that the result answers has read the same, and the calls
   made inside that resolver tell it, as marks, that they ran module
   functions. What a resolver read is its call's even when the call fails
-  (`callReads.resolver`, which the run sets from `ongoingCall.resolverMarks`,
+  (`callReads.resolver`, which the run sets from its own `runFacts.marks`,
   so the call that ran the resolver and every call that joined it have it).
   The resolver of any other cached call sets none: its key must hold what it
   read.
-- The workspace lock a call looked something up in (a container's tag, a Git
-  ref, a vanity URL) is what a plan checks by a step of its own, and no pin
-  (`MarkWorkspaceLockRead`). The commit decides the lock of a Git workspace,
-  so the function keeps the one step that reads it (`ReadStepWorkspaceLock`)
-  however many lookups it made, with the identity of the lock as its answer:
-  the hook tells it as the commit gives it (`ReadPlanCall.WorkspaceLockIdentity`),
-  from the workspace's sparse tree for a Git workspace. Two commits that give
-  the same lock answer the same, so a function that read it is answered at
-  another commit with the same lock and runs at one whose lock differs, even
-  where the lookups it made would return the same. A lock that is a file of a
-  client's disk marks the read as uncheckable, and so does a lock the hook
-  cannot tell apart; a hook that gives no way to tell it pins like a read of the
-  commit. The mark is kept on the result of a call keyed to its session as the
-  pin is, so a function that finds a lookup that the session already made has
-  read the lock too. A declaration of a field (`readsCovered`) covers none of it.
+- What a call looks up that the lock of the client's workspace can pin (a container's
+  tag, a Git ref, a vanity URL) is what a plan checks by a step of its own, and no pin
+  (`dagql/cache_lock_lookups.go`). The function keeps one step for each lookup
+  (`ReadStepWorkspaceLock`), which names it, and the answer is what the lookup returned
+  (`MarkWorkspaceLookup`). A function is answered under another lock too, then, where
+  each of its lookups finds what it did, whatever else the lock pins.
+- A lookup that the lock doesn't pin is made, and the lock pins what it returns if it is
+  a file that the client has. So a function that made one has two records of one plan:
+
+  | The lock of a later call | `from("alpine")`, which the lock pinned to A | `from("alpine")`, which looked up A |
+  |---|---|---|
+  | pins A | answered | answered |
+  | pins B | runs | runs |
+  | pins nothing for it | runs, and looks it up | answered |
+
+  The last row is why it has two: a function that is cached doesn't look a tag up again to
+  see whether it moved. Whether the lock pinned a lookup is taken from the lock as the
+  session read it (`workspace.Lock.PinnedWhenRead`), so a function that finds the pin that
+  another one of its session added has the two records as well.
+
+  A function that made two of them has two records too: where the lock pins all that they
+  returned, and where it pins none of it. It runs where the lock pins one of the two,
+  though it would return the same, since a record for each part of what a function looked up
+  would double their number with each lookup.
+- A lock that can't be had, as one that a newer Dagger wrote or that has a conflict, says
+  nothing of a lookup. What a function does then answers only its session, and only the
+  clients that are at the same workspace, and it has no record (`MarkWorkspaceLockRead` and
+  `MarkUnverifiableRead`, in `Server.CurrentWorkspaceLock`).
+- A call that takes the whole lock, as one whose key has the digest of it does, gives the
+  function one step that names no lookup (`MarkWorkspaceLockRead`). Its answer is the
+  identity of the lock as the session read it, as the hook tells it
+  (`ReadPlanCall.WorkspaceLockIdentity`): from the workspace's sparse tree for a Git
+  workspace, and by the digest of what it pins for one on a client's disk. A function whose
+  module's entrypoint declares a runtime has it, and runs where the lock differs at all. So
+  has one that makes a cached call which isn't a step and which called a module's function
+  that read the lock: what that function looked up is with its own record, and its caller is
+  told only that it read the lock (`callReads.readOfCommit`).
+- A lock the hook cannot tell apart marks the read as uncheckable;
+  a hook that gives no way to tell it pins like a read of the commit. What a call keyed to
+  its session read of the lock is kept with the session (`sessionReads`), so a function
+  that finds a lookup that the session already made has made it too. It isn't kept on the
+  call's result, which a session with another lock can be answered with. A
+  declaration of a field (`readsCovered`) covers none of it, but a step that a plan makes
+  again covers its own. A lookup is also a read of the
+  world (`readLock`), so the call's key answers for the session only
+  ([A result that its call's key does not name](cachebasics.md#a-result-that-its-calls-key-does-not-name)):
+  a call whose workspace has another lock asks the records.
+- What a call reads of the world outside its key
+  ([What a run reads of its world](cachebasics.md#what-a-run-reads-of-its-world))
+  pins the function (`world_read`), unless a plan makes the call again as a step with all
+  it reads (`readState.unplanned`): a call of a module function, one of a field that is
+  declared to be `Repeatable`, to have `PlannedReads` or to be a `ClientEffect`, one of a
+  field that is declared to read what the owner of its receiver has (`ReadsOwner`) and
+  that takes what the commit changes, or a handle to the commit that read only which
+  workspace its client is at. Another step, as a derivation, is answered by the
+  cache where the call was made already, whatever has changed that it read. What a call's planning and
+  the resolver of a call that is not cached read is kept with the call's marks until
+  it ends (`worldNotes.call`), since only then is it known whether it is a step. A
+  function with a TTL is not pinned: its author said how long its result stands. Its plan
+  has no step for such a read either, unless another step takes what the call returned.
+- A field says that a plan may make its call again to compare what it read of the
+  world (`ReadMetadata.Repeatable`): it only reads, and runs no command and no
+  function, but for those of an SDK built into the engine, which loading a module's
+  source calls. A call of one that the function makes itself, and that read the world, is
+  a step with an answer, whatever it takes. Which fields say so is a list that is
+  looked at one by one (`TestCoreFieldsThatAPlanMayCallAgain`), and no consequence of
+  another declaration: a command can be declared to follow from its inputs, and still
+  isn't run to check a plan. Such a step comes after each one with an answer that had
+  returned when its call was made (`orderLocked`), whether that one read the world or
+  only what the call was given, since the first can be why the function made the second:
+  one that looks up a remote for some commits only has no lookup made for another. So does
+  a step that serves a module (`ClientEffect`), whatever it read, since a plan loads the
+  module to compare it. The steps whose calls hadn't returned when it was made come after it:
+  a call of what it served takes no result of its.
+- A field whose hook reads all that its call reads of the world, and names the result by
+  it with a manifest digest, says that a plan may plan its call again
+  (`ReadMetadata.PlannedReads`). The tree of a Git ref does: its hook lists the remote's
+  tags where the tree has them. A call of one that the function makes itself is a step
+  with an answer, as that of a `Repeatable` field is, though making the tree is no read
+  that checking a plan may do. The step finds the result of the digest, or is answered by
+  the digest alone ([Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
+- A field that reads what the owner of its receiver has, as the file of a workspace on a
+  client's disk, says so (`ReadMetadata.ReadsOwner`). Its call is a step though it is
+  keyed to its session, and a plan makes it again as the client that calls the function:
+  the owner is asked for what it reads, whoever asks, so the caller lends nothing. The
+  answer is what was read. A workspace on a client's disk is a slot of the call then, as
+  the commit is that a Git workspace is of. A plan keeps such a step even where nothing
+  was read through its result, as it does a call of a module function
+  (`recordedReadStep.canFail`): one workspace is in a Git repository and another isn't,
+  and a function can have looked only at whether the call returned.
+- A step compares the whole of what its field returned, unless the field says what a
+  function that has the result knows of it (`ReadMetadata.ReadAnswer`). A ref of a
+  checkout on a client's disk is identified by all of the checkout's files, since what is
+  read through it can be any of them, and a function that looked it up knows its name and
+  commit. The result still carries what the commit changes, so each read through it is a
+  step of its own.
+- A function that reads no commit, as one of a module on the client's disk that is
+  called on it, is answered at every commit by its own key. It has a record only if it
+  read the world (`ReadPlanCall.OnlyWorld`).
 - A module function keyed to its session, and one whose result is bound to its
   session, leave no record. Neither does one that computed over a mixed run
   (`runs.md`), nor one whose call took the entry of another run in place of its own
@@ -888,6 +998,10 @@ collector only decides whether they leave the function a record
     answer, and its result carries nothing of the commit.
   - `CallIdentity`: the field says what the call's own key fixes
     (`Query.currentFunctionCall`). A call of it is no step.
+  - `Repeatable`: the call is a step with an answer. Made again for another commit, it
+    reads that commit, and its answer is made of what it read there. Loading a module
+    whose SDK is built into the engine is such a call (`Query.moduleSource`): it calls
+    functions of the SDK's module, as the function's own load of it did.
 - A field that hands a handle through (`HandleIdentity`: `<Type>.id`, and
   loading a result from its ID) is no step either, and what it takes does not
   pin the function, but its reads from outside its inputs are not covered. An
@@ -988,8 +1102,8 @@ The graph lock is taken for that brief look, and never while a step runs.
 - The steps are made under the module's context (`ReadPlanCall.Context`) but
   not under the call's own scopes: the call has declined to persist, limited
   its expiry and borrowed session resources for nothing the steps do, so the
-  steps carry none of its `persistDecline`, `expiryLimit` or `borrowedResults`,
-  and no collector. A step that reads the commit from outside its inputs, as
+  steps carry neither its `runFacts` nor its `borrowedResults`, and no
+  collector. A step that reads the commit from outside its inputs, as
   the plan did not (`MarkAmbientRevision`, or a hook or resolver that sets
   `readMarkAmbientRevision`), fails the plan. A module function's step is no
   such read, whatever its hook does at planning time to the function above it
@@ -1007,10 +1121,38 @@ The graph lock is taken for that brief look, and never while a step runs.
   not share their work. Across sessions it is not shareable (`shareable` in
   `getOrInitCallInner`): it joins no run of another session, and no other
   session joins its run.
-- The step that reads the workspace lock has no call to make: the plan asks the
-  hook which lock the commit gives, and the answer is compared as any other. A
-  step that reads the lock when it is made again is no read the plan did not
-  compare where the plan has that step, and fails the plan where it has none.
+- A step whose field a plan may call again (`ReadMetadata.Repeatable`) runs whatever
+  it takes, or its result is found as that of any call is. Unless it only derives a
+  handle to the commit, which reads nothing, it is made by a client of
+  the replay's own (`ReadPlanCall.Client`, `Server.OpenReplayClient`), which is opened
+  at the first such step and is that of all the plans of the call. The client is what
+  the function's own would be, a child of the caller that serves the module, but it has
+  no host, and its request carries nothing of the caller's context: the caller can lend
+  a plan neither its credentials nor a way to look things up. The step may do no more
+  than read, either. A Git ref that the workspace's lock doesn't pin is looked up, and no
+  pin is recorded for it: only a function that runs pins what it looked up. An image's tag
+  that would be pinned, or a remote that is reached through a service, fails the plan
+  (`core.RefuseReplay`), and the function runs and does it. The calls that wait for such a
+  step make it themselves.
+- What a plan looked up without recording a pin must not answer a call that has to record
+  it. A step that the replay's own client makes has keys that no other client's calls have.
+  A step that is made as the client that calls the function has that client's, so there a
+  lookup that would record a pin fails the plan (`core.RefuseUnpinnedReplay`).
+  `Query.serveModule` is made as that client, and gives all that it loads the keys of
+  a scope of its own (`dagql.WithPlanCacheScope`), so it can look up what no lock pins. The
+  files that it reads of a host keep the keys that they have for the function.
+  The hook of a field that has `PlannedReads` is run by that client too, whether or not the
+  plan compares the step. Its resolver is run only where the hook gave the call no manifest
+  digest, as for a remote's tree without `.git`, whose call names its commit. The plan
+  compares the directory that it returns, which nothing is checked out for.
+  When a step fails, no other plan of the call is made again: the answers before it are
+  why the function would make that call next, and it would fail there too. So is none
+  once the plans have made 256 of these steps.
+- A step that reads the workspace lock has no call to make: the plan asks the
+  hook what the lock pins for the lookup (`ReadPlanCall.WorkspaceLockPin`), or which lock it
+  is, and the answer is compared as any other. A lookup that another
+  step makes when it is made again is no read the plan did not
+  compare where the plan has the step for it, and fails the plan where it has none.
 - Each step is asked for with `Selector.ReadVerifyManifest`, which has an effect
   only on a step whose call names its result by a manifest digest (see
   [Naming A Read By The Files It Selects](#naming-a-read-by-the-files-it-selects)).
@@ -1023,18 +1165,27 @@ The graph lock is taken for that brief look, and never while a step runs.
   where the cache holds no class for the digest, the files differ from every
   read it knows, and the plan is not made again. Such a step has no result,
   which nothing needs, except to name it as a place of what the function
-  returned: `replayReadRef` refuses that, and a record that does is not served.
+  returned: `planReplay.ref` refuses that, and a record that does is not served.
   A call reports how many steps a digest answered this way as
   `ReadStepsByManifest`, summed over the plans it checked.
 - A literal in a step is the result of the cache that its recipe is, found as a
-  lookup of that call finds it (`resultIDForCall`, a read of the graph). Nothing
-  makes a recipe again: a literal the cache does not hold fails the plan, which is
-  dropped.
-- A term answers the call when its target can be given to the call: it has
-  not expired, no part of it is lost and it awaits no files of its run
+  lookup of that call finds it (`resultIDForCall`, a read of the graph). A literal that
+  the cache does not hold is made again if each call of its recipe is of a field that a
+  plan may call again, as a Git repository is made from its URL
+  (`planReplay.literalResult`). Any other fails the plan, which is dropped.
+- A term answers the call when neither it nor its target has expired and the
+  target can be given to the call: no part of it is lost and it awaits no files of its run
   (`servableLocked`), the call's session has the resources it requires, and its
-  value can be given. The terms of a plan are tried newest first, and a target
-  that cannot be given leaves the next. An object, and a value made of results
+  value can be given. The term of an earlier run of the same call is tried first
+  (`ReadTerm.madeFor`), then the newest, and a target
+  that cannot be given leaves the next. An object that holds what the plan has a place
+  for, as the commit it was called at or the workspace that was bound, is made again with
+  what is in those places now (`ReadPlanHook.Rebind`), for the same call too: its key
+  doesn't name the bound workspace. The hook returns the target itself where the cache
+  holds each place's result as interchangeable with the one the target has. Any other
+  value that the same call returned, as in an earlier
+  session, is the target itself, as it would be by the call's key (`isOfCall`). Of
+  another call's, an object, and a value made of results
   (a list of objects, a nullable object), is the target itself, as a hit on it
   is. A scalar or a list of scalars is a copy, published under the call's own
   frame, so that the call keeps nothing of the commit it was recorded at. The
@@ -1049,7 +1200,8 @@ The graph lock is taken for that brief look, and never while a step runs.
   it requires the session resources its target does
   (`RequireSessionResourcesOf`) and is not persisted if its target was not
   (`DeclinePersistence`). The call's session owns the target before the lock is
-  let go, as it does for a hit, and the call has the target's expiry.
+  let go, as it does for a hit, and the call stands as long as the first of the
+  record and the target does.
 - The call that was answered is indexed as a record of its own, by the plan
   it matched and the answers it got, so a call at a third commit finds it as
   well. It is a hit: `HitCache()` is true, and a call with cache evidence
@@ -1065,6 +1217,9 @@ The graph lock is taken for that brief look, and never while a step runs.
   call that waited for a run that executed stays joined and reports the record
   that run made (`CallReads`). What the work cost (the plans and steps made
   again) is reported by the call that did it only (`noteReadOutcome`).
+- A call says that a later one can be answered with its entry (`ReuseRecorded`) only if the
+  cache kept a record, which the entry carries or the call reports. The bound on the
+  base's plans can leave none (`record_not_kept`).
 
 Everything that goes wrong (a hook that cannot prepare, a step that fails, a
 target that cannot be loaded) fails nothing: the call runs.
@@ -1081,14 +1236,25 @@ ones).
 - An entry carries the records of the calls that made it
   (`TransferredValue.Reads`), so a cache that merges the entry indexes them
   with it.
-- A call that returned an entry another call made has a record of its own, which
-  the entry does not carry. The call's span reports it as
-  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): the record as JSON,
+- A call that returned an entry another call made has records of its own, which
+  the entry does not carry. The call's span reports them as
+  `dagger.io/cache.call.reads` (`dagql/cache_call_reads.go`): a JSON list,
   compressed with zstd and base64 encoded, at most `maxCallReadsBytes` (16 KiB)
-  compressed. A larger record is left out, and the span says how large it was
-  (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the record
-  with the call it keeps, and sends it with the call
-  (`TransferredCall.Reads`). A call whose record is its entry's own reports none.
+  compressed. The last records of a larger list are left out, and the span says how large
+  it was (`dagger.io/cache.read_omitted_bytes`). The remote cache keeps the records
+  with the entry that the call returned, and sends them with it
+  (`TransferredValue.ReturnedReads`). A call whose record is its entry's own reports none.
+- A call that is answered with another call's entry for a time reports what binds it to
+  the entry (`dagql/cache_call_bindings.go`) in the same attribute, before the records of
+  what it read: it answers the call whatever changed that the function read. An engine that
+  merges the entry answers the call with it until the same time.
+- The call of a tainted session reports none, whichever session made the record.
+- A call whose key doesn't say all that its result was made of reports
+  `dagger.io/cache.reuse_declined`, so the remote cache keeps nothing of the
+  call by its key. If a later call can be answered with the entry by its
+  record, the span also reports `dagger.io/cache.reuse_recorded`
+  (`CacheDecision.ReuseRecorded`). The remote cache then keeps the record that
+  the span has, and still nothing of the request.
 - Bundle version 16 (`ValueBundleVersion`) is the first that carries these.
   An engine merges only its own version.
 

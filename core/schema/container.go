@@ -101,7 +101,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("from", s.from).FollowsFromInputs().
 			IsPersistable().
-			WithInput(fromSessionScopeInput).
+			WithInput(fromSessionScopeInput).World(dagql.WorldNeutral).
 			Doc(`Download a container image, and apply it to the container state. All previous state will be lost.`).
 			Args(
 				dagql.Arg("address").Doc(
@@ -290,7 +290,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("withVolatileVariable", s.withVolatileVariable).
 			View(AfterVersion("v0.21.4")).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral).
 			Doc(`Set a new non-secret environment variable for future execs without invalidating exec cache when only its value changes.`,
 				`This is an expert-only escape hatch. If a volatile value affects observable exec results, stale cached results may be reused.`).
 			Args(
@@ -801,7 +801,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("publish", s.publish).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			DoNotCache("side effect on an external system (OCI registry)").
 			Doc(`Package the container state as an OCI image, and publish it to a registry`,
 				`Returns the fully qualified address of the published image, with digest`).
@@ -851,7 +851,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Doc(`The platform this container executes and publishes as.`),
 
 		dagql.NodeFunc("export", s.export).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			View(AllVersion).
 			DoNotCache("Writes to the local host.").
 			Doc(`Writes the container as an OCI tarball to the destination file path on the host.`,
@@ -888,12 +888,12 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-beta.22")),
 			),
 		dagql.NodeFunc("export", s.exportLegacy).
-			WithInput(dagql.PerCallInput).
+			WithInput(dagql.PerCallInput).World(dagql.WorldNeutral).
 			View(BeforeVersion("v0.12.0")).
 			Extend(),
 
 		dagql.NodeFunc("exportImage", s.exportImage).
-			DoNotCache("Writes to the local host.").
+			DoNotCache("Writes to the local host.").World(dagql.WorldNeutral).
 			Doc("Exports the container as an image to the host's container image store.").
 			Args(
 				dagql.Arg("name").Doc("Name of image to export to in the host's store"),
@@ -958,7 +958,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("withRegistryAuth", s.withRegistryAuth).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral).
 			Doc(`Attach credentials for future publishing to a registry. Use in combination with publish`).
 			Args(
 				dagql.Arg("address").Doc(`The image address that needs authentication. Same format as "docker push". Example: "registry.dagger.io/dagger:latest"`),
@@ -967,7 +967,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("withoutRegistryAuth", s.withoutRegistryAuth).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldNeutral).
 			Doc(`Retrieves this container without the registry authentication of a given address.`).
 			Args(
 				dagql.Arg("address").Doc(`Registry's address to remove the authentication from.`,
@@ -1129,7 +1129,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 
 		dagql.NodeFunc("terminal", s.terminal).
 			View(AfterVersion("v0.12.0")).
-			DoNotCache("Only creates a temporary container for the user to interact with and then returns original parent.").Reevaluate().
+			DoNotCache("Only creates a temporary container for the user to interact with and then returns original parent.").World(dagql.WorldNeutral).Reevaluate().
 			Doc(`Opens an interactive terminal for this container using its configured default terminal command if not overridden by args (or sh as a fallback default).`).
 			Args(
 				dagql.Arg("cmd").Doc(`If set, override the container's default terminal command and invoke these command arguments instead.`),
@@ -1602,11 +1602,15 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			[]any{refName.String()},
 			latestOptions...,
 		)
-		latestResolution := resolveLookupFromLoadedLock(
+		latestResolution, err := resolveLookupFromLoadedLock(
+			ctx,
 			lookupLock,
 			workspace.LockOperationOCILatest,
 			latestInputs,
 		)
+		if err != nil {
+			return inst, err
+		}
 
 		var selectedTag string
 		if latestResolution.Pin != "" {
@@ -1643,15 +1647,8 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			if err != nil {
 				return inst, fmt.Errorf("select latest image tag for %q: %w", refName.String(), err)
 			}
-			if latestResolution.ShouldWrite && lookupLock != nil {
-				if err := lookupLock.SetLookup(
-					workspace.CoreLockNamespace,
-					workspace.LockOperationOCILatest,
-					latestInputs,
-					selectedTag,
-				); err != nil {
-					return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationOCILatest, err)
-				}
+			if err := recordResolvedLookup(ctx, lookupLock, latestResolution, workspace.LockOperationOCILatest, latestInputs, selectedTag); err != nil {
+				return inst, err
 			}
 		}
 		refName, err = reference.WithTag(refName, selectedTag)
@@ -1664,11 +1661,15 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 		[]any{refName.String()},
 		registryLockOptions()...,
 	)
-	shaResolution := resolveLookupFromLoadedLock(
+	shaResolution, err := resolveLookupFromLoadedLock(
+		ctx,
 		lookupLock,
 		workspace.LockOperationOCISHA,
 		shaInputs,
 	)
+	if err != nil {
+		return inst, err
+	}
 	if shaResolution.Pin != "" {
 		pin := shaResolution.Pin
 		resolvedDigest, err := digest.Parse(pin)
@@ -1704,15 +1705,8 @@ func (s *containerSchema) from(ctx context.Context, parent dagql.ObjectResult[*c
 			return inst, fmt.Errorf("failed to set digest on image %s: %w", refName.String(), err)
 		}
 
-		if shaResolution.ShouldWrite && lookupLock != nil {
-			if err := lookupLock.SetLookup(
-				workspace.CoreLockNamespace,
-				workspace.LockOperationOCISHA,
-				shaInputs,
-				resolvedDigest.String(),
-			); err != nil {
-				return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationOCISHA, err)
-			}
+		if err := recordResolvedLookup(ctx, lookupLock, shaResolution, workspace.LockOperationOCISHA, shaInputs, resolvedDigest.String()); err != nil {
+			return inst, err
 		}
 	}
 

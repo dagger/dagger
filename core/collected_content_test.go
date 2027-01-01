@@ -147,7 +147,7 @@ func TestAnObjectHeldTwiceIsCollectedAsTwoEqualOnesAre(t *testing.T) {
 	ws, later := r.workspaceOfSource(&WorkspaceSourceGitRef{}), r.workspaceOfSource(&WorkspaceSourceGitRef{})
 	onHost := r.workspaceOfSource(NewWorkspaceSourceClientLocal("/src"))
 	depObj := r.published(dep)
-	wsID, depID, laterID := resultID(t, ws), resultID(t, depObj), resultID(t, later)
+	wsID, hostID, depID, laterID := resultID(t, ws), resultID(t, onHost), resultID(t, depObj), resultID(t, later)
 	for name, tc := range map[string]struct {
 		fields      map[string]any
 		places      []uint64
@@ -155,7 +155,7 @@ func TestAnObjectHeldTwiceIsCollectedAsTwoEqualOnesAre(t *testing.T) {
 	}{
 		"nothing":                     {map[string]any{"name": "a"}, []uint64{laterID}, false},
 		"a workspace":                 {map[string]any{"ws": ws}, []uint64{wsID, laterID}, false},
-		"a client's workspace":        {map[string]any{"ws": onHost}, []uint64{laterID}, true},
+		"a client's workspace":        {map[string]any{"ws": onHost}, []uint64{hostID, laterID}, false},
 		"an object of another module": {map[string]any{"dep": depObj}, []uint64{depID, laterID}, true},
 		"both":                        {map[string]any{"a": depObj, "b": ws}, []uint64{depID, wsID, laterID}, true},
 		"an object that holds both": {

@@ -142,31 +142,13 @@ type ExecutionMetadata struct {
 	// the same reason as ProfArgs above: the file never enters a cache key.
 	FunctionErrorFile bool `json:"-"`
 
-	// CallerRecipe is the recipe digest of the cached call the exec runs
-	// under (dagql.CallerRecipe), captured in core as the exec is set up. A
-	// process in the exec makes its calls through the exec's nested client
-	// under it, as a resolver makes its calls under its own call, unless the
-	// exec is a function runtime's, whose client names the function call.
-	// json:"-" for the same reason as ProfArgs: it is set at run time and
-	// handed over in process, and must never perturb a cache key.
-	CallerRecipe digest.Digest `json:"-"`
-
-	// ReadScope is what the part reads made under the exec's call count as
-	// (dagql.CurrentReadScope), captured and handed over like CallerRecipe:
-	// the process's requests count as reads made under that call.
-	ReadScope dagql.ReadScope `json:"-"`
-	// ReadCollector collects what the function whose own code runs in the exec
-	// reads of the commit it runs at (dagql.CurrentReadCollector): the calls
-	// the process makes through its nested client are that function's direct
-	// calls. It is captured and handed over like ReadScope, and is nil for an
-	// exec that is not a function's module process.
-	ReadCollector *dagql.ReadCollector `json:"-"`
-
-	// WaitNode is the run, or the lazy evaluation, whose work runs the exec
-	// (dagql.CurrentWaitNode), captured in core as the exec runs and handed over
-	// like CallerRecipe: the waits of the process's requests are the waits of
-	// that work, in the cache's wait graph.
-	WaitNode dagql.WaitNode `json:"-"`
+	// RunContext is what a process in the exec makes its calls under, through
+	// the exec's nested client: the cached call the exec was set up under, and
+	// the work that runs the exec. The client of a function runtime's exec
+	// names the function call instead. json:"-" for the same reason as
+	// ProfArgs: it is set at run time and handed over in process, and must
+	// never perturb a cache key.
+	RunContext dagql.RunContext `json:"-"`
 
 	// ServiceAliases groups binding aliases by the address the running
 	// service registered. These names contain session and module domains
@@ -1244,20 +1226,11 @@ type nopCloser struct {
 func (nopCloser) Close() error { return nil }
 
 // ContextForRequests returns ctx carrying what the requests of a process in the
-// exec are made under: the exec's call as their caller, what their part reads
-// count as, the collector of what they read, and the work that runs the exec.
-// Metadata that has none of them leaves ctx as it is.
+// exec are made under (RunContext). Metadata that has none of it leaves ctx as
+// it is.
 func (md *ExecutionMetadata) ContextForRequests(ctx context.Context) context.Context {
 	if md == nil {
 		return ctx
 	}
-	if md.CallerRecipe != "" {
-		ctx = dagql.ContextWithCallerRecipe(ctx, md.CallerRecipe)
-	}
-	ctx = dagql.ContextWithReadScope(ctx, md.ReadScope)
-	if rc := md.ReadCollector; rc != nil {
-		// The function's own code runs in the exec's process.
-		ctx = dagql.ContextWithReadCollector(ctx, rc)
-	}
-	return dagql.ContextWithWaitNode(ctx, md.WaitNode)
+	return dagql.ContextWithRunContext(ctx, md.RunContext)
 }

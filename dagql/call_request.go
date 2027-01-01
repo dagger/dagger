@@ -48,6 +48,13 @@ type CallRequest struct {
 	// (callReads).
 	readMarks *readMarks
 
+	// worldReads is what the call reads of the world outside its caller's key, as
+	// its field says (FieldSpec.worldReads): the run that makes the call notes it.
+	worldReads worldReads
+	// ownWork is whether the call reads back what the run that makes it did itself
+	// (Field.ReadsOwnWork).
+	ownWork bool
+
 	// ListItem marks a read of item Nth of the receiver, a cache-backed list
 	// whose value holds the item inline: the item's row takes its own copy of
 	// it (listItemRowValue), and nothing asks other engines for it.
@@ -131,6 +138,8 @@ func (req *CallRequest) Clone() *CallRequest {
 		ReadMetadata:              req.ReadMetadata,
 		ReadVerifyNoExec:          req.ReadVerifyNoExec,
 		readMarks:                 req.readMarks,
+		worldReads:                req.worldReads,
+		ownWork:                   req.ownWork,
 		ListItem:                  req.ListItem,
 		DeduplicateTelemetry:      req.DeduplicateTelemetry,
 		PassthroughTelemetry:      req.PassthroughTelemetry,

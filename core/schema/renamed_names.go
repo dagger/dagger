@@ -70,6 +70,7 @@ func accessorField[T dagql.Typed, R dagql.Typed](name string, get func(T) R, doc
 	case dagql.String, dagql.Int, dagql.Float, dagql.Boolean:
 		field.Spec.DoNotCache = "Scalar getters only read their receiver"
 		field.Spec.DeduplicateTelemetry = true
+		field.Spec.ReadMetadata.World = dagql.WorldNeutral
 	}
 	return field
 }

@@ -1,12 +1,13 @@
 package dagql
 
-// Why a call of a module function left no record of what it read, as a fixed
-// code that a span reports (CacheDecision.ReadUnrecorded). The detail of each
-// stays in the engine's log: a code names the rule that ended the function's
-// chance of a record, and no value of the call.
+// Why a call of a module function left no record of what it read that answers a call at
+// another commit, as a fixed code that a span reports (CacheDecision.ReadUnrecorded). The
+// detail of each stays in the engine's log: a code names the rule that ended the function's
+// chance of one, and no value of the call.
 const (
 	// ReadUnrecordedHookDeclined: the field's hook said the call can leave no
-	// record (ReadPlanHook.Prepare returned nothing).
+	// record (ReadPlanHook.Prepare returned nothing), or has no use for one, as
+	// it read no commit and nothing of the world (ReadPlanCall.OnlyWorld).
 	ReadUnrecordedHookDeclined = "hook_declined"
 	// ReadUnrecordedHookFailed: the hook failed, and the call ran without a
 	// collector.
@@ -95,17 +96,23 @@ const (
 	// with such a result: not by the call's own recipe, and not by a record of
 	// what the function read, whose value can come from it.
 	ReadUnrecordedReuseDeclined = "reuse_declined"
+	// ReadUnrecordedWorldRead: the function read something outside the engine, or
+	// the workspace it was given, that no call of its plan reads again.
+	ReadUnrecordedWorldRead = "world_read"
 	// ReadUnrecordedPlanUnmakeable: what the function read cannot be made a
 	// plan.
 	ReadUnrecordedPlanUnmakeable = "plan_unmakeable"
 	// ReadUnrecordedRecordRefused: the cache refused the record.
 	ReadUnrecordedRecordRefused = "record_refused"
+	// ReadUnrecordedNotKept: the cache kept no record, as the function's result has left
+	// it, or the plans that it keeps of the function are others.
+	ReadUnrecordedNotKept = "record_not_kept"
 	// ReadUnrecordedAdopted: another run of the call landed first, so the
 	// function's value was discarded for that run's.
 	ReadUnrecordedAdopted = "adopted_entry"
 )
 
-// readUnrecorded is why a call of a module function left no record: a fixed
+// readUnrecorded is why a call of a module function left no such record: a fixed
 // code, the call of the function that ended its chance of a record when a
 // call it made did (Type.field), and, for a function whose collector ended it,
 // the detail that goes to the log. The zero value is a function that has one.
@@ -113,6 +120,9 @@ type readUnrecorded struct {
 	code   string
 	call   string
 	detail string
+	// sameCall is whether the function has a record all the same, which answers no call but
+	// the same one (ReadCollector.narrowed).
+	sameCall bool
 }
 
 // readCallName is the call of a request as the type of its receiver and its

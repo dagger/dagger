@@ -15,6 +15,7 @@ import (
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,20 +51,13 @@ func newGitRevisionFixture(t *testing.T, remote *gitutil.Remote, walked string, 
 	f.schema = s
 	dagql.Fields[*core.GitRepository]{
 		dagql.NodeFunc("__resolvedRef", s.resolvedRef).View(AllVersion).IsPersistable(),
-		dagql.NodeFunc("ref", s.revision).View(AllVersion),
+		dagql.NodeFunc("ref", s.revision).View(AllVersion).
+			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).Repeatable(),
 	}.Install(srv)
 	u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
 	require.NoError(t, err)
 	if remote != nil {
-		clientMetadata, err := engine.ClientMetadataFromContext(ctx)
-		require.NoError(t, err)
-		_, err = cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID,
-			hashutil.HashStrings(clientMetadata.SessionID, u.Remote()).String(),
-			func(context.Context) (any, error) {
-				payload, err := json.Marshal(remote)
-				return string(payload), err
-			})
-		require.NoError(t, err)
+		cacheGitRemoteListing(t, ctx, cache, u, remote)
 	}
 	f.repo = &core.GitRepository{
 		Backend: &core.RemoteGitRepository{URL: u},
@@ -71,6 +65,101 @@ func newGitRevisionFixture(t *testing.T, remote *gitutil.Remote, walked string, 
 	}
 	f.parent = resolverAttach(t, ctx, srv, cache, "repository", f.repo)
 	return f
+}
+
+// remoteReadHook is the plan hook of a function that takes nothing.
+type remoteReadHook struct{}
+
+func (remoteReadHook) Prepare(context.Context, *dagql.CallRequest) (*dagql.ReadPlanCall, error) {
+	return &dagql.ReadPlanCall{BaseSelfDigest: digest.FromString("reads a remote")}, nil
+}
+
+func (remoteReadHook) Returned(context.Context, dagql.AnyResult, func(dagql.AnyResult) bool, func(dagql.AnyResult) (dagql.ReadStepRef, bool)) (dagql.ReadReturn, error) {
+	return dagql.ReadReturn{Reusable: true}, nil
+}
+
+func (remoteReadHook) Rebind(context.Context, *dagql.ReadPlanCall, dagql.ReadReturn, dagql.AnyResult, func(dagql.ReadStepRef) (dagql.AnyResult, error)) (dagql.AnyResult, error) {
+	return nil, errors.New("nothing to rebind")
+}
+
+// A function that asks a remote where its ref is leaves a plan that asks again, unless the
+// URL that it made the repository from has a credential in it, which no plan may keep.
+func TestAPlanKeepsNoCredentialOfAGitRemote(t *testing.T) {
+	for name, tc := range map[string]struct{ url, unrecorded string }{
+		"no user":           {url: "https://unreachable.invalid/repository.git"},
+		"a user of HTTPS":   {url: "https://token@unreachable.invalid/repository.git", unrecorded: dagql.ReadUnrecordedUnrecipeableInput},
+		"a user of SSH":     {url: "ssh://git@unreachable.invalid/repository.git"},
+		"a password of SSH": {url: "ssh://git:secret@unreachable.invalid/repository.git", unrecorded: dagql.ReadUnrecordedUnrecipeableInput},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGitRevisionFixture(t, nil, "", errors.New("must not walk"))
+			f.srv.InstallObject(dagql.NewClass[*core.RemoteGitMirror](f.srv))
+			dagql.Fields[*core.Query]{
+				dagql.NodeFunc("__gitRepository", f.schema.gitRepository).FollowsFromInputs().Repeatable().View(AllVersion),
+				dagql.Func("_remoteGitMirror", func(_ context.Context, _ *core.Query, args remoteGitMirrorArgs) (*core.RemoteGitMirror, error) {
+					return core.NewRemoteGitMirror(args.RemoteURL), nil
+				}).FollowsFromInputs().View(AllVersion),
+			}.Install(f.srv)
+			repository := func(ctx context.Context) (repo dagql.ObjectResult[*core.GitRepository], err error) {
+				err = f.srv.Select(ctx, f.srv.Root(), &repo, dagql.Selector{
+					Field: "__gitRepository",
+					View:  f.srv.View,
+					Args:  []dagql.NamedInput{{Name: "url", Value: dagql.NewString(tc.url)}},
+				})
+				return repo, err
+			}
+			// one that is there when the function asks for it
+			repo, err := repository(f.ctx)
+			require.NoError(t, err)
+			lock := workspace.NewLock()
+			inputs, err := gitLockInputs(repo.Self(), "main")
+			require.NoError(t, err)
+			require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationGitSHA, inputs, strings.Repeat("a", 40)))
+
+			evidence := &dagql.CacheDecision{}
+			field := dagql.NodeFuncWithDynamicInputs("readsRemote", func(ctx context.Context, _ dagql.ObjectResult[*core.GitRepository], _ struct{}) (dagql.String, error) {
+				repo, err := repository(ctx)
+				if err != nil {
+					return "", err
+				}
+				var ref dagql.ObjectResult[*core.GitRef]
+				if err := f.srv.Select(withWorkspaceLookupLockOverride(ctx, lock), repo, &ref, dagql.Selector{
+					Field: "ref",
+					View:  f.srv.View,
+					Args:  []dagql.NamedInput{{Name: "name", Value: dagql.String("main")}},
+				}); err != nil {
+					return "", err
+				}
+				return dagql.String(ref.Self().Ref.SHA), nil
+			}, func(_ context.Context, _ dagql.ObjectResult[*core.GitRepository], _ struct{}, req *dagql.CallRequest) error {
+				req.CacheEvidence, req.CacheReported = evidence, true
+				return nil
+			}).View(AllVersion)
+			field.Spec.ReadMetadata.PlanHook = remoteReadHook{}
+			dagql.Fields[*core.GitRepository]{field}.Install(f.srv)
+
+			var sha dagql.String
+			require.NoError(t, f.srv.Select(f.ctx, f.parent, &sha, dagql.Selector{Field: "readsRemote", View: f.srv.View}))
+			require.Equal(t, strings.Repeat("a", 40), sha.String())
+			require.Equal(t, dagql.CacheOutcomeExecuted, evidence.Outcome)
+			require.Equal(t, tc.unrecorded, evidence.ReadUnrecorded, evidence.ReadUnrecordedCall)
+		})
+	}
+}
+
+// cacheGitRemoteListing has the remote at u list what listing says, for ctx's
+// session.
+func cacheGitRemoteListing(t *testing.T, ctx context.Context, cache *dagql.Cache, u *gitutil.GitURL, listing *gitutil.Remote) {
+	t.Helper()
+	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
+	require.NoError(t, err)
+	_, err = cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID,
+		hashutil.HashStrings(clientMetadata.SessionID, u.Remote()).String(),
+		func(context.Context) (any, error) {
+			payload, err := json.Marshal(listing)
+			return string(payload), err
+		})
+	require.NoError(t, err)
 }
 
 func (f *gitRevisionFixture) ref(ctx context.Context, name string, extra ...dagql.NamedInput) (dagql.ObjectResult[*core.GitRef], error) {
@@ -340,5 +429,74 @@ func TestGitRefShortSHARecordsFullSHA(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, full, ref.Self().Ref.SHA)
 		require.Zero(t, calls, "a prefix pinned to its commit is not expanded")
+	})
+}
+
+// A plan that is made again looks a ref up as the function that made it did, but it
+// does nothing else that the function would. It records no pin in the workspace's lock. It
+// starts no service that the remote is reached through: it fails there, and the function
+// runs.
+func TestAReadPlanOnlyReadsAGitRemote(t *testing.T) {
+	head := strings.Repeat("c", 40)
+	remote := &gitutil.Remote{Refs: []*gitutil.Ref{{Name: "refs/heads/main", SHA: head}}}
+	replay := func(ctx context.Context) context.Context {
+		return core.WithActiveModuleCall(ctx, core.NewActiveModuleCall(dagql.ObjectResult[*core.Module]{}, nil))
+	}
+
+	t.Run("a ref that the lock does not pin", func(t *testing.T) {
+		f := newGitRevisionFixture(t, remote, "", nil)
+		lock := workspace.NewLock()
+		// one client, with one scope for what it looks up
+		ctx := withWorkspaceLookupLockOverride(f.ctx, lock)
+
+		_, err := f.ref(replay(ctx), "main")
+		require.ErrorContains(t, err, "would record a pin", "the client's own lookup would find it")
+		require.Empty(t, lock.Entries())
+
+		ref, err := f.ref(dagql.WithPlanCacheScope(replay(ctx), true), "main")
+		require.NoError(t, err)
+		require.Equal(t, head, ref.Self().Ref.SHA, "the plan compares what the remote has")
+		require.Empty(t, lock.Entries())
+
+		ref, err = f.ref(ctx, "main")
+		require.NoError(t, err)
+		require.Equal(t, head, ref.Self().Ref.SHA)
+		require.Equal(t, []string{"main"}, gitLockNames(t, lock), "the client's own lookup is made, and pins it")
+
+		ref, err = f.ref(replay(withWorkspaceLookupLockOverride(f.ctx, lock)), "main")
+		require.NoError(t, err)
+		require.Equal(t, head, ref.Self().Ref.SHA, "what the lock pins is read there")
+	})
+
+	t.Run("a ref of a workspace with no lock", func(t *testing.T) {
+		f := newGitRevisionFixture(t, remote, "", nil)
+		ref, err := f.ref(replay(f.ctx), "main")
+		require.NoError(t, err)
+		require.Equal(t, head, ref.Self().Ref.SHA)
+	})
+
+	t.Run("a remote that is reached through a service", func(t *testing.T) {
+		f := newGitRevisionFixture(t, remote, "", nil)
+		f.repo.Backend.(*core.RemoteGitRepository).Services = core.ServiceBindings{{Hostname: "git"}}
+		_, err := f.ref(replay(f.ctx), "main")
+		require.ErrorContains(t, err, "through a service")
+	})
+
+	// A repository that was committed to has the release tags of the remote that it was
+	// derived from, though it is stored here.
+	t.Run("a stored repository whose remote is reached through a service", func(t *testing.T) {
+		f := newGitRevisionFixture(t, remote, "", nil)
+		f.repo.Backend.(*core.RemoteGitRepository).Services = core.ServiceBindings{{Hostname: "git"}}
+		commit := &core.GitCommit{
+			Repo: resolverAttach(t, f.ctx, f.srv, f.cache, "stored", &core.GitRepository{
+				Backend: &core.LocalGitRepository{Upstream: f.parent},
+			}),
+			Ref:     &gitutil.Ref{SHA: head},
+			Backend: &core.LocalGitRef{},
+		}
+		for _, ancestor := range []bool{false, true} {
+			_, err := selectGitReleaseTag(replay(f.ctx), commit, false, ancestor)
+			require.ErrorContains(t, err, "through a service")
+		}
 	})
 }

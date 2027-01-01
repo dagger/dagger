@@ -245,6 +245,39 @@ func TestModuleFunctionLoadRuntimeSpan(t *testing.T) {
 	}
 }
 
+// A function runs in what its module's SDK built, so it has read what the build did of the
+// world outside of the module.
+func TestAFunctionReadsWhatTheBuildOfItsRuntimeDid(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		building func(ctx context.Context)
+		runs     int
+	}{
+		"nothing":             {building: func(context.Context) {}, runs: 1},
+		"what a remote is at": {building: dagql.MarkExternalRead, runs: 2},
+		"what it says nothing of": {building: func(ctx context.Context) {
+			dagql.MarkExternalRead(dagql.WithoutWorldReads(ctx))
+		}, runs: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newModuleOwnershipTest(t)
+			installing := f.session("installing")
+			f.install(installing, f.dag, f.module(installing, "example", moduleOwnershipModuleOpts{}))
+			f.runtime.building = tc.building
+			for _, session := range []string{"first", "second"} {
+				var out string
+				require.NoError(t, f.dag.Select(f.session(session), f.dag.Root(), &out,
+					dagql.Selector{Field: "example"},
+					dagql.Selector{Field: "check", Args: []dagql.NamedInput{{Name: "label", Value: dagql.String("ok")}}},
+				))
+				require.Equal(t, "ok", out)
+			}
+			require.Len(t, f.runtime.executed(), tc.runs)
+		})
+	}
+}
+
 type unkeyedReceiverScope struct{}
 
 func (unkeyedReceiverScope) Apply(_ context.Context, _ *dagql.Server, value dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {

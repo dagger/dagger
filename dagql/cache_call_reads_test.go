@@ -34,7 +34,7 @@ func callReadsTestRecord(t *testing.T, answer string) (string, TransferredRead) 
 	h := newReadTransferTest(t)
 	term := h.index(false, answer)
 	report := callReadsTestReport(h, term)
-	payload, omitted := h.a.encodeCallReads(report)
+	payload, omitted := h.a.encodeCallReads([]*callReadReport{&report})
 	require.Zero(t, omitted)
 	sent := h.a.transferredReads([]capturedRead{report.read}, map[*ReadPlan]json.RawMessage{})
 	require.Len(t, sent, 1)
@@ -80,14 +80,13 @@ func TestACallThatReturnedAnotherCallsEntryReportsWhatItRead(t *testing.T) {
 	require.Equal(t, resultID(other), resultID(res))
 	require.NotEmpty(t, foreign.CallReads)
 	require.Zero(t, foreign.CallReadsOmittedBytes)
-	read, err := protocol.DecodeCallReads(foreign.CallReads)
-	require.NoError(t, err)
+	read := onlyCallRead(t, foreign.CallReads)
 	plan := h.onlyPlan(hook)
 	require.Equal(t, hook.base, read.Base)
 	require.Equal(t, plan.Digest, read.Plan)
 	require.Len(t, read.Answers, 1)
 	require.Contains(t, read.Answers[0], h.answer(7), "the answer is found by its digest")
-	_, err = h.c.decodeTransferredRead(read, map[digest.Digest]*ReadPlan{})
+	_, err := h.c.decodeTransferredRead(read, map[digest.Digest]*ReadPlan{})
 	require.NoError(t, err, "a merge makes the record again")
 
 	h.c.egraphMu.RLock()
@@ -96,7 +95,8 @@ func TestACallThatReturnedAnotherCallsEntryReportsWhatItRead(t *testing.T) {
 }
 
 // A record too large to report is left out, and the span says how large it was:
-// a span is exported whole, and the call's classes can be many.
+// a span is exported whole, and the call's classes can be many. What binds a call to the
+// entry for a time is reported beside its record, and without it.
 func TestARecordTooLargeToReportIsLeftOutAndSaysHowLarge(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
@@ -128,24 +128,49 @@ func TestARecordTooLargeToReportIsLeftOutAndSaysHowLarge(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	read := func(n int) *CacheDecision {
-		_, decided := h.functionDecided(hook, fmt.Sprint("fn-", n), func(ctx context.Context) AnyResult {
+	read := func(n int, ttl int64) (*CacheDecision, []TransferredRead) {
+		req := h.request(fmt.Sprint("fn-", n, "-", ttl), nil)
+		req.ReadMetadata.PlanHook, req.TTL, req.CacheEvidence = hook, ttl, NewCacheDecision()
+		_, err := h.callWith(h.ctx, req, func(ctx context.Context) (AnyResult, error) {
 			for i := range n {
 				classed(ctx, i)
 			}
-			return other
+			return other, nil
 		})
-		return decided
+		require.NoError(t, err)
+		if req.CacheEvidence.CallReads == "" {
+			return req.CacheEvidence, nil
+		}
+		require.LessOrEqual(t, base64.StdEncoding.DecodedLen(len(req.CacheEvidence.CallReads)), maxCallReadsBytes)
+		reads, err := protocol.DecodeCallReads(req.CacheEvidence.CallReads)
+		require.NoError(t, err)
+		return req.CacheEvidence, reads
 	}
 
-	few := read(3)
-	require.NotEmpty(t, few.CallReads)
+	few, reads := read(3, 0)
+	require.Len(t, reads, 1)
 	require.Zero(t, few.CallReadsOmittedBytes)
-	require.LessOrEqual(t, base64.StdEncoding.DecodedLen(len(few.CallReads)), maxCallReadsBytes)
+	require.True(t, few.ReuseRecorded)
+	plan := reads[0].Plan
 
-	many := read(100)
-	require.Empty(t, many.CallReads)
+	many, reads := read(100, 0)
+	require.Empty(t, reads)
 	require.Greater(t, many.CallReadsOmittedBytes, maxCallReadsBytes)
+	require.False(t, many.ReuseRecorded, "nothing says how a later call finds the entry")
+
+	few, reads = read(3, 3600)
+	require.Len(t, reads, 2)
+	require.Equal(t, bindingPlan().Digest, reads[0].Plan)
+	require.Equal(t, plan, reads[1].Plan)
+	require.NotZero(t, reads[0].ExpiresAtUnix)
+	require.Zero(t, few.CallReadsOmittedBytes)
+	require.True(t, few.ReuseRecorded)
+
+	many, reads = read(100, 3600)
+	require.Len(t, reads, 1)
+	require.Equal(t, bindingPlan().Digest, reads[0].Plan)
+	require.Greater(t, many.CallReadsOmittedBytes, maxCallReadsBytes)
+	require.True(t, many.ReuseRecorded)
 }
 
 // A call answered by the record of the call that made the entry reports none:
@@ -184,8 +209,7 @@ func TestACallAnsweredByARecordReportsItWhenItReturnedAnotherCallsEntry(t *testi
 	require.NoError(t, err)
 	require.Equal(t, CacheOutcomeExecuted, w.evidence.Outcome)
 	require.NotEmpty(t, w.evidence.CallReads, "the call that ran reports its record")
-	ran, err := protocol.DecodeCallReads(w.evidence.CallReads)
-	require.NoError(t, err)
+	ran := onlyCallRead(t, w.evidence.CallReads)
 
 	w.evidence = NewCacheDecision()
 	served, err := w.call(2, "fnForeign", "t")
@@ -194,9 +218,7 @@ func TestACallAnsweredByARecordReportsItWhenItReturnedAnotherCallsEntry(t *testi
 	require.Equal(t, CacheHitRouteReadRecord, w.evidence.HitRoute)
 	require.Equal(t, resultID(made), resultID(served), "the entry the function returned at commit 1")
 	require.NotEmpty(t, w.evidence.CallReads, "the call that was answered reports it too")
-	answered, err := protocol.DecodeCallReads(w.evidence.CallReads)
-	require.NoError(t, err)
-	require.Equal(t, ran, answered)
+	require.Equal(t, ran, onlyCallRead(t, w.evidence.CallReads))
 }
 
 // A call whose request is the recipe of the entry it returned reports none: it
@@ -208,14 +230,14 @@ func TestACallOfTheRecipeOfItsEntryReportsNone(t *testing.T) {
 	term := h.index(false, "a")
 	report := callReadsTestReport(h, term)
 
-	payload, omitted := h.a.encodeCallReads(report)
+	payload, omitted := h.a.encodeCallReads([]*callReadReport{&report})
 	require.NotEmpty(t, payload, "a call of another recipe reports")
 	require.Zero(t, omitted)
 
 	recipe, err := report.entry.deriveRecipeDigest(h.a)
 	require.NoError(t, err)
 	report.request = recipe
-	payload, omitted = h.a.encodeCallReads(report)
+	payload, omitted = h.a.encodeCallReads([]*callReadReport{&report})
 	require.Empty(t, payload)
 	require.Zero(t, omitted)
 }
@@ -232,11 +254,11 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 		rec.Plan = none
 		rec.AnswerEqIDs = nil
 	})
-	payload, omitted := h.a.encodeCallReads(callReadsTestReport(h, term))
+	report := callReadsTestReport(h, term)
+	payload, omitted := h.a.encodeCallReads([]*callReadReport{&report})
 	require.NotEmpty(t, payload, "a plan of no steps is reported")
 	require.Zero(t, omitted)
-	read, err := protocol.DecodeCallReads(payload)
-	require.NoError(t, err)
+	read := onlyCallRead(t, payload)
 	require.JSONEq(t, "[]", string(read.Steps), "no steps is an empty list, and not null")
 
 	test := newCallRecordTest(t)
@@ -255,10 +277,10 @@ func TestACallThatReadNothingReportsAPlanOfNoSteps(t *testing.T) {
 	require.Empty(t, engine.readIndexErrorsLocked())
 }
 
-// A record can reach an engine without the call that read it. The engine's entry takes
-// the row's expiry all the same, as it does with the call, or the record would answer
-// past it.
-func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
+// A record can reach an engine without the call that read it. It answers no longer than
+// the row that brings it is good, and the engine's entry, which other calls return too,
+// is as good as it was.
+func TestAReturnedReadSentWithoutItsCallExpiresWithItsRow(t *testing.T) {
 	t.Parallel()
 	for name, held := range map[string]bool{"on a held row": true, "with the record again": false} {
 		t.Run(name, func(t *testing.T) {
@@ -271,12 +293,7 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, reply.Imported(), 1)
 			entry := entryForTest(b, reply.Imported()[0].ResultID)
-			expiry := func() int64 {
-				b.egraphMu.RLock()
-				defer b.egraphMu.RUnlock()
-				return entry.expiresAtUnix
-			}
-			require.Zero(t, expiry())
+			require.Zero(t, entry.expiresAtUnix)
 
 			// A call returns it, with an expiry and what it read.
 			expires := time.Now().Add(time.Hour).Unix()
@@ -295,7 +312,22 @@ func TestAReturnedReadSentWithoutItsCallBringsItsExpiry(t *testing.T) {
 			reply, err = b.MergeValues(ctx, cloudCacheID, later)
 			require.NoError(t, err)
 			require.Empty(t, reply.Stale)
-			require.Equal(t, expires, expiry())
+			b.egraphMu.RLock()
+			defer b.egraphMu.RUnlock()
+			require.Zero(t, entry.expiresAtUnix)
+			require.Len(t, b.reads.terms, 1)
+			for _, term := range b.reads.terms {
+				require.Equal(t, expires, term.expiresAtUnix)
+			}
 		})
 	}
+}
+
+// onlyCallRead is the one record that payload has, as a call's span reports it.
+func onlyCallRead(t *testing.T, payload string) TransferredRead {
+	t.Helper()
+	reads, err := protocol.DecodeCallReads(payload)
+	require.NoError(t, err)
+	require.Len(t, reads, 1)
+	return reads[0]
 }

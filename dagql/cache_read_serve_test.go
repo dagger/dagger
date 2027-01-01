@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,6 +80,8 @@ type serveWorld struct {
 	// asks is how many times the call that declines reuse of its result, made
 	// by the field asksPlain, ran.
 	asks atomic.Int32
+	// branch is where the branch is that the field branch reads.
+	branch atomic.Int32
 
 	// locks is the workspace lock each commit holds, and pinsAt what that lock
 	// pins for the names a function looks up.
@@ -103,6 +106,11 @@ type serveWorld struct {
 	// readHook, when set, is given each read that runs and the value it read,
 	// and returns the value it returns.
 	readHook func(path string, value int) int
+}
+
+// replay is the replay of the plans of a call.
+func (w *serveWorld) replay(call *ReadPlanCall) *planReplay {
+	return &planReplay{c: w.c, sessionID: "test-session", call: call}
 }
 
 // readGate holds the first n calls that reach it until all n are in, as calls
@@ -258,6 +266,12 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 	h.w.mu.Unlock()
 	var slots []AnyResult
 	inputs := []ReadPlanInput{{Digest: digest.FromString(tag)}}
+	for _, arg := range req.Args {
+		// an argument that the planning of the call filled in
+		if arg.Name == "image" && arg.Value != nil {
+			inputs = append(inputs, ReadPlanInput{Digest: digest.FromString(fmt.Sprint("image:", arg.Value.IntValue))})
+		}
+	}
 	switch {
 	case slot != nil:
 		slots = []AnyResult{slot}
@@ -277,6 +291,7 @@ func (h *serveHook) Prepare(ctx context.Context, req *CallRequest) (*ReadPlanCal
 		NonRevInputs:          inputs,
 		Server:                func(context.Context) (*Server, error) { return h.w.srv, nil },
 		WorkspaceLockIdentity: h.w.lockIdentity,
+		WorkspaceLockPin:      h.w.lockPin,
 	}
 	commit := -1
 	if slot != nil {
@@ -516,7 +531,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		return NewInt(w.pinsAt[commit][args.Tag]), nil
-	}).WithInput(PerSessionInput)
+	}).WithInput(PerSessionInput).World(WorldInherited)
 
 	pinnedFn := func(name string) Field[*cacheTestObject] {
 		return module(name, NodeFunc(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], args tagged) (Int, error) {
@@ -573,7 +588,11 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 	}).Install(w.srv)
 	// Every run of these gives another answer, so neither follows from its
 	// inputs.
-	Fields[cacheTestQuery]{asksPlain, viaSession}.Install(w.srv)
+	// branch reads where a branch is, which the test moves, once a session.
+	branch := NodeFunc("branch", func(context.Context, ObjectResult[cacheTestQuery], tagged) (Int, error) {
+		return NewInt(int(w.branch.Load())), nil
+	}).WithInput(PerSessionInput).World(WorldExternal)
+	Fields[cacheTestQuery]{asksPlain, viaSession, branch}.Install(w.srv)
 
 	sub := NodeFunc("sub", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ pathed) (Result[*cacheTestObject], error) {
 		w.hold("sub")
@@ -1042,6 +1061,7 @@ func newServeWorld(t *testing.T) *serveWorld { //nolint:gocyclo // a fixture tha
 		// that does, and returns what it was answered
 		module("overAsksPlain", overAsks("overAsksPlain", "asksPlain")),
 		module("overViaSession", overAsks("overViaSession", "viaSession")),
+		module("overBranch", overAsks("overBranch", "branch")),
 		// a function that declines to persist what it returns, which is the entry
 		// of another call, and expires nothing: a function that read a secret
 		// through its owner's host and returned a build that the cache holds
@@ -1346,6 +1366,18 @@ func (w *serveWorld) lockIdentity(ctx context.Context) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return lockAnswer(w.locks[commit]), nil
+}
+
+// lockPin is what the lock of the commit that is active pins for a lookup.
+func (w *serveWorld) lockPin(ctx context.Context, name string) (string, bool, error) {
+	commit, ok := ctx.Value(activeCommit{}).(int)
+	if !ok {
+		return "", false, fmt.Errorf("no commit is active")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	pin, pinned := w.pinsAt[commit][name]
+	return strconv.Itoa(pin), pinned, nil
 }
 
 // lockAnswer is what the step that reads the workspace lock answers for a lock.
@@ -2084,6 +2116,148 @@ func TestACallAnsweredByARecordExpiresWithIt(t *testing.T) {
 	require.Equal(t, expiry, second.cacheSharedResult().expiresAtUnix)
 }
 
+// addFunctions installs functions of a module on the commits of the world. Each reads
+// what run reads, and returns its value with the number of times that a function of the
+// world ran. One that no other function calls reports into the world's evidence.
+func (w *serveWorld) addFunctions(functions map[string]func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error)) {
+	type tagged struct{ Tag string }
+	fields := make(Fields[*cacheTestObject], 0, len(functions))
+	for name, run := range functions {
+		field := NodeFuncWithDynamicInputs(name, func(ctx context.Context, self ObjectResult[*cacheTestObject], _ tagged) (Int, error) {
+			runs := int(w.fns.Add(1))
+			v, err := run(ctx, self)
+			return NewInt(runs*1000 + v), err
+		}, func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ tagged, req *CallRequest) error {
+			if runFactsFrom(ctx) == nil {
+				req.CacheEvidence, req.CacheReported = w.evidence, w.evidence != nil
+			}
+			return nil
+		})
+		field.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString(name)}
+		fields = append(fields, field)
+	}
+	fields.Install(w.srv)
+}
+
+// selectInt is the value of a field of the object, called with the tag t if tagged.
+func (w *serveWorld) selectInt(ctx context.Context, obj AnyObjectResult, field string) (int, error) {
+	res, err := obj.Select(ctx, w.srv, Selector{Field: field, Args: []NamedInput{{Name: "tag", Value: NewString("t")}}})
+	if err != nil {
+		return 0, err
+	}
+	return int(res.Unwrap().(Int)), nil
+}
+
+// A call that a record answers stands no longer than what the plan's steps returned as
+// they were made for it. They can stand for less time there than where the record was
+// made, though they returned the same.
+func TestACallAnsweredByARecordExpiresWithTheStepsMadeForIt(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+		"overGoodFor": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+			return w.selectInt(ctx, self, "goodFor")
+		},
+	})
+	goodFor := NodeFunc("goodFor", func(ctx context.Context, self ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
+		seconds, err := w.readInt(ctx, self, "seconds")
+		ExpireBy(ctx, time.Now().Unix()+int64(seconds))
+		return NewInt(7), err
+	})
+	goodFor.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString("goodFor")}
+	Fields[*cacheTestObject]{goodFor}.Install(w.srv)
+	w.set(1, map[string]int{"seconds": 3600})
+	w.set(2, map[string]int{"seconds": 60})
+
+	first, _ := w.value(1, "overGoodFor", "t")
+	w.value(2, "goodFor", "t")
+	second, res := w.value(2, "overGoodFor", "t")
+	require.Equal(t, first, second)
+	require.True(t, res.HitCache())
+	w.c.egraphMu.RLock()
+	defer w.c.egraphMu.RUnlock()
+	left := res.cacheSharedResult().expiresAtUnix - time.Now().Unix()
+	require.True(t, left > 0 && left <= 60, "%d seconds left", left)
+}
+
+// A function that calls another has no record if that one read what no later call can
+// compare, though a plan could make the call again: the call answers no other session,
+// and would be answered by nothing that was compared.
+func TestACallThatReadWhatNothingComparesIsNoStep(t *testing.T) {
+	t.Parallel()
+	for name, mark := range map[string]func(context.Context){"unverifiable": MarkUnverifiableRead, "live": MarkLiveRead} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			w.set(1, map[string]int{"a": 5})
+			w.set(2, map[string]int{"a": 5})
+			w.addFunctions(map[string]func(context.Context, ObjectResult[*cacheTestObject]) (int, error){
+				"unsure": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+					mark(ctx)
+					return w.readInt(ctx, self, "a")
+				},
+				"overUnsure": func(ctx context.Context, self ObjectResult[*cacheTestObject]) (int, error) {
+					n, err := w.selectInt(ctx, self, "unsure")
+					return n % 1000, err
+				},
+			})
+			w.evidence = NewCacheDecision()
+			w.value(1, "overUnsure", "t")
+			require.Equal(t, ReadUnrecordedWorldRead, w.evidence.ReadUnrecorded)
+			require.Empty(t, w.c.reads.terms)
+			_, res := w.value(2, "overUnsure", "t")
+			require.False(t, res.HitCache())
+		})
+	}
+}
+
+// The record of a call is its entry's own when the call made the entry's value, whether
+// or not the call's key finds the entry: it is sent with the entry.
+func TestTheRecordOfACallIsOfTheEntryItMade(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	for field, want := range map[string]int{
+		"fn":              1,
+		"viaWorkspace":    1, // read its session's workspace, so its key finds nothing
+		"declinesForeign": 0, // returns an entry that another call made
+	} {
+		res, err := w.call(1, field, "t")
+		require.NoError(t, err)
+		w.c.egraphMu.RLock()
+		reads := len(w.c.captureOwnReadsLocked(res.cacheSharedResult().id, time.Now().Unix()))
+		w.c.egraphMu.RUnlock()
+		require.Equal(t, want, reads, field)
+	}
+}
+
+// The target of a record is claimed only while the record is there: the entry can have
+// another value by then, which the calls that read as the record says never returned.
+func TestTheTargetOfARecordThatIsGoneIsNotClaimed(t *testing.T) {
+	t.Parallel()
+	w := newServeWorld(t)
+	w.set(1, map[string]int{"a": 5})
+	res, err := w.call(1, "build", "t")
+	require.NoError(t, err)
+	target := res.cacheSharedResult()
+
+	w.c.egraphMu.Lock()
+	defer w.c.egraphMu.Unlock()
+	require.Len(t, w.c.reads.terms, 1)
+	for _, term := range w.c.reads.terms {
+		claim, now := readClaim{term: term.id, target: term.targetID}, time.Now().Unix()
+		term.expiresAtUnix = now + 60
+		claimed, expiresAt := w.c.claimableLocked(claim, now)
+		require.Same(t, target, claimed)
+		require.Equal(t, now+60, expiresAt, "as the record stands now")
+		claimed, _ = w.c.claimableLocked(claim, now+60)
+		require.Nil(t, claimed)
+		w.c.removeReadTermsOfResultLocked(target.id)
+		claimed, _ = w.c.claimableLocked(claim, now)
+		require.Nil(t, claimed)
+	}
+}
+
 // A call asked to be answered from the cache alone is answered by what the
 // cache holds, or fails with a miss, and nothing runs for it: a call of a
 // field that is not cached never is.
@@ -2340,7 +2514,8 @@ func TestACallAnsweredByARecordSaysSo(t *testing.T) {
 
 // A plan holds a recipe for each result it names that is no place of the plan,
 // and a replay does not make it: a recipe is the result of the cache that has
-// it, or none, and nothing runs for a recipe that is not held.
+// it, or none, and nothing runs for a recipe that is not held, unless its field says
+// that a plan may call it (Repeatable).
 func TestAReplayTakesALiteralOnlyFromWhatTheCacheHolds(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
@@ -2351,24 +2526,27 @@ func TestAReplayTakesALiteralOnlyFromWhatTheCacheHolds(t *testing.T) {
 		return len(h.c.resultsByID)
 	}
 	before := entries()
+	replay := &planReplay{c: h.c, sessionID: "test-session", call: &ReadPlanCall{
+		Server: func(context.Context) (*Server, error) { return h.srv, nil },
+	}}
 
-	id, err := h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("held")})
+	res, err := replay.literalResult(h.ctx, &ResultCallRef{Call: cacheTestIntCall("held")})
 	require.NoError(t, err)
-	require.Equal(t, resultID(held), id)
+	require.Equal(t, resultID(held), resultID(res))
 
-	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", &ResultCallRef{Call: cacheTestIntCall("absent")})
+	_, err = replay.literalResult(h.ctx, &ResultCallRef{Call: cacheTestIntCall("absent")})
 	require.Error(t, err)
-	_, err = h.c.cachedResultIDForRef(h.ctx, "test-session", nil)
+	_, err = replay.literalResult(h.ctx, nil)
 	require.Error(t, err)
 	require.Equal(t, before, entries(), "nothing was made")
 
-	lit, err := h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+	lit, err := replay.literal(h.ctx, &ResultCallLiteral{
 		Kind:      ResultCallLiteralKindList,
 		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("held")}}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(id), lit.ListItems[0].ResultRef.ResultID, "a recipe inside a list is the result as well")
-	_, err = h.c.cachedLiteral(h.ctx, "test-session", &ResultCallLiteral{
+	require.Equal(t, uint64(resultID(held)), lit.ListItems[0].ResultRef.ResultID, "a recipe inside a list is the result as well")
+	_, err = replay.literal(h.ctx, &ResultCallLiteral{
 		Kind:      ResultCallLiteralKindList,
 		ListItems: []*ResultCallLiteral{{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: cacheTestIntCall("absent")}}},
 	})
@@ -2727,10 +2905,8 @@ func TestTheStepsOfAPlanAreMadeWithoutTheScopesOfTheCall(t *testing.T) {
 	var made, scoped atomic.Int32
 	w.stepContext = func(ctx context.Context) {
 		made.Add(1)
-		d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
-		e, _ := ctx.Value(expiryLimitKey{}).(*expiryLimit)
 		b, _ := ctx.Value(borrowedResultsKey{}).(*borrowedResults)
-		if d != nil || e != nil || b != nil || CurrentReadCollector(ctx) != nil {
+		if runFactsFrom(ctx) != nil || b != nil || CurrentReadCollector(ctx) != nil {
 			scoped.Add(1)
 		}
 	}
@@ -3146,7 +3322,7 @@ func TestTheResultOfAFieldTheImplementationFixesIsNotWhatTheCommitChanges(t *tes
 		if step.Field != "current" && step.Field != "fixed" {
 			continue
 		}
-		res, resultTainted, _, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, step.takesTainted(tainted))
+		res, resultTainted, _, err := w.replay(call).step(call.Context(w.ctx), step, results, step.takesTainted(tainted))
 		require.NoError(t, err, step.Field)
 		results[i], tainted[i] = res, resultTainted
 		seen = append(seen, step.Field)

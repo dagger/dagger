@@ -18,6 +18,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
+	gitsession "github.com/dagger/dagger/engine/session/git"
 	"github.com/dagger/dagger/engine/slog"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/sources/netconfhttp"
@@ -65,7 +66,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("git", s.git).
-			WithInput(gitPerClientInput).
+			WithInput(gitPerClientInput).World(dagql.WorldInherited).Repeatable().
 			View(AllVersion).
 			Doc(`Queries a Git repository.`).
 			Args(
@@ -104,6 +105,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			// refresh or override): those callers need fresh remote metadata,
 			// and this result keeps the listing that their session made.
 			WithInput(dagql.CacheScopeInput).
+			Repeatable().
 			View(AllVersion).
 			Doc(`(Internal-only) Construct a remote Git repository from fully explicit inputs.`),
 	}.Install(srv)
@@ -118,7 +120,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("files").Doc(`Each file as "mode oid path".`),
 				dagql.Arg("dirs").Doc("Directories to write, even when empty."),
 			),
-		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().
+		dagql.NodeFunc("__resolvedRef", s.resolvedRef).FollowsFromInputs().Repeatable().
 			View(AllVersion).
 			IsPersistable().
 			Doc(`(Internal-only) Returns a Git ref identified by its resolved name and commit.`),
@@ -128,7 +130,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// noLock asks for a live resolution, which no earlier call may answer:
 		// it gets a fresh key per call (see gitLiveInput).
 		dagql.NodeFunc("head", s.head).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`Returns details for HEAD.`).
 			Args(
 				dagql.Arg("noLock").
@@ -136,7 +138,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("ref", s.revision).
-			WithInput(gitLockScopedInput("name")).
+			WithInput(gitLockScopedInput("name")).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`Returns details of a ref.`).
 			Args(
 				dagql.Arg("name").Doc(
@@ -149,7 +151,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("branch", s.branch).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AllVersion).
 			Doc(`Returns details of a branch.`).
 			Args(
@@ -159,7 +161,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
 		dagql.NodeFunc("tag", s.tag).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AllVersion).
 			Doc(`Returns details of a tag.`).
 			Args(
@@ -168,7 +170,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-beta.15")).
 					Doc(`Ignore the workspace lockfile for this lookup.`),
 			),
-		dagql.NodeFunc("commit", s.commit).
+		dagql.NodeFunc("commit", s.commit).Repeatable().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`Returns details of a commit.`).
 			Args(
@@ -178,7 +180,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 					`May be abbreviated to an unambiguous hex prefix (4-40 characters), which is expanded to the full SHA. A remote repository that has not fetched the commit yet fetches the history of the refs it advertises to find it.`),
 			),
 		dagql.NodeFunc("commit", s.commitRef).
-			WithInput(gitLockScopedInput("id")).
+			WithInput(gitLockScopedInput("id")).World(dagql.WorldInherited).Repeatable().
 			View(BeforeVersion("v1.0.0-0")).
 			Doc(`Returns details of a commit.`).
 			Args(
@@ -186,7 +188,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("id").Doc(`Identifier of the commit (e.g., "b6315d8f2810962c601af73f86831f6866ea798b").`),
 			),
 		dagql.NodeFunc("latest", s.latest).
-			WithInput(gitLiveInput(dagql.PerClientInput)).
+			WithInput(gitLiveInput(dagql.PerClientInput)).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			View(AfterVersion("v1.0.0-0")).
 			Doc(
 				`Return the latest stable release tag, falling back to HEAD when no release exists.`,
@@ -207,13 +209,20 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// The repository result is shared across sessions, but tags and
 		// branches move: answer each session from its own listing.
 		dagql.Func("tags", s.tags).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`tags that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
 			),
+		dagql.NodeFunc("__tagSnapshot", s.tagSnapshot).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
+			View(AllVersion).
+			Doc(`(Internal-only) Every tag as it is now, with the object it points at (core.GitTags). Equal listings are one value, in any session.`).
+			Args(
+				dagql.Arg("upstream").Doc("Also list the tags of the remote this repository's storage was derived from, if any. It is asked for them unless this session has its listing."),
+			),
 		dagql.Func("branches", s.branches).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().
 			Doc(`branches that match any of the given glob patterns.`).
 			Args(
 				dagql.Arg("patterns").Doc(`Glob patterns (e.g., "refs/tags/v*").`),
@@ -223,7 +232,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// and hands the pinned commits to __bundleFile, which does the shared,
 		// persisted work. It must not itself be answered from another session.
 		dagql.NodeFunc("bundle", s.bundle).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).
 			View(AfterVersion("v1.0.0-beta.10")).
 			IsPersistable().
 			Doc(`Pack the given refs and the objects needed to reconstruct them into a Git bundle.`).
@@ -291,9 +300,11 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				"The receiver's logical routing wins over the supplied Git configuration; that configuration is not rewritten. Use Directory.asGit to open the supplied repository without retaining the receiver's routing.",
 				"When the receiver is a remote repository (or was derived from one), that remote is retained with its authentication: refs the supplied storage does not contain resolve through it.").
 			Args(dagql.Arg("directory").Doc("Existing Git storage to open. Git metadata and object dependencies must be contained in this directory.")),
-		dagql.NodeFunc("uncommitted", s.uncommitted).
+		// The changes are those of a checkout, whose files other than the ones that a
+		// function looks at can change: they are a handle to it, as its refs are.
+		dagql.NodeFunc("uncommitted", s.uncommitted).ReadsOwner().PassthroughHandle().
 			Doc("Returns the changeset of uncommitted changes in the git repository."),
-		dagql.NodeFunc("asWorkspace", s.asWorkspace).
+		dagql.NodeFunc("asWorkspace", s.asWorkspace).ReadsOwner().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Creates a synthetic workspace from this repository's HEAD and uncommitted file changes.",
 				"Pending changes are applied at the repository root. The staging split is not preserved. The source repository is not modified.").
@@ -352,7 +363,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		}).View(AfterVersion("v1.0.0-0")).Doc("(Internal-only) Check immutable local history for workspace export base reuse."),
 		dagql.NodeFunc("push", s.push).
 			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("Pushes to an external Git repository on each invocation.").Reevaluate().
+			DoNotCache("Pushes to an external Git repository on each invocation.").World(dagql.WorldNeutral).Reevaluate().
 			NotReplayable("Requires explicit Git push authorization from the calling client").
 			Doc("Push this ref's commit and history to a remote repository using the destination's credentials.",
 				"The source can come from a remote repository or an engine-side Git repository. To publish a workspace's commits, use Workspace.git.head.push. Pushing does not modify the calling client's checkout, and checkout hooks do not run.",
@@ -362,17 +373,26 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 				dagql.Arg("branch").Doc("Destination branch; a refs/ prefix is used verbatim. Defaults to this ref's branch name. Required for detached and non-branch refs."),
 				casedArg(expectedRemoteSHAArg),
 				legacyArg(expectedRemoteSHAArg, "expectedRemoteSHA")),
-		dagql.NodeFunc("targetCommit", s.targetCommit).
+		// The commit is of the ref's repository, so where the ref is that of the
+		// commit a function runs at, so is what is read of the commit.
+		dagql.NodeFunc("targetCommit", s.targetCommit).PassthroughHandle().Repeatable().
 			View(AfterVersion("v1.0.0-0")).
 			Doc(`The commit this ref resolves to.`),
 		casedField(commitSHAField),
 		legacyField(commitSHAField, "commitSHA"),
-		// Not declared to follow from its inputs: a full checkout holds every
-		// tag that points into its history (gitTreeFollowsFromInputs).
-		dagql.NodeFunc("__fullCheckout", s.fullCheckout).
+		dagql.NodeFuncWithDynamicInputs("__fullCheckout", s.fullCheckout, s.fullCheckoutCacheKey).FollowsFromInputs().
+			FollowsWithdrawnWhen(func(*call.ID) bool { return true }).
+			WithInput(core.GitCheckoutTimesInput, core.GitCheckoutTagsInput).
+			IsPersistable().
+			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir, without tags.`),
+		dagql.NodeFuncWithDynamicInputs("__taggedCheckout", s.taggedCheckout, s.taggedCheckoutCacheKey).
 			WithInput(core.GitCheckoutTimesInput).
 			IsPersistable().
-			Doc(`(Internal-only) Materialize full history and Git metadata regardless of keepGitDir.`),
+			Doc(`(Internal-only) The full checkout with those of the given tags that point into its history.`,
+				`Nothing is checked out until something reads it.`).
+			Args(
+				dagql.Arg("tags").Doc("What GitRepository.__tagSnapshot returned."),
+			),
 		dagql.NodeFunc("__sparseWorkspaceLists", s.sparseWorkspaceLists).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-beta.26")).
 			IsPersistable().
@@ -391,7 +411,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).FollowsFromInputs().
 			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
-			IsPersistable().
+			IsPersistable().PlannedReads().
 			View(AllVersion).
 			Doc(`The filesystem tree at this ref.`).
 			Args(
@@ -479,7 +499,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("(Internal-only) Materialize the repository containing a new commit."),
-		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().
+		dagql.NodeFunc("asRepository", s.gitRefAsRepository).FollowsFromInputs().PassthroughHandle().
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc("Return this ref's repository with HEAD pinned to the selected commit.",
@@ -496,7 +516,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 	srv.InstallObject(dagql.NewClass[*core.GitRemoteHandle](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.GitRemoteHandle]{
 		dagql.NodeFunc("repository", s.remoteRepository).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(AfterVersion("v1.0.0-0")).IsPersistable().
 			Doc("Access this remote's repository using its fetch URL and the caller's credentials, or the source's existing capability for this exact destination.",
 				"HEAD is the remote's HEAD, independent of the workspace's selected commit. Remote registration alone does not grant credentials."),
@@ -537,13 +557,13 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		// from, the same guarantee GitRepository.tags and latest give.
 		// (selectGitReleaseTag re-resolves that snapshot for the same reason.)
 		dagql.NodeFunc("releaseTag", s.releaseTag).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`The latest semver release tag that points directly at this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
 			),
 		dagql.NodeFunc("ancestorReleaseTag", s.ancestorReleaseTag).
-			WithInput(dagql.PerSessionInput).
+			WithInput(dagql.PerSessionInput).World(dagql.WorldInherited).Repeatable().ReadAnswer(checkoutRefAnswer).
 			Doc(`The latest semver release tag reachable from this commit.`).
 			Args(
 				dagql.Arg("includePreRelease").Doc(`Include pre-release tags when choosing the latest tag.`),
@@ -551,7 +571,7 @@ func (s *gitSchema) Install(srv *dagql.Server) {
 		dagql.NodeFuncWithDynamicInputs("tree", s.commitTree, s.commitTreeCacheKey).FollowsFromInputs().
 			FollowsWithdrawnWhen(gitTreeIDMayDiffer).
 			WithInput(core.GitCheckoutTimesInput).
-			IsPersistable().
+			IsPersistable().PlannedReads().
 			Doc(`The filesystem tree at this commit.`).
 			Args(
 				dagql.Arg("discardGitDir").
@@ -795,6 +815,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			}
 		}
 
+		// Which candidate it is depends on what the remotes answer. A commit says
+		// what files there are, but a checkout of it names its remote.
+		dagql.MarkExternalRead(ctx)
 		// Each candidate is a different transport, often on a different
 		// server: one that refuses the connection, or that speaks another
 		// protocol on the given port (an SSH port reached over HTTPS), says
@@ -808,7 +831,11 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 				View:  curCall.View,
 			})
 			if err == nil {
-				_, err = repo.Self().LoadRemote(ctx)
+				err = refuseRemoteReplay(ctx, repo.Self())
+			}
+			if err == nil {
+				// Only whether it lists the remote is asked, and not what.
+				_, err = repo.Self().LoadRemote(dagql.WithoutWorldReads(ctx))
 			}
 			if err == nil {
 				return repo, nil
@@ -1015,6 +1042,9 @@ func (s *gitSchema) git(ctx context.Context, parent dagql.ObjectResult[*core.Que
 			// the public probe and always ask for credentials.
 			var metadata *gitutil.Remote
 			if remote.Scheme != gitutil.EntireProtocol {
+				// Whether the remote is public decides who may read it, and not
+				// which repository it is.
+				dagql.MarkExternalRead(dagql.WithoutWorldReads(ctx))
 				metadata, err = cachedPublicRemote(netconfhttp.WithDNSConfig(ctx, dnsConfig), remote, len(gitServices) > 0)
 			}
 			if err != nil {
@@ -1130,7 +1160,7 @@ func (creds implicitGitCredentials) repository(ctx context.Context) (inst dagql.
 	// One ls-remote, cached for the session. A remote such as GitHub answers
 	// "Repository not found" to a token without access, not an auth error, so
 	// every error counts.
-	listing, err := backend.Remote(ctx)
+	listing, err := backend.Remote(dagql.WithoutWorldReads(ctx))
 	if err != nil {
 		slog.Debug("git credentials did not list the remote; the cache is not shared with other tokens",
 			"remote", creds.remote.RedactedRemote(), "error", err)
@@ -1517,7 +1547,9 @@ func (s *gitSchema) gitRepository(ctx context.Context, parent dagql.ObjectResult
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo)
 }
 
-func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, error) {
+// calcGitContentDigest is the content digest of a tree of a remote's ref. tags
+// is the listing that a tree with tags takes them from, and nil for any other.
+func calcGitContentDigest(gitRef *core.GitRef, keepsGitDir bool, depth int, tags *core.GitTags) (digest.Digest, error) {
 	if gitRef.Ref == nil {
 		return "", fmt.Errorf("cannot content-address remote git tree: missing ref")
 	}
@@ -1530,8 +1562,6 @@ func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, er
 	if !ok {
 		return "", fmt.Errorf("cannot content-address non-remote git tree")
 	}
-
-	keepsGitDir := !repo.DiscardGitDir && !args.DiscardGitDir
 
 	dgstInputs := []string{
 		// The remaining inputs (url + SHA + bool) also feed the GitRef and
@@ -1557,13 +1587,17 @@ func calcGitContentDigest(gitRef *core.GitRef, args treeArgs) (digest.Digest, er
 	}
 
 	if keepsGitDir {
+		taggedAs := core.GitCheckoutTagsDigestEntry
+		if tags != nil {
+			taggedAs = tags.Digest().String()
+		}
 		dgstInputs = append(dgstInputs,
 			// Depth changes retained git history. For example, `git log` sees one
 			// commit at the default shallow depth but more with tree(depth: 5).
-			strconv.Itoa(args.Depth),
+			strconv.Itoa(depth),
 
-			// includeTags changes which tag refs are populated under .git.
-			strconv.FormatBool(args.IncludeTags),
+			// The tag refs populated under .git, and their objects.
+			taggedAs,
 
 			// ref.Name affects named-ref vs detached-SHA checkout metadata.
 			gitRef.Ref.Name,
@@ -1694,8 +1728,9 @@ func gitRemoteHasWorkspacePin(ctx context.Context, remote string) bool {
 	if err != nil || lookupLock == nil {
 		return false
 	}
-	entries := lookupLock.lock.Entries()
-	for _, entry := range entries {
+	// Any entry of the repository's says so, whichever lookup it is of.
+	dagql.MarkWorkspaceLockRead(ctx)
+	for _, entry := range lookupLock.lock.Entries() {
 		if entry.Namespace != workspace.CoreLockNamespace ||
 			!strings.HasPrefix(entry.Operation, "git-") ||
 			len(entry.Inputs) == 0 {
@@ -1926,6 +1961,9 @@ func (s *gitSchema) revision(ctx context.Context, parent dagql.ObjectResult[*cor
 	walk := s.walkRevision
 	if walk == nil {
 		walk = func(ctx context.Context, repo *core.GitRepository, base *gitutil.Ref, rev gitutil.Revision) (string, error) {
+			if err := refuseRemoteReplay(ctx, repo); err != nil {
+				return "", err
+			}
 			return repo.WalkRevision(ctx, base, rev)
 		}
 	}
@@ -1963,12 +2001,19 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 			args.LockOperation = ""
 		}
 	}
+	if args.Commit != "" {
+		// The caller names the commit. The remote only says the ref's full name.
+		ctx = dagql.WithoutWorldReads(ctx)
+	}
 
 	var (
 		lockResolution lookupLockResolution
 		lookupLock     *workspaceLookupLock
 	)
 	if args.Commit == "" && args.LockOperation != "" {
+		// The commit is what the lock pins, or else what the remote is at. The
+		// call's key names neither.
+		repo.Backend.(*core.RemoteGitRepository).MarkRead(ctx)
 		query, err := core.CurrentQuery(ctx)
 		if err != nil {
 			return inst, err
@@ -1981,11 +2026,15 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 		if err != nil {
 			return inst, fmt.Errorf("%s lock inputs: %w", args.LockOperation, err)
 		}
-		lockResolution = resolveLookupFromLoadedLock(
+		lockResolution, err = resolveLookupFromLoadedLock(
+			ctx,
 			lookupLock,
 			args.LockOperation,
 			lockInputs,
 		)
+		if err != nil {
+			return inst, err
+		}
 		if lockResolution.Pin != "" {
 			lockedSHA := lockResolution.Pin
 			if !gitutil.IsCommitSHA(lockedSHA) {
@@ -2015,18 +2064,13 @@ func (s *gitSchema) ref(ctx context.Context, parent dagql.ObjectResult[*core.Git
 		ref.SHA = args.Commit
 	}
 
-	if args.Commit == "" && args.LockOperation != "" && lockResolution.ShouldWrite && lookupLock != nil {
+	if args.Commit == "" && args.LockOperation != "" {
 		lockInputs, err := gitLockInputs(repo, args.LockName)
 		if err != nil {
 			return inst, fmt.Errorf("%s lock inputs: %w", args.LockOperation, err)
 		}
-		if err := lookupLock.SetLookup(
-			workspace.CoreLockNamespace,
-			args.LockOperation,
-			lockInputs,
-			ref.SHA,
-		); err != nil {
-			return inst, fmt.Errorf("set lock entry for %s: %w", args.LockOperation, err)
+		if err := recordResolvedLookup(ctx, lookupLock, lockResolution, args.LockOperation, lockInputs, ref.SHA); err != nil {
+			return inst, err
 		}
 	}
 
@@ -2179,12 +2223,18 @@ func (s *gitSchema) selectResolvedRef(ctx context.Context, parent dagql.ObjectRe
 	if err != nil {
 		return dagql.Result[*core.GitRef]{}, err
 	}
-	var result dagql.ObjectResult[*core.GitRef]
-	err = srv.Select(ctx, parent, &result, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
+	result, err := resolvedRefOf(ctx, srv, parent, ref)
+	return result.Result, err
+}
+
+// resolvedRefOf is ref in repo, by the name and commit it already has. The name
+// isn't looked up: a tag that only a remote has is a ref of repo all the same.
+func resolvedRefOf(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], ref *gitutil.Ref) (result dagql.ObjectResult[*core.GitRef], _ error) {
+	err := srv.Select(ctx, repo, &result, dagql.Selector{Field: "__resolvedRef", Args: []dagql.NamedInput{
 		{Name: "name", Value: dagql.String(ref.Name)},
 		{Name: "commit", Value: dagql.String(ref.SHA)},
 	}})
-	return result.Result, err
+	return result, err
 }
 
 // selectCommitRef returns ref(name: sha) of parent, for a name that resolved
@@ -2235,7 +2285,20 @@ func (s *gitSchema) resolveShortSHA(ctx context.Context, repo *core.GitRepositor
 	if s.shortSHA != nil {
 		return s.shortSHA(ctx, repo, prefix)
 	}
+	if err := refuseRemoteReplay(ctx, repo); err != nil {
+		return "", err
+	}
 	return repo.ResolveShortSHA(ctx, prefix)
+}
+
+// refuseRemoteReplay fails a step of a read plan (core.RefuseReplay) that would start the
+// services that repo is reached through, or ask for credentials that a server gives.
+func refuseRemoteReplay(ctx context.Context, repo *core.GitRepository) error {
+	remote, ok := repo.Backend.(*core.RemoteGitRepository)
+	if !ok || len(remote.Services) == 0 && remote.AuthProvider.Self() == nil {
+		return nil
+	}
+	return core.RefuseReplay(ctx, "the Git remote is reached through a service")
 }
 
 func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], ref *gitutil.Ref) (inst dagql.Result[*core.GitRef], _ error) {
@@ -2300,6 +2363,23 @@ func gitRefContentDigest(ctx context.Context, kind string, repo *core.GitReposit
 	}
 }
 
+// checkoutRefAnswer is what a plan compares of a ref of a checkout that is read with its
+// uncommitted changes: its name and commit. The ref is identified by all of the
+// checkout's files (localRepositoryDigestInputs), which a function that looked it up has
+// not read. What the function reads through the ref is compared by itself
+// (dagql.ReadMetadata.ReadAnswer).
+func checkoutRefAnswer(val dagql.Typed) (string, bool) {
+	ref, ok := dagql.UnwrapAs[*core.GitRef](val)
+	if !ok || ref.Ref == nil || ref.Repo.Self() == nil {
+		return "", false
+	}
+	local, ok := ref.Repo.Self().Backend.(*core.LocalGitRepository)
+	if !ok || local.CommittedCheckout {
+		return "", false
+	}
+	return hashutil.HashStrings("GitRef", ref.Ref.Name, ref.Ref.SHA).String(), true
+}
+
 // loadRefListing returns the listing that a ref name is resolved in. A scoped
 // repository's own storage lists HEAD, which a read of the trees needs no
 // history to resolve, and a full commit SHA names its commit without a listing.
@@ -2317,6 +2397,9 @@ func loadRefListing(ctx context.Context, repo *core.GitRepository, name string) 
 		if _, err := storage.Lookup(name); err == nil {
 			return storage, nil
 		}
+	}
+	if err := refuseRemoteReplay(ctx, repo); err != nil {
+		return nil, err
 	}
 	return repo.LoadRemote(ctx)
 }
@@ -2361,6 +2444,11 @@ func repositoryBackendDigestInputs(ctx context.Context, digests dagql.InputDiges
 // at the same commit can differ in tags and remotes, which refs, releaseTag and
 // ancestorReleaseTag depend on.
 func localRepositoryDigestInputs(ctx context.Context, digests dagql.InputDigests, repo *core.GitRepository, local *core.LocalGitRepository) ([]string, error) {
+	if local.Checkout != nil {
+		// Its directory lacks the uncommitted changes, which a ref of it leads
+		// to all the same (asRepository.uncommitted).
+		return local.Checkout.DigestInputs(ctx, digests)
+	}
 	if local.CommittedCheckout {
 		// Its directory also differs with the checked-out branch and where
 		// HEAD is, which say nothing about another commit: take its tags alone.
@@ -2535,11 +2623,63 @@ func (s *gitSchema) tags(ctx context.Context, parent *core.GitRepository, args t
 			patterns = append(patterns, pattern.String())
 		}
 	}
+	if err := refuseRemoteReplay(ctx, parent); err != nil {
+		return nil, err
+	}
 	remote, err := parent.LoadRemote(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return withUpstreamNames(ctx, parent, "tags", args.Patterns, remote.Filter(patterns).Tags().ShortNames())
+}
+
+type tagSnapshotArgs struct {
+	Upstream bool `default:"true"`
+}
+
+// tagSnapshot lists the repository's tags as a value (see core.GitTags).
+func (s *gitSchema) tagSnapshot(ctx context.Context, parent dagql.ObjectResult[*core.GitRepository], args tagSnapshotArgs) (inst dagql.ObjectResult[*core.JSONValue], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if err := refuseRemoteReplay(ctx, parent.Self()); err != nil {
+		return inst, err
+	}
+	remote, err := parent.Self().LoadRemote(ctx)
+	if err != nil {
+		return inst, err
+	}
+	tags := core.ListGitTags(remote)
+	if upstream := ownedUpstream(parent.Self()); args.Upstream && upstream.Self() != nil {
+		upstreamTags, _, err := selectGitTags(ctx, srv, upstream, true)
+		if err != nil {
+			return inst, fmt.Errorf("list tags of %s: %w", upstreamDescription(upstream), err)
+		}
+		tags = tags.WithUpstream(upstreamTags)
+	}
+	value, err := tags.JSONValue()
+	if err != nil {
+		return inst, err
+	}
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, value)
+	if err != nil {
+		return inst, err
+	}
+	return inst.WithContentDigest(ctx, tags.Digest())
+}
+
+// selectGitTags returns the tags of a repository, and the value they came in
+// (see tagSnapshot), which is what to give another call.
+func selectGitTags(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], upstream bool) (core.GitTags, dagql.ObjectResult[*core.JSONValue], error) {
+	var value dagql.ObjectResult[*core.JSONValue]
+	if err := srv.Select(ctx, repo, &value, dagql.Selector{Field: "__tagSnapshot", Args: []dagql.NamedInput{
+		{Name: "upstream", Value: dagql.NewBoolean(upstream)},
+	}}); err != nil {
+		return nil, value, err
+	}
+	tags, err := core.GitTagsFromJSONValue(value.Self())
+	return tags, value, err
 }
 
 type branchesArgs struct {
@@ -2552,6 +2692,9 @@ func (s *gitSchema) branches(ctx context.Context, parent *core.GitRepository, ar
 		for _, pattern := range args.Patterns.Value {
 			patterns = append(patterns, pattern.String())
 		}
+	}
+	if err := refuseRemoteReplay(ctx, parent); err != nil {
+		return nil, err
 	}
 	remote, err := parent.LoadRemote(ctx)
 	if err != nil {
@@ -2602,6 +2745,14 @@ func (s *gitSchema) cleaned(ctx context.Context, parent dagql.ObjectResult[*core
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
+		return inst, err
+	}
+	whole, err := local.WorktreeRepository(ctx)
+	if err != nil {
+		return inst, err
+	}
+	if whole.Self() != nil {
+		err := srv.Select(ctx, whole, &inst, dagql.Selector{Field: "__cleaned"})
 		return inst, err
 	}
 	// A checkout read apart from its changes already has the tree they were
@@ -2807,18 +2958,30 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 	}
 	repo := ref.Self().Repo.Self()
 	local, ok := repo.Backend.(*core.LocalGitRepository)
-	if !ok || local.Committed.Self() == nil {
+	if !ok || (local.Committed.Self() == nil && local.Checkout == nil) {
 		return none, nil
 	}
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return none, err
 	}
-	committed, err := committedRepository(ctx, srv, local)
+	want := ref.Self().Ref
+	if local.Checkout != nil {
+		checkout, err := committedCheckout(ctx, srv, local, want)
+		if err != nil {
+			return none, err
+		}
+		committed, err := committedRepository(ctx, srv, checkout, false)
+		if err != nil {
+			return none, err
+		}
+		// The checkout is of this ref, so it is in the repository as it is here.
+		return resolvedRefOf(ctx, srv, committed, want)
+	}
+	committed, err := committedRepository(ctx, srv, local.Committed, local.Scoped)
 	if err != nil {
 		return none, err
 	}
-	want := ref.Self().Ref
 	found, err := sameNamedRef(ctx, srv, committed, want)
 	if err != nil {
 		return none, fmt.Errorf("committed repository ref %q: %w", want.Name, err)
@@ -2829,25 +2992,108 @@ func committedGitRef(ctx context.Context, ref dagql.ObjectResult[*core.GitRef]) 
 	return found, nil
 }
 
-// committedRepository is local's repository without the uncommitted changes of
-// the checkout it was read from, which local.Committed holds.
-func committedRepository(
+// committedCheckout is the clean checkout of a ref of a live checkout's
+// repository, with its full history: what LocalGitRepository.Committed is for a
+// checkout whose working tree was read. The only branch it holds is ref, if it is
+// one, since a ref of the repository made of it is identified apart from the
+// checkout's other branches and HEAD.
+func committedCheckout(
 	ctx context.Context,
 	srv *dagql.Server,
 	local *core.LocalGitRepository,
+	want *gitutil.Ref,
+) (checkout dagql.ObjectResult[*core.Directory], _ error) {
+	repo, err := checkoutRepository(ctx, srv, local)
+	if err != nil {
+		return checkout, err
+	}
+	ref, err := resolvedRefOf(ctx, srv, repo, want)
+	if err != nil {
+		return checkout, err
+	}
+	// Full history, and the tags that point into it.
+	if err := srv.Select(ctx, ref, &checkout, treeSelector(treeArgs{Depth: 0, IncludeTags: true})); err != nil {
+		return checkout, fmt.Errorf("checkout of ref %q: %w", want.Name, err)
+	}
+	return checkout, nil
+}
+
+// committedRepository is the repository of a clean checkout that was read apart
+// from the uncommitted changes of the one it was made from
+// (core.LocalGitRepository.Committed). It is as scoped as that one is.
+func committedRepository(
+	ctx context.Context,
+	srv *dagql.Server,
+	checkout dagql.ObjectResult[*core.Directory],
+	scoped bool,
 ) (committed dagql.ObjectResult[*core.GitRepository], _ error) {
 	asGitArgs := []dagql.NamedInput{{Name: "committedCheckout", Value: dagql.NewBoolean(true)}}
-	if local.Scoped {
-		// The committed repository is as scoped as the one it is read from.
+	if scoped {
 		asGitArgs = append(asGitArgs, dagql.NamedInput{Name: "scoped", Value: dagql.NewBoolean(true)})
 	}
-	if err := srv.Select(ctx, local.Committed, &committed, dagql.Selector{
+	if err := srv.Select(ctx, checkout, &committed, dagql.Selector{
 		Field: "asGit",
 		Args:  asGitArgs,
 	}); err != nil {
 		return committed, fmt.Errorf("committed repository: %w", err)
 	}
 	return committed, nil
+}
+
+// checkoutRepository is the repository of a live checkout's packed .git
+// directory, and of nothing else: what is uncommitted in the checkout is no part
+// of it. Its refs are identified by the directory, so what is made of one is
+// found by every reader of the checkout while its refs stay as they are.
+func checkoutRepository(ctx context.Context, srv *dagql.Server, local *core.LocalGitRepository) (repo dagql.ObjectResult[*core.GitRepository], _ error) {
+	dir, err := local.Checkout.GitDir(ctx)
+	if err != nil {
+		return repo, err
+	}
+	if err := srv.Select(ctx, dir, &repo, dagql.Selector{Field: "asGit"}); err != nil {
+		return repo, fmt.Errorf("repository of the checkout's refs: %w", err)
+	}
+	return repo, nil
+}
+
+// sharedCheckoutRepository is checkoutRepository for a tree of a ref or commit of
+// repo: a tree doesn't lead back to what is uncommitted, so it is made of a ref
+// that is shared, and not again for each reader. It is zero for a repository that
+// isn't a live checkout's, and for one whose trees differ from the checkout's,
+// having other remotes.
+func sharedCheckoutRepository(ctx context.Context, srv *dagql.Server, repo *core.GitRepository) (none dagql.ObjectResult[*core.GitRepository], _ error) {
+	local, ok := repo.Backend.(*core.LocalGitRepository)
+	if !ok || local.Checkout == nil {
+		return none, nil
+	}
+	shared, err := checkoutRepository(ctx, srv, local)
+	if err != nil {
+		return none, err
+	}
+	same := shared.Self()
+	if repo.DiscardGitDir != same.DiscardGitDir || repo.URL != same.URL || !slices.Equal(repo.Remotes, same.Remotes) ||
+		!ptrEqual(repo.UpstreamRemote, same.UpstreamRemote) {
+		return none, nil
+	}
+	return shared, nil
+}
+
+// sharedCheckoutRef is ref in its repository's sharedCheckoutRepository.
+func sharedCheckoutRef(ctx context.Context, srv *dagql.Server, ref dagql.ObjectResult[*core.GitRef]) (none dagql.ObjectResult[*core.GitRef], _ error) {
+	if ref.Self().Ref == nil || ref.Self().Repo.Self() == nil {
+		return none, nil
+	}
+	repo, err := sharedCheckoutRepository(ctx, srv, ref.Self().Repo.Self())
+	if err != nil || repo.Self() == nil {
+		return none, err
+	}
+	return resolvedRefOf(ctx, srv, repo, ref.Self().Ref)
+}
+
+func ptrEqual[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // sameNamedRef selects from repo the ref that has want's name, which may be of
@@ -3007,9 +3253,21 @@ func (s *gitSchema) withAuthHeader(ctx context.Context, parent *core.GitReposito
 	return parent, nil
 }
 
+// fullCheckoutCacheKey keeps the field's declaration only where
+// gitTreeFollowsFromInputs says that such a tree follows from its inputs. An ID
+// doesn't say whose repository the ref is of, so a call written from one never
+// has it.
+func (s *gitSchema) fullCheckoutCacheKey(_ context.Context, parent dagql.ObjectResult[*core.GitRef], _ struct{}, req *dagql.CallRequest) error {
+	_, remote := parent.Self().Repo.Self().Backend.(*core.RemoteGitRepository)
+	withdrawGitTreeFollows(req, true, remote, 0, false)
+	return nil
+}
+
 // fullCheckout materializes the canonical full retained checkout, shared by
 // public trees and workspaces, including repositories with keepGitDir=false.
-// Its cache key depends on the resolved GitRef, never on workspace edits.
+// Its cache key depends on the resolved GitRef, never on workspace edits. It has
+// no tags, not even the one that the ref can be, so that it depends on none:
+// taggedCheckout adds them.
 func (s *gitSchema) fullCheckout(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], _ struct{}) (inst dagql.ObjectResult[*core.Directory], err error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
@@ -3019,6 +3277,14 @@ func (s *gitSchema) fullCheckout(ctx context.Context, parent dagql.ObjectResult[
 	if err != nil {
 		return inst, err
 	}
+	shared, err := sharedCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
+	}
+	if shared.Self() != nil {
+		err := srv.Select(ctx, shared, &inst, dagql.Selector{Field: "__fullCheckout"})
+		return inst, err
+	}
 	dir, err := evaluatedDirectory(ctx, query, &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, KeepGitDir: true})
 	if err != nil {
 		return inst, err
@@ -3026,10 +3292,195 @@ func (s *gitSchema) fullCheckout(ctx context.Context, parent dagql.ObjectResult[
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 }
 
+type taggedCheckoutArgs struct {
+	Tags core.JSONValueID
+}
+
+func (s *gitSchema) taggedCheckoutCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args taggedCheckoutArgs, req *dagql.CallRequest) error {
+	return captureGitTreeTags(ctx, req, gitTreeOfRef(parent, 0, true), dagql.Opt(args.Tags))
+}
+
+// taggedCheckout is fullCheckout with tags. The two are apart because tags come
+// and go while the history stays: a new listing costs only its own tags.
+func (s *gitSchema) taggedCheckout(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args taggedCheckoutArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	tags, value, err := loadGitTags(ctx, srv, parent.Self().Repo, true, dagql.Opt(args.Tags))
+	if err != nil {
+		return inst, err
+	}
+	lazy := &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, KeepGitDir: true, Tags: value}
+	if _, remote := parent.Self().Repo.Self().Backend.(*core.RemoteGitRepository); remote {
+		if lazy.ContentDigest, err = calcGitContentDigest(parent.Self(), true, 0, &tags); err != nil {
+			return inst, err
+		}
+	}
+	return lazyGitTree(ctx, srv, lazy)
+}
+
+// lazyGitTree returns a tree that is checked out when something reads it.
+func lazyGitTree(ctx context.Context, srv *dagql.Server, lazy core.Lazy[*core.Directory]) (inst dagql.ObjectResult[*core.Directory], err error) {
+	query, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return inst, err
+	}
+	return dagql.NewObjectResultForCurrentCall(ctx, srv, &core.Directory{
+		Platform: query.Platform(),
+		Dir:      new(core.LazyAccessor[string, *core.Directory]),
+		Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
+		Lazy:     lazy,
+	})
+}
+
+// gitTreeHasTags reports whether a tree has the tags of its repository that
+// point into its history. A local repository's tree does whether it asks for them
+// or not, and a remote's when it asks (includeTags). Without .git there is nothing
+// to have them.
+func gitTreeHasTags(repo *core.GitRepository, discardGitDir, includeTags bool) bool {
+	if repo.DiscardGitDir || discardGitDir {
+		return false
+	}
+	_, remote := repo.Backend.(*core.RemoteGitRepository)
+	return includeTags || !remote
+}
+
+// gitTreeListsUpstream reports whether the tags of a tree that has them are also
+// those of the remote that its repository was derived from. A shallow tree has to
+// ask for them (includeTags), since listing them needs the remote, which reading
+// a commit that is stored here otherwise doesn't.
+func gitTreeListsUpstream(depth int, includeTags bool) bool {
+	return includeTags || depth <= 0
+}
+
+// loadGitTags returns the tags that a call was given (see core.GitTags), and
+// otherwise those that repo lists now, and with upstream the remote it was derived
+// from too, with the value they are in.
+func loadGitTags(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], upstream bool, given dagql.Optional[core.JSONValueID]) (core.GitTags, dagql.ObjectResult[*core.JSONValue], error) {
+	if !given.Valid {
+		return selectGitTags(ctx, srv, repo, upstream)
+	}
+	value, err := given.Value.Load(ctx, srv)
+	if err != nil {
+		return nil, value, fmt.Errorf("load git tags: %w", err)
+	}
+	tags, err := core.GitTagsFromJSONValue(value.Self())
+	return tags, value, err
+}
+
+// gitTreeOf is what a tree is asked of: a ref or a commit, at a depth, with .git or
+// without.
+type gitTreeOf struct {
+	source        dagql.AnyResult
+	repo          dagql.ObjectResult[*core.GitRepository]
+	ref           *gitutil.Ref
+	depth         int
+	includeTags   bool
+	discardGitDir bool
+}
+
+func gitTreeOfRef(ref dagql.ObjectResult[*core.GitRef], depth int, includeTags bool) gitTreeOf {
+	return gitTreeOf{source: ref, repo: ref.Self().Repo, ref: ref.Self().Ref, depth: depth, includeTags: includeTags}
+}
+
+// captureGitTreeTags has a call for a tree with tags take the listing that they
+// are chosen from, where it wasn't given one. The key of the call then says which
+// tags the tree can have, and making the tree lists none again. It also names the
+// call's result by all that shapes the tree (gitTreeManifest), so that the call
+// finds a tree that was made for another client or session before anything is
+// checked out.
+func captureGitTreeTags(ctx context.Context, req *dagql.CallRequest, tree gitTreeOf, given dagql.Optional[core.JSONValueID]) error {
+	manifest, err := gitTreeTagsInput(ctx, req, tree, given)
+	if err != nil {
+		return err
+	}
+	if manifest != "" {
+		withManifestDigest(req, manifest)
+	}
+	return nil
+}
+
+// gitTreeTagsInput sets the call's tags argument and returns the manifest of the
+// tree that they give.
+func gitTreeTagsInput(ctx context.Context, req *dagql.CallRequest, tree gitTreeOf, given dagql.Optional[core.JSONValueID]) (digest.Digest, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	tags, value, err := loadGitTags(ctx, srv, tree.repo, gitTreeListsUpstream(tree.depth, tree.includeTags), given)
+	if err != nil {
+		return "", err
+	}
+	if !given.Valid {
+		id, err := value.ID()
+		if err != nil {
+			return "", err
+		}
+		if err := req.SetArgInput(ctx, "tags", dagql.NewID[*core.JSONValue](id), false); err != nil {
+			return "", err
+		}
+	}
+	return gitTreeManifest(ctx, tree, &tags)
+}
+
+// gitTreeManifest names a tree by all that shapes it, so that a call for
+// it is told from one for another tree before anything is checked out, even by an
+// engine that has neither the ref it was asked of nor the tree. tags is the listing
+// that its tags are chosen from, or nil for a tree that doesn't ask for any.
+//
+// A remote's ref is identified by its name, its commit and the credentials it is
+// read with. A live checkout's is identified by the client that has it, which
+// shapes nothing: core.LiveGitCheckout.TreeManifest leaves that out, and says only for
+// a tree with the whole history whose checkout it is. A stored
+// repository's tree has no such name, and is found by its call alone. Neither has a
+// remote's tree without .git, whose call names its commit.
+func gitTreeManifest(ctx context.Context, tree gitTreeOf, tags *core.GitTags) (digest.Digest, error) {
+	switch backend := tree.repo.Self().Backend.(type) {
+	case *core.RemoteGitRepository:
+		if tree.discardGitDir {
+			return "", nil
+		}
+		// The cache takes trees of one manifest for one tree, so this can't be the
+		// ref's content-preferred digest, which counts two runs of what gave its
+		// credentials as one.
+		source, err := dagql.HeldDigest(ctx, tree.source)
+		if err != nil {
+			return "", err
+		}
+		taggedAs := core.GitCheckoutTagsDigestEntry
+		if tags != nil {
+			taggedAs = tags.Digest().String()
+		}
+		return hashutil.HashStrings("remoteGitTree", core.GitCheckoutTimesDigestEntry,
+			source.String(), strconv.Itoa(max(tree.depth, 0)), taggedAs), nil
+	case *core.LocalGitRepository:
+		if backend.Checkout == nil || (tags == nil && !tree.discardGitDir) {
+			return "", nil
+		}
+		shape := core.GitTreeShape{DiscardGitDir: tree.discardGitDir, Depth: tree.depth}
+		if tags != nil {
+			shape.Tags = *tags
+		}
+		query, err := core.CurrentQuery(ctx)
+		if err != nil {
+			return "", err
+		}
+		manifest := backend.Checkout.TreeManifest(tree.repo.Self(), tree.ref, shape)
+		query.RememberLiveGitTree(manifest, backend.Checkout.ClientID, tree.repo)
+		return manifest, nil
+	default:
+		return "", nil
+	}
+}
+
 type treeArgs struct {
 	DiscardGitDir bool `default:"false"`
 	Depth         int  `default:"1"`
 	IncludeTags   bool `default:"false"`
+	// Tags is the listing that a tree with tags takes them from (see
+	// captureGitTreeTags).
+	Tags dagql.Optional[core.JSONValueID] `internal:"true"`
 
 	SSHKnownHosts dagql.Optional[dagql.String]  `name:"sshKnownHosts"`
 	SSHAuthSocket dagql.Optional[core.SocketID] `name:"sshAuthSocket"`
@@ -3040,43 +3491,69 @@ type treeArgs struct {
 // argument at its default is dropped, and without .git, depth and
 // includeTags shape nothing in the tree (only the history and tag refs
 // under .git) and are dropped too, as is discardGitDir when the repository
-// already discards .git. Snapshots of one tree built by separate calls share
+// already discards .git. A tree with tags also takes the listing they are chosen
+// from (captureGitTreeTags). Snapshots of one tree built by separate calls share
 // no layers, so a diff between their descendants (a workspace's changes, a
 // merge's) would have to walk both trees in full.
 func (s *gitSchema) treeCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args treeArgs, req *dagql.CallRequest) error {
-	canonicalGitTreeArgs(req, parent.Self().Repo.Self().DiscardGitDir, args.DiscardGitDir, args.Depth, args.IncludeTags)
-	return nil
+	return gitTreeCacheKey(ctx, req, gitTreeOfRef(parent, args.Depth, args.IncludeTags), args)
 }
 
 func (s *gitSchema) commitTreeCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.GitCommit], args commitTreeArgs, req *dagql.CallRequest) error {
-	canonicalGitTreeArgs(req, parent.Self().Repo.Self().DiscardGitDir, args.DiscardGitDir, args.Depth, args.IncludeTags)
-	return nil
+	tree := gitTreeOf{source: parent, repo: parent.Self().Repo, ref: parent.Self().Ref, depth: args.Depth, includeTags: args.IncludeTags}
+	return gitTreeCacheKey(ctx, req, tree, args.treeArgs())
 }
 
-// canonicalGitTreeArgs drops a tree call's arguments that shape nothing in
-// it (treeCacheKey), and keeps the field's declaration that the tree follows
-// from its inputs only where gitTreeFollowsFromInputs says it does.
+func gitTreeCacheKey(ctx context.Context, req *dagql.CallRequest, tree gitTreeOf, args treeArgs) error {
+	repo := tree.repo.Self()
+	_, remote := repo.Backend.(*core.RemoteGitRepository)
+	canonicalGitTreeArgs(req, repo.DiscardGitDir, args.DiscardGitDir, remote, args.Depth, args.IncludeTags)
+	if gitTreeHasTags(repo, args.DiscardGitDir, args.IncludeTags) {
+		return captureGitTreeTags(ctx, req, tree, args.Tags)
+	}
+	req.DeleteArg("tags")
+	tree.discardGitDir = repo.DiscardGitDir || args.DiscardGitDir
+	manifest, err := gitTreeManifest(ctx, tree, nil)
+	if err != nil {
+		return err
+	}
+	if manifest != "" {
+		withManifestDigest(req, manifest)
+	}
+	if tree.discardGitDir {
+		return nil
+	}
+	withoutTags, err := core.GitCheckoutTagsInput.Resolver(ctx, nil)
+	if err != nil {
+		return err
+	}
+	return req.SetImplicitInput(ctx, core.GitCheckoutTagsInput.Name, withoutTags)
+}
+
 // gitTreeFollowsFromInputs reports whether a tree call follows from its
 // inputs (dagql.FieldSpec.FollowsFromInputs), as the field declares. A tree's
 // files are its commit's, which its key's SHA addresses, and the engine's own
 // cache counts two trees of one commit as the same, .git included: git reads
-// the same objects from either's pack, though the pack's bytes can differ. One
-// that keeps .git with tags in it doesn't follow: its tags are those the
-// repository has when it's fetched, which no hash in its key addresses. A tree
-// with its full history (depth 0) has them whether it asks or not, since its
-// checkout copies every tag that points into that history (packGitCheckout).
-// A shallower tree that doesn't ask can still get a tag at its commit, when
-// its checkout falls back to a fetch (fetchGitCheckout); the engine's own
-// cache counts it as the same, and so does this.
-func gitTreeFollowsFromInputs(keepsGitDir bool, depth int, includeTags bool) bool {
-	return !keepsGitDir || (depth > 0 && !includeTags)
+// the same objects from either's pack, though the pack's bytes can differ.
+//
+// A remote's tree that doesn't ask for tags has none but the ref's own, at any
+// depth. One that asks isn't counted so: a call of it that is written from an ID
+// without the listing its tags come from (captureGitTreeTags) lists them as it
+// runs. A local repository's tree has tags whether it asks or not. A shallow one
+// that doesn't ask is counted so all the same, since those are its repository's
+// own (gitTreeListsUpstream). One with its full history isn't, and for another
+// reason too: it can be made from another checkout, and then holds objects of that
+// one's history (cowGitCheckout).
+func gitTreeFollowsFromInputs(keepsGitDir, remote bool, depth int, includeTags bool) bool {
+	return !keepsGitDir || (!includeTags && (remote || depth > 0))
 }
 
 // gitTreeIDMayDiffer reports whether a tree call written from id may be one
 // canonicalGitTreeArgs withdraws the declaration from
 // (dagql.FieldSpec.FollowsWithdrawn). The ID doesn't say whether the repository
-// keeps .git, so it is taken to: a call over one that doesn't has neither depth
-// nor includeTags left in its ID.
+// keeps .git, or is a remote's. It is taken to keep it, since a call over one that
+// doesn't has neither depth nor includeTags left in its ID, and to be a local one,
+// whose trees follow from their inputs only where a remote's do too.
 func gitTreeIDMayDiffer(id *call.ID) bool {
 	discardGitDir, depth, includeTags := false, int64(1), false
 	for _, arg := range id.Args() {
@@ -3094,13 +3571,20 @@ func gitTreeIDMayDiffer(id *call.ID) bool {
 			}
 		}
 	}
-	return !gitTreeFollowsFromInputs(!discardGitDir, int(depth), includeTags)
+	return !gitTreeFollowsFromInputs(!discardGitDir, false, int(depth), includeTags)
 }
 
-func canonicalGitTreeArgs(req *dagql.CallRequest, repoDiscardsGitDir, discardGitDir bool, depth int, includeTags bool) {
-	if req.ResultCall != nil && !gitTreeFollowsFromInputs(!repoDiscardsGitDir && !discardGitDir, depth, includeTags) {
+func withdrawGitTreeFollows(req *dagql.CallRequest, keepsGitDir, remote bool, depth int, includeTags bool) {
+	if req.ResultCall != nil && !gitTreeFollowsFromInputs(keepsGitDir, remote, depth, includeTags) {
 		req.ResultCall.FollowsFromInputs = false
 	}
+}
+
+// canonicalGitTreeArgs drops a tree call's arguments that shape nothing in
+// it (treeCacheKey), and keeps the field's declaration that the tree follows
+// from its inputs only where gitTreeFollowsFromInputs says it does.
+func canonicalGitTreeArgs(req *dagql.CallRequest, repoDiscardsGitDir, discardGitDir, remote bool, depth int, includeTags bool) {
+	withdrawGitTreeFollows(req, !repoDiscardsGitDir && !discardGitDir, remote, depth, includeTags)
 	if repoDiscardsGitDir || discardGitDir {
 		if repoDiscardsGitDir || !discardGitDir {
 			req.DeleteArg("discardGitDir")
@@ -3131,6 +3615,19 @@ func (s *gitSchema) tree(ctx context.Context, parent dagql.ObjectResult[*core.Gi
 		return inst, fmt.Errorf("sshAuthSocket is no longer supported on `tree`")
 	}
 
+	if gitTreeHasTags(parent.Self().Repo.Self(), args.DiscardGitDir, args.IncludeTags) {
+		return taggedTree(ctx, srv, parent, args)
+	}
+
+	shared, err := sharedCheckoutRef(ctx, srv, parent)
+	if err != nil {
+		return inst, err
+	}
+	if shared.Self() != nil {
+		err := srv.Select(ctx, shared, &inst, treeSelector(args))
+		return inst, err
+	}
+
 	// Trees without .git are content-addressed independently of the ref name.
 	// Record a pinned recipe before publishing that equivalence: otherwise a
 	// later SHA-based selection (such as Workspace.snapshot) can reuse the
@@ -3147,45 +3644,48 @@ func (s *gitSchema) tree(ctx context.Context, parent dagql.ObjectResult[*core.Gi
 		return pinnedGitTree(ctx, srv, ref.Repo, ref.Ref.SHA, args)
 	}
 
-	if !ref.Repo.Self().DiscardGitDir && !args.DiscardGitDir && args.Depth == 0 && !args.IncludeTags {
-		// Use one materialization for full retained trees and workspace Git
-		// metadata, even when callers spell the public default args differently.
-		err = srv.Select(ctx, parent, &inst, dagql.Selector{Field: "__fullCheckout"})
-	} else {
-		var query *core.Query
-		query, err = core.CurrentQuery(ctx)
-		if err != nil {
+	// Only a remote's tree can keep .git from here on: a local repository's that
+	// does has tags.
+	keepsGitDir := !ref.Repo.Self().DiscardGitDir && !args.DiscardGitDir
+	lazy := &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, DiscardGitDir: args.DiscardGitDir, Depth: args.Depth}
+	if remote {
+		if lazy.ContentDigest, err = calcGitContentDigest(ref, keepsGitDir, args.Depth, nil); err != nil {
 			return inst, err
 		}
-		dir := &core.Directory{
-			Platform: query.Platform(),
-			Dir:      new(core.LazyAccessor[string, *core.Directory]),
-			Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
-			Lazy:     &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, DiscardGitDir: args.DiscardGitDir, Depth: args.Depth, IncludeTags: args.IncludeTags},
-		}
-		inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
 	}
+	return lazyGitTree(ctx, srv, lazy)
+}
+
+// taggedTree is the tree of a ref with .git and tags. Nothing is checked out
+// until something reads it, and a client's checkout isn't packed before.
+func taggedTree(ctx context.Context, srv *dagql.Server, parent dagql.ObjectResult[*core.GitRef], args treeArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
+	tags, value, err := loadGitTags(ctx, srv, parent.Self().Repo, gitTreeListsUpstream(args.Depth, args.IncludeTags), args.Tags)
 	if err != nil {
 		return inst, err
 	}
-
-	if _, ok := parent.Self().Repo.Self().Backend.(*core.RemoteGitRepository); ok {
-		dgst, err := calcGitContentDigest(parent.Self(), args)
-		if err != nil {
+	if args.Depth <= 0 {
+		return selectTaggedCheckout(ctx, srv, parent, value)
+	}
+	lazy := &core.DirectoryGitTreeLazy{LazyState: core.NewLazyState(), Ref: parent, Depth: args.Depth, Tags: value}
+	if _, remote := parent.Self().Repo.Self().Backend.(*core.RemoteGitRepository); remote {
+		if lazy.ContentDigest, err = calcGitContentDigest(parent.Self(), true, args.Depth, &tags); err != nil {
 			return inst, err
 		}
-		// A full checkout is shared and already built: teach its digest directly.
-		if lazy, ok := inst.Self().Lazy.(*core.DirectoryGitTreeLazy); ok && !lazy.KeepGitDir {
-			lazy.ContentDigest = dgst
-		} else {
-			inst, err = inst.WithContentDigest(ctx, dgst)
-			if err != nil {
-				return inst, err
-			}
-		}
 	}
+	return lazyGitTree(ctx, srv, lazy)
+}
 
-	return inst, nil
+// selectTaggedCheckout selects GitRef.__taggedCheckout with tags, and then what
+// the selectors name of it.
+func selectTaggedCheckout(ctx context.Context, srv *dagql.Server, ref dagql.ObjectResult[*core.GitRef], tags dagql.ObjectResult[*core.JSONValue], of ...dagql.Selector) (inst dagql.ObjectResult[*core.Directory], err error) {
+	id, err := tags.ID()
+	if err != nil {
+		return inst, err
+	}
+	err = srv.Select(ctx, ref, &inst, append([]dagql.Selector{{Field: "__taggedCheckout", Args: []dagql.NamedInput{
+		{Name: "tags", Value: dagql.NewID[*core.JSONValue](id)},
+	}}}, of...)...)
+	return inst, err
 }
 
 func pinnedGitTree(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResult[*core.GitRepository], sha string, args treeArgs) (inst dagql.ObjectResult[*core.Directory], err error) {
@@ -3193,13 +3693,18 @@ func pinnedGitTree(ctx context.Context, srv *dagql.Server, repo dagql.ObjectResu
 		dagql.Selector{Field: "ref", Args: []dagql.NamedInput{
 			{Name: "name", Value: dagql.NewString(sha)},
 		}},
-		dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
-			{Name: "discardGitDir", Value: dagql.NewBoolean(args.DiscardGitDir)},
-			{Name: "depth", Value: dagql.NewInt(args.Depth)},
-			{Name: "includeTags", Value: dagql.NewBoolean(args.IncludeTags)},
-		}},
+		treeSelector(args),
 	)
 	return inst, err
+}
+
+// treeSelector selects the tree of a ref or commit with args.
+func treeSelector(args treeArgs) dagql.Selector {
+	return dagql.Selector{Field: "tree", Args: []dagql.NamedInput{
+		{Name: "discardGitDir", Value: dagql.NewBoolean(args.DiscardGitDir)},
+		{Name: "depth", Value: dagql.NewInt(args.Depth)},
+		{Name: "includeTags", Value: dagql.NewBoolean(args.IncludeTags)},
+	}}
 }
 
 func (s *gitSchema) targetCommit(ctx context.Context, parent dagql.ObjectResult[*core.GitRef], args struct{}) (inst dagql.Result[*core.GitCommit], _ error) {
@@ -3249,9 +3754,14 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 }
 
 type commitTreeArgs struct {
-	DiscardGitDir bool `default:"false"`
-	Depth         int  `default:"1"`
-	IncludeTags   bool `default:"false"`
+	DiscardGitDir bool                             `default:"false"`
+	Depth         int                              `default:"1"`
+	IncludeTags   bool                             `default:"false"`
+	Tags          dagql.Optional[core.JSONValueID] `internal:"true"`
+}
+
+func (args commitTreeArgs) treeArgs() treeArgs {
+	return treeArgs{DiscardGitDir: args.DiscardGitDir, Depth: args.Depth, IncludeTags: args.IncludeTags, Tags: args.Tags}
 }
 
 func (s *gitSchema) commitTree(ctx context.Context, parent dagql.ObjectResult[*core.GitCommit], args commitTreeArgs) (inst dagql.ObjectResult[*core.Directory], rerr error) {
@@ -3260,50 +3770,41 @@ func (s *gitSchema) commitTree(ctx context.Context, parent dagql.ObjectResult[*c
 		return inst, fmt.Errorf("failed to get current dagql server: %w", err)
 	}
 
-	// Share the pinned recipe with GitRef.tree, even when this commit was
-	// originally selected through a mutable ref's targetCommit.
 	commit := parent.Self()
-	if commit.Repo.Self().DiscardGitDir || args.DiscardGitDir {
-		return pinnedGitTree(ctx, srv, commit.Repo, commit.Ref.SHA, treeArgs{
-			DiscardGitDir: args.DiscardGitDir,
-			Depth:         args.Depth,
-			IncludeTags:   args.IncludeTags,
-		})
-	}
-
-	query, err := core.CurrentQuery(ctx)
-	if err != nil {
-		return inst, err
-	}
-	dir := &core.Directory{
-		Platform: query.Platform(),
-		Dir:      new(core.LazyAccessor[string, *core.Directory]),
-		Snapshot: new(core.LazyAccessor[bkcache.ImmutableRef, *core.Directory]),
-		Lazy:     &core.DirectoryGitCommitTreeLazy{LazyState: core.NewLazyState(), Commit: parent, DiscardGitDir: args.DiscardGitDir, Depth: args.Depth, IncludeTags: args.IncludeTags},
-	}
-	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, dir)
-	if err != nil {
-		return inst, err
-	}
-
-	if _, ok := parent.Self().Repo.Self().Backend.(*core.RemoteGitRepository); ok {
-		ref := &core.GitRef{
-			Repo:    parent.Self().Repo,
-			Backend: parent.Self().Backend,
-			Ref:     parent.Self().Ref,
+	repo := commit.Repo.Self()
+	lazy := &core.DirectoryGitCommitTreeLazy{LazyState: core.NewLazyState(), Commit: parent, DiscardGitDir: args.DiscardGitDir, Depth: args.Depth}
+	var listed *core.GitTags
+	if gitTreeHasTags(repo, args.DiscardGitDir, args.IncludeTags) {
+		var tags core.GitTags
+		if tags, lazy.Tags, err = loadGitTags(ctx, srv, commit.Repo, gitTreeListsUpstream(args.Depth, args.IncludeTags), args.Tags); err != nil {
+			return inst, err
 		}
-		dgst, err := calcGitContentDigest(ref, treeArgs{
-			DiscardGitDir: args.DiscardGitDir,
-			Depth:         args.Depth,
-			IncludeTags:   args.IncludeTags,
-		})
+		listed = &tags
+	} else {
+		shared, err := sharedCheckoutRepository(ctx, srv, repo)
 		if err != nil {
 			return inst, err
 		}
-		dir.Lazy.(*core.DirectoryGitCommitTreeLazy).ContentDigest = dgst
+		if shared.Self() != nil {
+			err := srv.Select(ctx, shared, &inst,
+				dagql.Selector{Field: "commit", Args: []dagql.NamedInput{{Name: "id", Value: dagql.NewString(commit.Ref.SHA)}}},
+				treeSelector(args.treeArgs()),
+			)
+			return inst, err
+		}
+		// Share the pinned recipe with GitRef.tree, even when this commit was
+		// originally selected through a mutable ref's targetCommit.
+		if repo.DiscardGitDir || args.DiscardGitDir {
+			return pinnedGitTree(ctx, srv, commit.Repo, commit.Ref.SHA, args.treeArgs())
+		}
 	}
-
-	return inst, nil
+	if _, ok := repo.Backend.(*core.RemoteGitRepository); ok {
+		ref := &core.GitRef{Repo: commit.Repo, Backend: commit.Backend, Ref: commit.Ref}
+		if lazy.ContentDigest, err = calcGitContentDigest(ref, true, args.Depth, listed); err != nil {
+			return inst, err
+		}
+	}
+	return lazyGitTree(ctx, srv, lazy)
 }
 
 type commitChangesArgs struct {
@@ -3539,6 +4040,18 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return nil, fmt.Errorf("git commit release tag: missing backend")
 	}
 
+	if local, ok := commit.Repo.Self().Backend.(*core.LocalGitRepository); ok && local.Checkout != nil && !ancestor {
+		return liveCheckoutReleaseTag(ctx, commit, local.Checkout, includePreRelease)
+	}
+
+	for _, repo := range []*core.GitRepository{commit.Repo.Self(), ownedUpstream(commit.Repo.Self()).Self()} {
+		if repo == nil {
+			continue
+		}
+		if err := refuseRemoteReplay(ctx, repo); err != nil {
+			return nil, err
+		}
+	}
 	var remoteTags map[string]string
 	if remoteRepo, ok := commit.Repo.Self().Backend.(*core.RemoteGitRepository); ok {
 		// Commits are content-addressed by URL and SHA, so this commit may
@@ -3549,7 +4062,7 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		if err != nil {
 			return nil, err
 		}
-		remoteTags = remotePeeledTagRefs(remote)
+		remoteTags = peeledTagRefs(remote)
 	}
 
 	depth := 1
@@ -3583,32 +4096,28 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 				return err
 			}
 
-			// consulting the remote is best-effort: the repository has none of
-			// the auth wiring a RemoteGitRepository carries, so a private
-			// origin, an SSH remote, or an offline machine would all fail
-			// here - answer from local tags instead
 			remoteName, err := defaultGitFetchRemote(ctx, git)
 			if err != nil {
 				return err
 			}
-			if remoteName != "" {
-				remote, err := lsRemoteOfLocalRepo(ctx, git, remoteName)
-				switch {
-				case err == nil:
-					remoteTags = remotePeeledTagRefs(remote)
-				case ctx.Err() != nil:
-					return context.Cause(ctx)
-				default:
-					slog.Warn("failed to list tags from git remote; using local tags only",
-						"remote", remoteName, "error", err)
+			if upstream := ownedUpstream(commit.Repo.Self()).Self(); upstream != nil {
+				// The storage has none of the tags of the remote it was derived
+				// from, which can be private: ask it with its own credentials.
+				remoteTags, err = bestEffortRemoteTags(ctx, "upstream", upstream.LoadRemote)
+				if err != nil {
+					return err
+				}
+			} else if remoteName != "" {
+				remoteTags, err = bestEffortRemoteTags(ctx, remoteName, func(ctx context.Context) (*gitutil.Remote, error) {
+					return lsRemoteOfLocalRepo(ctx, git, remoteName)
+				})
+				if err != nil {
+					return err
 				}
 			}
 		}
 
-		tags := reconcileGitTagRefs(localTags, remoteTags)
-		tags = semverReleaseTags(tags, includePreRelease)
-		sortGitReleaseTags(tags)
-
+		tags := gitReleaseTags(localTags, remoteTags, includePreRelease)
 		if ancestor {
 			selected = latestReachableGitReleaseTag(ctx, git, commit.Ref.SHA, tags)
 		} else {
@@ -3620,6 +4129,64 @@ func selectGitReleaseTag(ctx context.Context, commit *core.GitCommit, includePre
 		return nil, err
 	}
 	return selected, nil
+}
+
+// liveCheckoutReleaseTag is selectGitReleaseTag for the tags of a live
+// checkout's commit itself. What the client says of the checkout's refs names
+// the commit of each tag, so none of the checkout's objects are read.
+//
+// The checkout's own tags are reconciled with those of its remote named origin,
+// as the ones of its packed repository are: a pack keeps the remotes of the
+// checkout and not which one a branch follows, so defaultGitFetchRemote is always
+// origin there.
+func liveCheckoutReleaseTag(ctx context.Context, commit *core.GitCommit, checkout *core.LiveGitCheckout, includePreRelease bool) (*gitReleaseTag, error) {
+	var remoteTags map[string]string
+	for _, remote := range checkout.State.Remotes {
+		if remote.Name != "origin" {
+			continue
+		}
+		if origin := networkGitRemote(remote.Url); origin != nil {
+			var err error
+			remoteTags, err = bestEffortRemoteTags(ctx, remote.Name, origin.Remote)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return latestDirectGitReleaseTag(commit.Ref.SHA, gitReleaseTags(checkoutTagCommits(checkout.State.Refs), remoteTags, includePreRelease)), nil
+}
+
+// checkoutTagCommits is localPeeledTagRefs for the refs that a client says its
+// checkout has: the commits that its tags lead to, without the tags of anything
+// else.
+func checkoutTagCommits(refs []*gitsession.CheckoutRef) map[string]string {
+	tags := map[string]string{}
+	for _, ref := range refs {
+		switch {
+		case !strings.HasPrefix(ref.Name, "refs/tags/"):
+		case ref.ObjectType == "commit":
+			tags[ref.Name] = ref.Sha
+		case ref.PeeledType == "commit":
+			tags[ref.Name] = ref.PeeledSha
+		}
+	}
+	return tags
+}
+
+// bestEffortRemoteTags lists the tags of a remote that a local repository names.
+// The repository has none of the auth wiring a RemoteGitRepository carries, so
+// a private origin, an SSH remote, or an offline machine would all fail here:
+// the caller then answers from local tags alone.
+func bestEffortRemoteTags(ctx context.Context, name string, list func(context.Context) (*gitutil.Remote, error)) (map[string]string, error) {
+	remote, err := list(ctx)
+	if err == nil {
+		return peeledTagRefs(remote), nil
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	slog.Warn("failed to list tags from git remote; using local tags only", "remote", name, "error", err)
+	return nil, nil
 }
 
 func localPeeledTagRefs(ctx context.Context, git *gitutil.GitCLI) (map[string]string, error) {
@@ -3658,7 +4225,7 @@ func localPeeledTagRefs(ctx context.Context, git *gitutil.GitCLI) (map[string]st
 	return tags, nil
 }
 
-func remotePeeledTagRefs(remote *gitutil.Remote) map[string]string {
+func peeledTagRefs(remote *gitutil.Remote) map[string]string {
 	tags := map[string]string{}
 	if remote == nil {
 		return tags
@@ -3720,14 +4287,34 @@ func defaultGitFetchRemote(ctx context.Context, git *gitutil.GitCLI) (string, er
 // what lies inside the Directory, and nothing else.
 func lsRemoteOfLocalRepo(ctx context.Context, git *gitutil.GitCLI, remoteName string) (*gitutil.Remote, error) {
 	if out, err := git.Run(ctx, "remote", "get-url", remoteName); err == nil {
-		if url, err := gitutil.ParseURL(strings.TrimSpace(string(out))); err == nil {
-			switch url.Scheme {
-			case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.GitProtocol:
-				return (&core.RemoteGitRepository{URL: url}).Remote(ctx)
-			}
+		if remote := networkGitRemote(strings.TrimSpace(string(out))); remote != nil {
+			return remote.Remote(ctx)
 		}
 	}
 	return git.LsRemote(ctx, remoteName)
+}
+
+// networkGitRemote is the engine's own remote git for a URL that is on a network
+// (see lsRemoteOfLocalRepo), and nil for any other.
+func networkGitRemote(rawURL string) *core.RemoteGitRepository {
+	url, err := gitutil.ParseURL(rawURL)
+	if err != nil {
+		return nil
+	}
+	switch url.Scheme {
+	case gitutil.HTTPProtocol, gitutil.HTTPSProtocol, gitutil.GitProtocol:
+		return &core.RemoteGitRepository{URL: url}
+	default:
+		return nil
+	}
+}
+
+// gitReleaseTags are the release tags among a repository's own tags and those of
+// its remote, the latest first.
+func gitReleaseTags(localTags, remoteTags map[string]string, includePreRelease bool) []gitReleaseTag {
+	tags := semverReleaseTags(reconcileGitTagRefs(localTags, remoteTags), includePreRelease)
+	sortGitReleaseTags(tags)
+	return tags
 }
 
 func reconcileGitTagRefs(localTags, remoteTags map[string]string) []gitReleaseTag {
@@ -3987,11 +4574,15 @@ func (s *gitSchema) latest(
 		return inst, err
 	}
 
-	lockResolution := resolveLookupFromLoadedLock(
+	lockResolution, err := resolveLookupFromLoadedLock(
+		ctx,
 		lookupLock,
 		workspace.LockOperationGitLatest,
 		lockInputs,
 	)
+	if err != nil {
+		return inst, err
+	}
 	var selectedRef string
 	if lockResolution.Pin != "" {
 		selectedRef = lockResolution.Pin
@@ -4003,6 +4594,9 @@ func (s *gitSchema) latest(
 			return inst, fmt.Errorf("%s lock value: %w", workspace.LockOperationGitLatest, err)
 		}
 	} else {
+		if err := refuseRemoteReplay(ctx, repo); err != nil {
+			return inst, err
+		}
 		remote, err := repo.LoadRemote(ctx)
 		if err != nil {
 			return inst, err
@@ -4017,15 +4611,8 @@ func (s *gitSchema) latest(
 		}
 		selectedRef = ref.Name
 
-		if lockResolution.ShouldWrite && lookupLock != nil {
-			if err := lookupLock.SetLookup(
-				workspace.CoreLockNamespace,
-				workspace.LockOperationGitLatest,
-				lockInputs,
-				selectedRef,
-			); err != nil {
-				return inst, fmt.Errorf("set lock entry for %s: %w", workspace.LockOperationGitLatest, err)
-			}
+		if err := recordResolvedLookup(ctx, lookupLock, lockResolution, workspace.LockOperationGitLatest, lockInputs, selectedRef); err != nil {
+			return inst, err
 		}
 	}
 

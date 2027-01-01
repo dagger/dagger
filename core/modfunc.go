@@ -830,7 +830,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		ctxArgVals := make([]*argInput, len(ctxArgs))
 		for i, arg := range ctxArgs {
 			eg.Go(func() error {
-				ctxVal, err := fn.loadContextualArg(ctx, srv, arg)
+				ctxVal, err := fn.loadContextualArg(dagql.WithKeyedReads(ctx), srv, arg)
 				if err != nil {
 					return fmt.Errorf("load contextual arg %q: %w", arg.Name, err)
 				}
@@ -926,6 +926,10 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 // setDeclaredClientsInputs puts the clients declared for mod into the cache
 // identity of req, a call whose work runs mod's code.
 func setDeclaredClientsInputs(ctx context.Context, mod *Module, req *dagql.CallRequest) error {
+	// The declarations decide what mod's code may serve, whichever call runs it. The
+	// call's key says what they are, and whoever makes the call again reads them again
+	// for it, so they are no read of the run that makes the call.
+	ctx = dagql.WithoutReadState(ctx)
 	clientsDigest, err := declaredClientsDigest(ctx, mod)
 	if err != nil {
 		return err
@@ -970,6 +974,10 @@ func (fn *ModuleFunction) setEnvSettingArgs(ctx context.Context, envArgs []*Func
 	if err != nil {
 		return fmt.Errorf("access main client: %w", err)
 	}
+	// Only the key of the call names the values, and not that of the run that
+	// makes the call. No later call can read them again for it: the client whose
+	// environment they are of is this session's.
+	dagql.MarkUnverifiableRead(ctx)
 	mainCtx := engine.ContextWithClientMetadata(ctx, mainClient)
 	for _, arg := range envArgs {
 		name, _ := fn.envSetting(arg)

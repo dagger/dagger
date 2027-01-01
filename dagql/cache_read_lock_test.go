@@ -3,6 +3,7 @@ package dagql
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +21,9 @@ func lockHook(base string, slot AnyResult, asked *atomic.Int32, identity func(co
 			call.WorkspaceLockIdentity = func(ctx context.Context) (string, error) {
 				asked.Add(1)
 				return identity(ctx)
+			}
+			call.WorkspaceLockPin = func(context.Context, string) (string, bool, error) {
+				return "", false, errors.New("nothing asks what the lock pins as the function runs")
 			}
 		}
 		return call, nil
@@ -43,16 +47,15 @@ func (h *collectorTest) lockLookup(ctx context.Context, name string, other AnyRe
 }
 
 // A function that read the workspace lock has one step that reads it, whatever
-// the number of lookups the lock pinned, and whatever else it read: the step's
-// answer is the identity of the lock, told once, and the term the function's
-// result has is that lock's.
+// the number of calls that read all of it, and whatever else it read: the step's
+// answer is the identity of the lock, and the term the function's result has is that lock's.
 func TestAFunctionThatReadTheWorkspaceLockHasOneStepThatReadsIt(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
 	ws := h.published("ws", 1)
 	other := h.published("other", 2)
 	var asked atomic.Int32
-	lock := digest.FromString("lock-a").String()
+	lock := digest.FromString("lock").String()
 	hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return lock, nil })
 
 	res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
@@ -63,7 +66,7 @@ func TestAFunctionThatReadTheWorkspaceLockHasOneStepThatReadsIt(t *testing.T) {
 	})
 
 	require.Empty(t, decided.ReadUnrecorded)
-	require.EqualValues(t, 1, asked.Load(), "the lock was told once, for two lookups")
+	require.EqualValues(t, 1, asked.Load(), "the lock was told once")
 	plan := h.onlyPlan(hook)
 	require.Len(t, plan.Steps, 2, "the file and the lock")
 	// the answers of the steps, in the order the plan has them, for a lock
@@ -91,8 +94,8 @@ func TestAFunctionThatReadTheWorkspaceLockHasOneStepThatReadsIt(t *testing.T) {
 }
 
 // A function that read the lock where nothing can tell it apart has no record.
-// What it read that the plan cannot check, and what ends the function's chance
-// of a record, outranks the step: the lock is not even asked for.
+// One that did what no plan makes again at another commit has one that answers the same
+// call alone, which reads the lock again: the call's key doesn't say which it is.
 func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *testing.T) {
 	t.Parallel()
 	identity := func(lock string) func(context.Context) (string, error) {
@@ -108,6 +111,7 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 		pinCaller bool
 		code      string
 		asked     int32
+		same      bool
 	}{
 		{
 			name:  "a hook that has no way to tell it",
@@ -127,25 +131,28 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 			asked:    1,
 		},
 		{
-			name:     "a lock that is a file of a host",
+			name:     "a lock read by what also reads what no plan can check",
 			identity: identity(digest.FromString("lock").String()),
 			also:     []func(context.Context){MarkUncheckableRead},
 			code:     ReadUnrecordedUncheckableRead,
-			asked:    0,
+			asked:    1,
+			same:     true,
 		},
 		{
 			name:     "a lock read by what also reads the commit from outside its inputs",
 			identity: identity(digest.FromString("lock").String()),
 			also:     []func(context.Context){MarkAmbientRevision},
 			code:     ReadUnrecordedAmbientRevision,
-			asked:    0,
+			asked:    1,
+			same:     true,
 		},
 		{
 			name:      "a lock read by a field that runs module functions",
 			identity:  identity(digest.FromString("lock").String()),
 			pinCaller: true,
 			code:      ReadUnrecordedPinCaller,
-			asked:     0,
+			asked:     1,
+			same:      true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,7 +180,8 @@ func TestAFunctionThatReadAWorkspaceLockThatCannotBeToldApartHasNoRecord(t *test
 			})
 
 			plans, _ := h.plans(hook.base)
-			require.Empty(t, plans, "the function has no record")
+			require.Empty(t, plans, "the function has no record that answers a call at another commit")
+			require.Equal(t, tc.same, decided.ReuseRecorded, "whether it has one for the same call")
 			require.Equal(t, CacheOutcomeExecuted, decided.Outcome)
 			require.Equal(t, tc.code, decided.ReadUnrecorded)
 			require.Equal(t, "lookup", decided.ReadUnrecordedCall)
@@ -277,4 +285,102 @@ func TestAnUncachedCallThatReadTheWorkspaceLockGivesTheFunctionTheStep(t *testin
 	require.Len(t, plan.Steps, 1)
 	require.Equal(t, ReadStepWorkspaceLock, plan.Steps[0].Kind)
 	require.EqualValues(t, 1, asked.Load())
+}
+
+// A call that a plan makes again covers what it read of the lock, so it gives the function
+// no step for it. It covers what it read of the commit that the function runs at as well,
+// which the call made again reads of the commit that the plan is made again for.
+func TestACallThatIsMadeAgainCoversWhatItReads(t *testing.T) {
+	t.Parallel()
+	for name, read := range map[string]func(context.Context){
+		"all of the lock": MarkWorkspaceLockRead,
+		"a lookup":        func(ctx context.Context) { MarkWorkspaceLookup(ctx, "ref", "3", false) },
+		"the commit":      MarkAmbientRevision,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			recv := h.published("other", 2)
+			var asked atomic.Int32
+			hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return "lock", nil })
+
+			res, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+				req := sessionKeyed(h.request("ref", recv))
+				req.ReadMetadata.Repeatable = true
+				_, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+					MarkExternalRead(ctx)
+					read(ctx)
+					return cacheTestIntResult(req.ResultCall, 3), nil
+				})
+				require.NoError(t, err)
+				return nil
+			})
+
+			require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+			plan := h.onlyPlan(hook)
+			require.Len(t, plan.Steps, 1)
+			require.Equal(t, ReadStepCall, plan.Steps[0].Kind)
+			require.Zero(t, asked.Load())
+			require.Equal(t, []sharedResultID{resultID(res)}, h.find(hook.base, plan, h.answer(3)))
+		})
+	}
+}
+
+// What a workspace's lock pins is nothing the key of a function names, so a function that
+// looked something up in one runs in a workspace whose lock is another, and is answered by
+// what it returned under each. That holds whether the lookup says that what it finds is
+// nothing of the world, as one of an image's tag does, or is made by a call that the
+// function makes and that every session shares.
+func TestAFunctionIsNotAnsweredByItsKeyUnderAnotherLock(t *testing.T) {
+	t.Parallel()
+	for _, lookup := range []string{"image", "base"} {
+		t.Run(lookup, func(t *testing.T) {
+			t.Parallel()
+			w := newServeWorld(t)
+			var bases atomic.Int32
+			Fields[cacheTestQuery]{
+				NodeFunc("image", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
+					MarkWorkspaceLockRead(ctx)
+					w.mu.Lock()
+					defer w.mu.Unlock()
+					return NewInt(w.pinsAt[1]["image"]), nil
+				}).WithInput(PerSessionInput).World(WorldNeutral),
+				NodeFunc("base", func(ctx context.Context, _ ObjectResult[cacheTestQuery], _ struct{}) (Int, error) {
+					bases.Add(1)
+					var out Int
+					err := w.srv.Select(ctx, w.srv.Root(), &out, Selector{Field: "image"})
+					return out, err
+				}),
+			}.Install(w.srv)
+			pulls := NodeFunc("pulls", func(ctx context.Context, _ ObjectResult[*cacheTestObject], _ struct{ Tag string }) (Int, error) {
+				run := int(w.fns.Add(1))
+				var out Int
+				err := w.srv.Select(context.WithValue(ctx, activeCommit{}, 1), w.srv.Root(), &out, Selector{Field: lookup})
+				return NewInt(run*1000 + int(out)), err
+			})
+			pulls.Spec.ReadMetadata.PlanHook = &serveHook{w: w, base: digest.FromString("pulls")}
+			Fields[*cacheTestObject]{pulls}.Install(w.srv)
+
+			for i, tc := range []struct {
+				lock      string
+				pin, want int
+				hit       bool
+			}{
+				{"one", 5, 1005, false},
+				{"one", 5, 1005, true},
+				{"two", 6, 2006, false},
+				{"two", 6, 2006, true},
+				{"one", 5, 1005, true},
+			} {
+				w.setLock(1, tc.lock, map[string]int{"image": tc.pin})
+				got, res := w.valueIn(w.session(fmt.Sprint("session-", i), false), 1, "pulls", "t")
+				require.Equal(t, tc.want, got, i)
+				require.Equal(t, tc.hit, res.HitCache(), i)
+			}
+			if lookup == "base" {
+				require.EqualValues(t, 2, bases.Load(), "the call that the function makes is not found by its key either")
+			}
+		})
+	}
 }

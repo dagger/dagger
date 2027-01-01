@@ -52,7 +52,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 
 	dagql.Fields[*core.File]{
 		dagql.NodeFunc("sync", s.sync).
-			DoNotCache(syncDoNotCacheReason).
+			DoNotCache(syncDoNotCacheReason).World(dagql.WorldNeutral).
 			Doc(`Force evaluation in the engine.`).
 			Args(
 				dagql.Arg("keyByContent").View(AfterVersion("v1.0.0-beta.26")).Doc(`Also key the file by its content, so that what consumes it is cached across any two recipes that produce the same file. This hashes the file unless it already has a content key.`),
@@ -109,7 +109,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 				dagql.Arg("firstFrom").Doc(`Replace the first match starting from the specified line.`),
 			),
 		dagql.NodeFunc("export", s.export).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(AllVersion).
 			DoNotCache("Writes to the local host.").
 			Doc(`Writes the file to a file path on the host.`).
@@ -120,7 +120,7 @@ func (s *fileSchema) Install(srv *dagql.Server) {
 				path, in which case the file will be created in that directory.`),
 			),
 		dagql.NodeFunc("export", s.exportLegacy).
-			WithInput(dagql.PerClientInput).
+			WithInput(dagql.PerClientInput).World(dagql.WorldNeutral).
 			View(BeforeVersion("v0.12.0")).
 			Extend(),
 		dagql.NodeFunc("withTimestamps", s.withTimestamps).FollowsFromInputs().

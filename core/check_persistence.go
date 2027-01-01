@@ -23,7 +23,6 @@ type persistedCheck struct {
 	Address         string                `json:"address,omitempty"`
 	CollectionItem  bool                  `json:"collectionItem,omitempty"`
 	Inputs          []persistedCheckInput `json:"inputs,omitempty"`
-	CacheTTL        int64                 `json:"cacheTTL,omitempty"`
 	Failure         string                `json:"failure,omitempty"`
 	Completed       bool                  `json:"completed,omitempty"`
 	Passed          bool                  `json:"passed,omitempty"`
@@ -72,7 +71,6 @@ func (c *Check) EncodePersistedObject(_ context.Context, enc *dagql.PersistEncod
 		Address:         c.Address,
 		CollectionItem:  c.CollectionItem,
 		RemoteArguments: json.RawMessage(c.RemoteArguments),
-		CacheTTL:        c.CacheTTL,
 		Failure:         c.Failure,
 		Completed:       c.Completed,
 		Passed:          c.Passed,
@@ -261,7 +259,6 @@ func (*Check) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecod
 		Address:         payload.Address,
 		CollectionItem:  payload.CollectionItem,
 		RemoteArguments: JSON(payload.RemoteArguments),
-		CacheTTL:        payload.CacheTTL,
 		Failure:         payload.Failure,
 		Completed:       payload.Completed,
 		Passed:          payload.Passed,

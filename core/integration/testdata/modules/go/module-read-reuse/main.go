@@ -34,6 +34,16 @@ func (m *Probe) Head(ctx context.Context, ws *dagger.Workspace) (string, error) 
 	return rand.Text() + ":" + sha, nil
 }
 
+// GitConfig reads the .git of the workspace it is given, which has what the config
+// says of its remotes and none of the files that the workspace has besides HEAD.
+func (m *Probe) GitConfig(ctx context.Context, ws *dagger.Workspace) (string, error) {
+	config, err := ws.Git().Directory().File("config").Contents(ctx)
+	if err != nil {
+		return "", err
+	}
+	return rand.Text() + ":" + strings.Join(strings.Fields(config), " "), nil
+}
+
 // Note reads a file of the workspace its module is loaded from, which the
 // commit decides, without being given the workspace.
 func (m *Probe) Note(ctx context.Context) (string, error) {
@@ -278,6 +288,12 @@ func (m *Probe) ServeAddressThenDepNote(ctx context.Context, address string) (st
 // Nested is the result of a function of a module this module depends on.
 func (m *Probe) Nested(ctx context.Context) (string, error) {
 	return dag.Dep().Pure(ctx)
+}
+
+// NestedDefault is the result of a function of a module this module depends on, which
+// reads a file that this one doesn't name.
+func (m *Probe) NestedDefault(ctx context.Context) (string, error) {
+	return dag.Dep().NoteByDefault(ctx)
 }
 
 // Sourced is the result of a function of a module this module depends on,

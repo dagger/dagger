@@ -84,7 +84,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Artifacts]{
 		dagql.NodeFunc("asExpertise", s.asExpertise).View(AllVersion).Doc("Convert the selection to expertise without running the functions. Each must take one LLM! argument and return LLM!; any other arguments must be optional or auto-filled. Agent arguments receive the agent that owns the conversation. A module load failure fails with its load error."),
 		dagql.NodeFunc("asGenerators", s.asGenerators).View(AllVersion).Doc("Convert the selection to Generators without running them. Fail if any artifact is not a Generator. Module load failures are skipped: generating can repair them."),
-		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
+		dagql.NodeFunc("asChecks", s.asChecks).View(AllVersion).DoNotCache("Each selection gets checks that run per their own cache policy.").World(dagql.WorldInherited).Doc("Convert the selection to Checks. Fail if any artifact is not a Check. A module load failure is a Check that fails with its load error. Does not apply command filters or run the checks."),
 		dagql.NodeFunc("asChangesets", s.asChangesets).View(AllVersion).Doc("Convert the selection to Changesets. Fail if any artifact is not a Changeset; a module load failure fails with its load error. Does not apply command filters."),
 		dagql.NodeFunc("asServices", s.asServices).View(AllVersion).Doc("Convert the selection to Services. Fail if any artifact is not a Service; a module load failure fails with its load error. Does not apply command filters or start the services."),
 		dagql.Func("dimensionDefinitions", s.dimensionDefinitions).FollowsFromInputs().View(AllVersion).Doc("List dimensions on the selected schema paths, including empty collections. Does not read runtime values."),
@@ -106,7 +106,7 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			Args(dagql.Arg("all").Doc("Include dimensions of selected matrices with no rows.")),
 		dagql.Func("dimensionKeys", s.dimensionKeys).View(AllVersion).Doc("List keys represented in this selection for the given dimension, sorted with no duplicates."),
 		dagql.NodeFunc("matrices", s.matrices).FollowsFromInputs().View(AllVersion).Doc("List matrices from the selected schema, including empty collections, without resolving collection keys. Module load failures have no matrix."),
-		keptFromContent(dagql.Func("items", s.items).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
+		keptFromContent(dagql.FuncWithDynamicInputs("items", s.items, s.itemsCacheKey).View(AllVersion), artifactsFromContent).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		dagql.NodeFunc("one", s.selectionOne).View(AllVersion).Doc("Require exactly one artifact from the selected items snapshot; fail if there are zero or multiple matches."),
 		dagql.Func("uri", s.uri).Doc("The DAG address that selects this whole selection: filterUri(uri) selects the same set."),
 	}.Install(srv)
@@ -146,6 +146,9 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 		Description: "Evaluate the target in the workspace that supplied this artifact.",
 		ViewFilter:  AfterVersion("v1.0.0-0"),
 		DoNotCache:  "Evaluate the field with its own cache policy.",
+		ReadMetadata: dagql.ReadMetadata{
+			World: dagql.WorldInherited,
+		},
 	}, s.value)
 }
 
@@ -405,8 +408,21 @@ func (*artifactsSchema) matrixCount(ctx context.Context, matrix *core.ArtifactMa
 	return count, nil
 }
 
+// itemsCacheKey names the lock of the client's workspace in the key of a listing: the
+// functions of the collections that it evaluates look things up in that one, whichever
+// workspace the artifacts are of.
+func (*artifactsSchema) itemsCacheKey(ctx context.Context, _ dagql.ObjectResult[*core.Artifacts], _ struct{}, req *dagql.CallRequest) error {
+	return core.KeyByWorkspaceLock(ctx, req)
+}
+
 func (*artifactsSchema) items(ctx context.Context, parent *core.Artifacts, _ struct{}) (core.ArtifactItems, error) {
-	items, err := keptExpansion(ctx, parent.Items)
+	ctx = dagql.WithWorkspaceLockKeyed(ctx)
+	// Items evaluates the selection's collections to list what they hold, so
+	// the list is kept only as long as each of those evaluations would give the
+	// same result: another session, even one open at the same time, lists the
+	// items its own evaluations return.
+	dagql.StandForCalls(ctx)
+	items, err := parent.Items(ctx)
 	return core.ArtifactItems{Array: items}, err
 }
 

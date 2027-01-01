@@ -1176,12 +1176,16 @@ func gitCommitDirectory(ctx context.Context, parent dagql.ObjectResult[*GitRef],
 	if err := srv.Select(ctx, merged.Self().After, &applied, dagql.Selector{Field: "changes", Args: []dagql.NamedInput{{Name: "from", Value: dagql.NewID[*Directory](treeID)}}}); err != nil {
 		return nil, err
 	}
-	var base dagql.ObjectResult[*Directory]
-	if err := srv.Select(ctx, parent, &base,
+	var head dagql.ObjectResult[*GitRef]
+	if err := srv.Select(ctx, parent, &head,
 		dagql.Selector{Field: "asWorkspace"},
 		dagql.Selector{Field: "git"},
-		dagql.Selector{Field: "__checkout"},
+		dagql.Selector{Field: "head"},
 	); err != nil {
+		return nil, err
+	}
+	base, err := GitStorageCheckout(ctx, srv, head)
+	if err != nil {
 		return nil, err
 	}
 	return GitCommitChangeset(ctx, base, applied.Self(), opts)

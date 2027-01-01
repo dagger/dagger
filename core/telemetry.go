@@ -960,7 +960,7 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
 	attrs = appendCallExtrasAttr(ctx, attrs, req, reuseDeclined)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
-	return appendReuseDeclinedAttr(attrs, reuseDeclined)
+	return appendReuseDeclinedAttr(attrs, req.CacheEvidence, reuseDeclined)
 }
 
 // appendCallExtrasAttr stamps the extra digests of the call's own request
@@ -1004,12 +1004,17 @@ func appendDigestAttr(attrs []attribute.KeyValue, key string, dig digest.Digest)
 // caller's alone (dagql.DeclineReuse). It doesn't wait for a cache decision:
 // the span reports the request's recipe and the output the call returned
 // whatever the evidence is, and a reader must never read the one as an
-// answer to the other when the call declined reuse.
-func appendReuseDeclinedAttr(attrs []attribute.KeyValue, reuseDeclined bool) []attribute.KeyValue {
+// answer to the other when the call declined reuse. A cache decision can add that
+// a later call is answered by what was recorded of the call.
+func appendReuseDeclinedAttr(attrs []attribute.KeyValue, ev *dagql.CacheDecision, reuseDeclined bool) []attribute.KeyValue {
 	if !reuseDeclined {
 		return attrs
 	}
-	return append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))
+	attrs = append(attrs, attribute.String(telemetryattrs.CacheReuseDeclinedAttr, "true"))
+	if ev != nil && ev.ReuseRecorded {
+		attrs = append(attrs, attribute.String(telemetryattrs.CacheReuseRecordedAttr, "true"))
+	}
+	return attrs
 }
 
 // appendFollowsFromInputsAttr stamps the declaration that the call's result

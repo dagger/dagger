@@ -3,11 +3,13 @@ package dagql
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +31,81 @@ func (h *collectorTest) effect(ctx context.Context, name, answer string, resolve
 		return cacheTestIntResult(req.ResultCall, 0), nil
 	})
 	require.NoError(h.t, err)
+}
+
+// A call that changes what the client is served is made again after the reads that the
+// function made before it, which can be why it was made, whatever it read itself, and
+// before the calls that followed. One of those can be of what it served, and takes no
+// result of its that would have the plan make it later.
+func TestAClientEffectIsMadeAgainWhereTheFunctionMadeIt(t *testing.T) {
+	t.Parallel()
+	for name, reads := range map[string]func(context.Context){
+		"it read the commit": nil,
+		"it read the lock":   MarkWorkspaceLockRead,
+		"it read the world": func(ctx context.Context) {
+			MarkExternalRead(ctx)
+			MarkWorkspaceLockRead(ctx)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newCollectorTest(t)
+			ws := h.published("ws", 1)
+			var asked atomic.Int32
+			hook := lockHook("fn", ws, &asked, func(context.Context) (string, error) { return "lock", nil })
+			_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+				for i := range 5 {
+					h.call(ctx, h.request("before", ws, strArg("name", fmt.Sprint(i))), 2+i)
+				}
+				h.effect(ctx, "a", digest.FromString("served:a").String(), reads)
+				for i := range 5 {
+					h.call(ctx, h.request("ofWhatIsServed", ws, strArg("name", fmt.Sprint(i))), 8+i)
+				}
+				return nil
+			})
+			require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+			var fields []string
+			for _, step := range h.onlyPlan(hook).Steps {
+				if step.Kind == ReadStepCall {
+					fields = append(fields, step.Field)
+				}
+			}
+			want := slices.Concat(slices.Repeat([]string{"before"}, 5), []string{"serve"}, slices.Repeat([]string{"ofWhatIsServed"}, 5))
+			require.Equal(t, want, fields)
+		})
+	}
+}
+
+// A call that was made before one that changes what the client is served, and returned
+// after that one was made, can be of what it served: the plan makes it again later.
+func TestACallThatHadNotReturnedIsMadeAgainAfterTheClientEffect(t *testing.T) {
+	t.Parallel()
+	h := newCollectorTest(t)
+	ws := h.published("ws", 1)
+	hook := newReadHook("fn", ws)
+	h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		started, finish := make(chan struct{}), make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			req := h.request("read", ws)
+			_, err := h.callWith(ctx, req, func(context.Context) (AnyResult, error) {
+				close(started)
+				<-finish
+				return cacheTestIntResult(req.ResultCall, 7), nil
+			})
+			assert.NoError(t, err)
+		})
+		<-started
+		h.effect(ctx, "a", digest.FromString("served:a").String(), func(context.Context) {
+			close(finish)
+			wg.Wait()
+		})
+		return nil
+	})
+	steps := h.onlyPlan(hook).Steps
+	require.Len(t, steps, 2)
+	require.Equal(t, "serve", steps[0].Field)
+	require.Equal(t, "read", steps[1].Field)
 }
 
 // A call that changes what the client is served is a step with the answer its
@@ -137,11 +214,10 @@ func TestTheCallsAClientEffectMakesAreNoStepsAndPinNothing(t *testing.T) {
 	require.Equal(t, "serve", decided.ReadUnrecordedCall)
 }
 
-// Steps that change what the client is served are made again before the others
-// that take no result of a step, whatever order the function's calls returned
-// in, so that the calls that follow find what they served, and one set of
-// reads is one plan.
-func TestClientEffectsAreMadeAgainFirstInAnOrderThatDoesNotDependOnTheCalls(t *testing.T) {
+// The steps that change what the client is served, where the function made them together,
+// and those that follow them, are each made again in an order that doesn't depend on that
+// of the function's calls, so that one set of reads is one plan.
+func TestClientEffectsMadeTogetherAreMadeAgainInAnOrderThatDoesNotDependOnTheCalls(t *testing.T) {
 	t.Parallel()
 	h := newCollectorTest(t)
 	ws := h.published("ws", 1)
@@ -149,27 +225,19 @@ func TestClientEffectsAreMadeAgainFirstInAnOrderThatDoesNotDependOnTheCalls(t *t
 
 	const reads = 12
 	hook := newReadHook("fn", ws)
-	run := func(tag string, effectsFirst bool, names []string) {
+	run := func(tag, first, second string, order func(i int) int) {
 		h.function(hook, "fn", func(ctx context.Context) AnyResult {
-			serve := func() {
-				for _, name := range names {
-					h.effect(ctx, name, answer(name), nil)
-				}
-			}
-			if effectsFirst {
-				serve()
-			}
+			h.effect(ctx, first, answer(first), func(context.Context) {
+				h.effect(ctx, second, answer(second), nil)
+			})
 			for i := range reads {
-				h.call(ctx, h.request(fmt.Sprintf("r%d", i), ws), i)
-			}
-			if !effectsFirst {
-				serve()
+				h.call(ctx, h.request(fmt.Sprintf("r%d", order(i)), ws), order(i))
 			}
 			return nil
 		}, strArg("tag", tag))
 	}
-	run("one", true, []string{"a", "b"})
-	run("two", false, []string{"b", "a"})
+	run("one", "a", "b", func(i int) int { return i })
+	run("two", "b", "a", func(i int) int { return reads - 1 - i })
 
 	plans, terms := h.plans(hook.base)
 	require.Len(t, plans, 1, "the same reads, whatever order the calls were made in")
@@ -178,6 +246,29 @@ func TestClientEffectsAreMadeAgainFirstInAnOrderThatDoesNotDependOnTheCalls(t *t
 	require.Len(t, steps, 2+reads)
 	for i, step := range steps {
 		require.Equal(t, i < 2, step.Field == "serve", "step %d is %s", i, step.Field)
+		require.Equal(t, i > 2, step.WithPrevious, "step %d is %s: each that serves is made by itself", i, step.Field)
+	}
+}
+
+// A call that changes what the client is served, made after another had returned, is made
+// again after it: the function makes no other call where the first one fails.
+func TestClientEffectsMadeInTurnAreMadeAgainInTurn(t *testing.T) {
+	t.Parallel()
+	for _, names := range [][]string{{"a", "b", "c"}, {"c", "b", "a"}, {"b", "c", "a"}} {
+		h := newCollectorTest(t)
+		hook := newReadHook("fn", h.published("ws", 1))
+		h.function(hook, "fn", func(ctx context.Context) AnyResult {
+			for _, name := range names {
+				h.effect(ctx, name, digest.FromString("served:"+name).String(), nil)
+			}
+			return nil
+		})
+		var served []string
+		for _, step := range h.onlyPlan(hook).Steps {
+			require.Len(t, step.Args, 1)
+			served = append(served, step.Args[0].Value.Lit.StringValue)
+		}
+		require.Equal(t, names, served)
 	}
 }
 
@@ -199,7 +290,7 @@ func TestAClientEffectInsideAResolverMarksTheCallThatMadeIt(t *testing.T) {
 			return cacheTestIntResult(req.ResultCall, 0), nil
 		})
 		require.NoError(t, err)
-		require.Equal(t, declared, marks.load()&readMarkAmbientRevision != 0, "declared: %v", declared)
+		require.Equal(t, declared, marks.load().bits&readMarkAmbientRevision != 0, "declared: %v", declared)
 	}
 }
 
@@ -397,7 +488,7 @@ func newEffectWorld(t *testing.T) *effectWorld {
 }
 
 // A plan that serves a module and calls a function of it is made again at
-// another commit: the serving is made again first, the call is made on the
+// another commit: the serving is made again, the call is made on the
 // schema that holds what was served, and the call is answered from the record
 // when the served module is the same one. A module that is another at that
 // commit, or a call that says nothing of what it served, leaves the function to
@@ -433,12 +524,21 @@ func TestAPlanThatServesAModuleIsMadeAgainOnTheSchemaThatHoldsIt(t *testing.T) {
 	require.False(t, res.HitCache())
 	require.EqualValues(t, 2, w.fns.Load())
 
+	// the file that the function read first says to serve nothing: nothing is
+	// served to find out
+	w.set(5, map[string]int{"a": 5, "mode": 2})
+	serves := w.serves.Load()
+	unserved, res := w.value(5, "fnServes", "t")
+	require.Equal(t, 3005, unserved)
+	require.False(t, res.HitCache())
+	require.Equal(t, serves, w.serves.Load(), "the plan was made again up to the read before the serving")
+
 	// a call that reports nothing of what it did cannot be compared
 	w.silent.Store(true)
 	fourth, res := w.value(4, "fnServes", "t")
-	require.Equal(t, 3005, fourth)
+	require.Equal(t, 4005, fourth)
 	require.False(t, res.HitCache())
-	require.EqualValues(t, 3, w.fns.Load())
+	require.EqualValues(t, 4, w.fns.Load())
 }
 
 // Each plan of a call is made again as the module of the call sees it as it
@@ -471,8 +571,9 @@ func TestAClientEffectStepIsMadeAgainWithTheAnswerItReports(t *testing.T) {
 	w.set(1, map[string]int{"a": 5, "mode": 1})
 	w.value(1, "fnServes", "t")
 	plan := w.onlyPlan(&readHook{base: digest.FromString("fnServes")})
-	step := plan.Steps[0]
-	require.Equal(t, "serve", step.Field)
+	at := slices.IndexFunc(plan.Steps, func(step ReadStep) bool { return step.Field == "serve" })
+	require.GreaterOrEqual(t, at, 0)
+	step := plan.Steps[at]
 
 	call := &ReadPlanCall{
 		Server: func(context.Context) (*Server, error) { return w.srv, nil },
@@ -482,12 +583,12 @@ func TestAClientEffectStepIsMadeAgainWithTheAnswerItReports(t *testing.T) {
 		},
 	}
 	results := make([]AnyResult, len(plan.Steps))
-	_, tainted, noted, err := w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false)
+	_, tainted, noted, err := w.replay(call).step(call.Context(w.ctx), step, results, false)
 	require.NoError(t, err)
-	require.True(t, tainted, "what the call served is the commit's")
+	require.False(t, tainted, "the plan compares what the call served")
 	require.Equal(t, digest.FromString("serve:m:1").String(), noted)
 
 	w.silent.Store(true)
-	_, _, _, err = w.c.replayReadStep(call.Context(w.ctx), "test-session", call, step, results, false) //nolint:dogsled // only the refusal is checked
+	_, _, _, err = w.replay(call).step(call.Context(w.ctx), step, results, false) //nolint:dogsled // only the refusal is checked
 	require.ErrorContains(t, err, "reported no answer")
 }

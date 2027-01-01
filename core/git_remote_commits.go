@@ -9,6 +9,7 @@ import (
 	"github.com/containerd/containerd/v2/core/mount"
 	telemetry "github.com/dagger/otel-go"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/slog"
 	"github.com/dagger/dagger/engine/wcprof"
 	"github.com/dagger/dagger/util/gitutil"
@@ -37,7 +38,7 @@ func (repo *RemoteGitRepository) mirroredCommit(ctx context.Context, sha string)
 	if raw == nil {
 		return nil
 	}
-	if _, err := repo.Remote(ctx); err != nil {
+	if _, err := repo.Remote(dagql.WithoutWorldReads(ctx)); err != nil {
 		logger.Debug("the remote did not list; not serving a commit from its blobless git mirror",
 			"remote", repo.URL.RedactedRemote(), "error", err)
 		return nil

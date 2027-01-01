@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/dagger/dagger/util/gitutil"
 	"github.com/dagger/dagger/util/hashutil"
 	telemetry "github.com/dagger/otel-go"
 	"github.com/opencontainers/go-digest"
@@ -2126,7 +2127,7 @@ func (src *ModuleSource) LoadContextDir(
 
 	// A bound workspace may carry edits, such as an agent's overlay, that the
 	// module source was loaded without.
-	if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+	if ws, ok := src.contextWorkspace(ctx); ok {
 		inst, err = src.loadContextFromWorkspace(ctx, dag, ws, path, filterInputs)
 	} else {
 		inst, err = NewModuleSourceFS(nil, src).directory(ctx, dag, path, filterInputs)
@@ -2135,6 +2136,17 @@ func (src *ModuleSource) LoadContextDir(
 		return inst, err
 	}
 	return KeyDirectoryByContent(ctx, inst)
+}
+
+// contextWorkspace returns the workspace bound into ctx, if its root is src's
+// context root. A source that no workspace holds doesn't ask, since the answer
+// would be a read of the binding that decides nothing.
+func (src *ModuleSource) contextWorkspace(ctx context.Context) (ws dagql.ObjectResult[*Workspace], ok bool) {
+	if src.Workspace.Self() == nil && src.Kind == ModuleSourceKindGit {
+		return ws, false
+	}
+	ws, ok = WorkspaceFromContext(ctx)
+	return ws, ok && src.contextIsWorkspace(ws.Self())
 }
 
 // contextIsWorkspace reports whether ws's root is src's context root, the only
@@ -2240,7 +2252,7 @@ func (src *ModuleSource) loadContextFromSource(
 		if err != nil {
 			return inst, fmt.Errorf("failed to get client metadata: %w", err)
 		}
-		localSourceCtx := engine.ContextWithClientMetadata(ctx, localSourceClientMetadata)
+		localSourceCtx := dagql.WithFreshReads(engine.ContextWithClientMetadata(ctx, localSourceClientMetadata))
 
 		// Retrieve the absolute path to the context directory (.git or module config)
 		// and the module root directory (module config)
@@ -2435,18 +2447,19 @@ func (src *ModuleSource) localContextFilePath(path string) (string, error) {
 }
 
 // LoadContextFile loads the file a +defaultPath argument names. A source
-// loaded through a Workspace reads that one. A local source loaded without one
-// reads a bound workspace whose root is its context, such as a copy of its
-// checkout, which may carry edits the source was loaded without. Any other
-// source reads the tree it was loaded from.
+// loaded through a Workspace reads that one, and a local source loaded without
+// one its checkout. Either reads a bound workspace that is a copy of it instead,
+// which may carry edits the source was loaded without. Any other source reads the
+// tree it was loaded from.
 func (src *ModuleSource) LoadContextFile(
 	ctx context.Context,
 	dag *dagql.Server,
 	path string,
 ) (inst dagql.ObjectResult[*File], err error) {
 	from := src.Workspace
-	if from.Self() == nil && src.Kind == ModuleSourceKindLocal {
-		if ws, ok := WorkspaceFromContext(ctx); ok && src.contextIsWorkspace(ws.Self()) {
+	if from.Self() != nil || src.Kind == ModuleSourceKindLocal {
+		ws, ok := src.contextWorkspace(ctx)
+		if ok && (from.Self() == nil || WorkspaceRelation(ctx, from.Self(), ws.Self()) == WorkspaceRelationSameBase) {
 			from = ws
 		}
 	}
@@ -2499,7 +2512,7 @@ func (src *ModuleSource) loadSourceFile(
 		if err != nil {
 			return inst, fmt.Errorf("failed to get client metadata: %w", err)
 		}
-		localSourceCtx := engine.ContextWithClientMetadata(ctx, localSourceClientMetadata)
+		localSourceCtx := dagql.WithFreshReads(engine.ContextWithClientMetadata(ctx, localSourceClientMetadata))
 
 		err = dag.Select(localSourceCtx, dag.Root(), &inst,
 			dagql.Selector{
@@ -2870,7 +2883,8 @@ type moduleDependencyResolutionKey struct{}
 // permitted to fall back to the session's originating client credentials when
 // the immediate caller is a nested client that doesn't hold them (e.g. a codegen
 // exec during `dagger generate`). It does NOT loosen credential handling for
-// arbitrary git access from module runtime code.
+// arbitrary git access from module runtime code. Nor does it for a read plan that is made
+// again, whose client is lent nothing.
 func WithModuleDependencyResolution(ctx context.Context) context.Context {
 	return context.WithValue(ctx, moduleDependencyResolutionKey{}, true)
 }
@@ -2879,7 +2893,19 @@ func WithModuleDependencyResolution(ctx context.Context) context.Context {
 // declared dependency or SDK source. See WithModuleDependencyResolution.
 func IsModuleDependencyResolution(ctx context.Context) bool {
 	allowed, _ := ctx.Value(moduleDependencyResolutionKey{}).(bool)
-	return allowed
+	return allowed && !ofPlanClient(ctx)
+}
+
+// loadContext is ctx for the load of p, the ref of a dependency of parent. An SDK that is
+// built into the engine, and pins the dependency to a commit in the ref or by pin, is made of
+// the files at the commit. Those are the same whichever remote they come from, so its load
+// leaves out that it read which one answers. Any other module can tell which that was, since
+// a checkout names its remote.
+func (p *ParsedGitRefString) loadContext(ctx context.Context, parent *ModuleSource, pin string) context.Context {
+	if ofBuiltinSDK(ctx) && parent != nil && parent.Kind == ModuleSourceKindDir && gitutil.IsCommitSHA(cmp.Or(pin, p.ModVersion)) {
+		return dagql.WithoutWorldReads(ctx)
+	}
+	return ctx
 }
 
 // ResolveDepToSource given a parent module source, load a dependency of it
@@ -3064,12 +3090,16 @@ func ResolveDepToSource(
 		// core/schema/git.go); without it the resolver only authenticates for the
 		// main client and private dependency resolution fails.
 		ctx = WithModuleDependencyResolution(ctx)
+		ctx = parsedDepRef.Git.loadContext(ctx, parentSrc, depPin)
 
 		selectors := []dagql.Selector{{
 			Field: "moduleSource",
 			Args: []dagql.NamedInput{
 				{Name: "refString", Value: dagql.String(depSrcRef)},
 				{Name: "refPin", Value: dagql.String(depPin)},
+				// The parent's files have said that it is no path of them. The
+				// caller's own disk doesn't decide what the module depends on.
+				{Name: "requireKind", Value: dagql.Opt(ModuleSourceKindGit)},
 			},
 		}}
 		if depName != "" {

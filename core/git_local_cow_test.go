@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -40,7 +41,7 @@ func cowTestSource(t *testing.T) (dir, base, tip string) {
 	gitMirrorTestRun(t, dir, "commit", "-m", "modes")
 	gitMirrorTestRun(t, dir, "tag", "-a", "-m", "annotated", "v0.2")
 	gitMirrorTestRun(t, dir, "gc", "--quiet")
-	// Unreachable from the tip: a fresh checkout's fetch never follows these.
+	// Unreachable from the tip.
 	gitMirrorTestRun(t, dir, "checkout", "--quiet", "-b", "side", base)
 	side := historyCommit(t, dir, "side", "side")
 	gitMirrorTestRun(t, dir, "tag", "side-light", side)
@@ -200,9 +201,35 @@ func TestCowGitCheckout(t *testing.T) {
 			})
 		}
 	}
-	// The source's unreachable tags really exist, so the comparison above
-	// proved they are not followed.
-	require.NotEmpty(t, gitMirrorTestRun(t, source, "tag", "--list", "side-*"))
+}
+
+// A copy-on-write checkout of the repository it is a copy of writes the .git
+// directory that the repository is read from. So no command that writes the
+// checkout has a part of it read-only, wherever the repository was opened.
+func TestCowGitCheckoutWritesTheRepositoryItIsACopyOf(t *testing.T) {
+	source, _, tip := cowTestSource(t)
+	for name, opened := range map[string]string{"at the checkout": ".", "at its .git directory": ".git"} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &recordingConfiner{}
+			defer func(confiner gitutil.Confiner) { testGitConfiner = confiner }(testGitConfiner)
+			testGitConfiner = recorder
+
+			root := cowCopy(t, source)
+			src := filepath.Join(root, opened)
+			git := newConfinedGitCLI(t.Context(), gitutil.View{ReadOnly: []string{src}}, gitutil.WithDir(src))
+			require.NoError(t, cowGitCheckout(t.Context(), root, git, nil, nil, &gitutil.Ref{Name: "refs/heads/main", SHA: tip}, nil))
+
+			writes := 0
+			for _, view := range recorder.views {
+				if !slices.Contains(view.ReadWrite, root) {
+					continue
+				}
+				writes++
+				require.NotContains(t, view.ReadOnly, filepath.Join(root, ".git"))
+			}
+			require.Positive(t, writes, "no command wrote the checkout")
+		})
+	}
 }
 
 // A fresh checkout writes its worktree once, and leaves what Git's own
@@ -224,7 +251,7 @@ func TestFreshGitCheckoutMatchesCheckoutAndReset(t *testing.T) {
 
 			want := t.TempDir()
 			gitMirrorTestRun(t, want, "-c", "init.defaultBranch=main", "init", "--quiet")
-			gitMirrorTestRun(t, want, "fetch", "--quiet", "file://"+source, ref.SHA+":refs/dagger.tmp/want")
+			gitMirrorTestRun(t, want, "fetch", "--quiet", "--no-tags", "file://"+source, ref.SHA+":refs/dagger.tmp/want")
 			if ref.Name == "" {
 				gitMirrorTestRun(t, want, "checkout", "--quiet", ref.SHA)
 			} else {
@@ -310,8 +337,8 @@ func TestCowGitCheckoutDelta(t *testing.T) {
 			for path, id := range inherited {
 				require.Equal(t, id, after[path], "inherited object file %s changed", path)
 			}
-			// Only what the base lacks crossed over: ref's new history and
-			// the new tags' objects (the base checkout's HEAD is detached).
+			// Only what the base lacks crossed over: ref's new history (the
+			// base checkout's HEAD is detached).
 			delta := strings.Count(gitMirrorTestRun(t, source, "rev-list", "--objects", tc.ref.SHA, "--not", tc.base)+"\n", "\n")
 			received := 0
 			for path := range after {
@@ -533,12 +560,6 @@ func TestCowGitCheckoutFallback(t *testing.T) {
 		}},
 		{name: "grafts", root: source, reason: "grafts", mutate: func(t *testing.T, root string) {
 			require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "info", "grafts"), []byte(tip+"\n"), 0644))
-		}},
-		{name: "hidden refs", root: source, reason: "hidden-refs", mutate: func(t *testing.T, root string) {
-			gitMirrorTestRun(t, root, "config", "uploadpack.hideRefs", "refs/tags/")
-		}},
-		{name: "tag to tree", root: source, reason: "tag-target", mutate: func(t *testing.T, root string) {
-			gitMirrorTestRun(t, root, "tag", "tree", tip+"^{tree}")
 		}},
 		{name: "reftable", root: reftable, ref: &gitutil.Ref{SHA: reftableTip}, reason: "ref-storage", mutate: func(t *testing.T, root string) {
 			if reftableTip == "" {

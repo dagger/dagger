@@ -87,7 +87,8 @@ type MirrorReadPlanSlot struct {
 // MirrorReadTerm is what one call of a module function read: its target, the
 // plan and the base it read by, and how many of its classes are those of its
 // inputs (the rest are its answers, in read_term_inputs). ReturnJSON is empty
-// for a call that is given the target itself.
+// for a call that is given the target itself, and ExpiresAtUnix 0 for a term that
+// doesn't expire.
 type MirrorReadTerm struct {
 	ID             int64
 	TargetResultID int64
@@ -96,6 +97,7 @@ type MirrorReadTerm struct {
 	NonRevCount    int64
 	ReturnJSON     []byte
 	OwnCall        bool
+	ExpiresAtUnix  int64
 }
 
 type MirrorReadTermInput struct {
@@ -445,14 +447,15 @@ func (q *Queries) UpsertMirrorReadPlanSlot(ctx context.Context, arg MirrorReadPl
 }
 
 const upsertMirrorReadTerm = `
-INSERT INTO read_terms (id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call) VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO read_terms (id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call, expires_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (id) DO UPDATE SET
 	target_result_id = excluded.target_result_id,
 	base_self_digest = excluded.base_self_digest,
 	plan_digest = excluded.plan_digest,
 	non_rev_count = excluded.non_rev_count,
 	return_json = excluded.return_json,
-	own_call = excluded.own_call
+	own_call = excluded.own_call,
+	expires_at_unix = excluded.expires_at_unix
 `
 
 // UpsertMirrorReadTerm writes a read term's row. A term with no return writes
@@ -462,7 +465,7 @@ func (q *Queries) UpsertMirrorReadTerm(ctx context.Context, arg MirrorReadTerm) 
 	if ret == nil {
 		ret = []byte{}
 	}
-	return q.execWrite(ctx, mirrorUpsertReadTerm, arg.ID, arg.TargetResultID, arg.BaseSelfDigest, arg.PlanDigest, arg.NonRevCount, ret, arg.OwnCall)
+	return q.execWrite(ctx, mirrorUpsertReadTerm, arg.ID, arg.TargetResultID, arg.BaseSelfDigest, arg.PlanDigest, arg.NonRevCount, ret, arg.OwnCall, arg.ExpiresAtUnix)
 }
 
 const insertMirrorReadTermInput = `
@@ -742,7 +745,7 @@ func (q *Queries) ListMirrorReadPlanSlots(ctx context.Context) ([]MirrorReadPlan
 	return out, rows.Err()
 }
 
-const listMirrorReadTerms = `SELECT id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call FROM read_terms`
+const listMirrorReadTerms = `SELECT id, target_result_id, base_self_digest, plan_digest, non_rev_count, return_json, own_call, expires_at_unix FROM read_terms`
 
 func (q *Queries) ListMirrorReadTerms(ctx context.Context) ([]MirrorReadTerm, error) {
 	rows, err := q.db.QueryContext(ctx, listMirrorReadTerms)
@@ -753,7 +756,7 @@ func (q *Queries) ListMirrorReadTerms(ctx context.Context) ([]MirrorReadTerm, er
 	var out []MirrorReadTerm
 	for rows.Next() {
 		var row MirrorReadTerm
-		if err := rows.Scan(&row.ID, &row.TargetResultID, &row.BaseSelfDigest, &row.PlanDigest, &row.NonRevCount, &row.ReturnJSON, &row.OwnCall); err != nil {
+		if err := rows.Scan(&row.ID, &row.TargetResultID, &row.BaseSelfDigest, &row.PlanDigest, &row.NonRevCount, &row.ReturnJSON, &row.OwnCall, &row.ExpiresAtUnix); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

@@ -98,6 +98,14 @@ message GitConfigEntry {
 // (PackCheckout) when its refs actually move.
 message CheckoutStateRequest {
   string checkout_path = 1;
+  // with_metadata asks for the state itself, beside its digest. The engine can
+  // then answer reads of the checkout's refs without a pack of its objects. It
+  // names the state with expected_state_digest: the state is read by several git
+  // commands, and one that was read alike twice is of one moment.
+  bool with_metadata = 2;
+  // expected_state_digest, when set, requires the checkout to match a preceding
+  // response. A checkout that moved since reports CHECKOUT_STATE_MISMATCH.
+  string expected_state_digest = 3;
 }
 
 message CheckoutStateResponse {
@@ -105,6 +113,33 @@ message CheckoutStateResponse {
     string state_digest = 1;
     ErrorInfo error = 2;
   }
+  // metadata is the state that state_digest is the digest of, when the request
+  // asked for it. A client that predates it answers with the digest alone, and so
+  // does one whose refs are too many to be sent, or to be sent back in a
+  // PackCheckoutRequest.
+  CheckoutMetadata metadata = 3;
+}
+
+// CheckoutMetadata is the state of a checkout, as PackCheckoutMetadata describes
+// that of a pack, with what its refs and HEAD lead to.
+message CheckoutMetadata {
+  // state_digest identifies this state, for a later PackCheckoutRequest.
+  string state_digest = 1;
+  // head_sha is the commit HEAD resolves to, empty for an unborn HEAD.
+  string head_sha = 2;
+  // head_ref is the symbolic ref HEAD points at, empty when HEAD is detached.
+  string head_ref = 3;
+  // object_format is the repository's object hash algorithm.
+  string object_format = 4;
+  // refs are all branches and tags, with their types and what tags lead to.
+  repeated CheckoutRef refs = 5;
+  repeated CheckoutRemote remotes = 6;
+  string upstream_remote = 7;
+  // shallow lists the commits at which the history of a shallow clone is cut.
+  repeated string shallow = 8;
+  // head_commit is the commit object of head_sha, as Git stores it. It is empty
+  // when the message would be too large with it.
+  bytes head_commit = 9;
 }
 
 // PackCheckoutRequest asks the client to pack a local checkout's repository
@@ -124,6 +159,13 @@ message PackCheckoutRequest {
   // reachable from those it also has, and reports the checkout's complete
   // refs in the metadata, so the engine can extend that reconstruction.
   repeated string have_shas = 3;
+  // state is the client's own answer for the expected state, from a preceding
+  // CheckoutState request, without head_commit and what its refs lead to, which a
+  // pack is not made from. With it, a checkout that has left that state is
+  // packed as it was then, never relative to have_shas, as long as its
+  // repository still has every object that the state names and is cut at the
+  // same commits. It is not used for a checkout that is still in that state.
+  CheckoutMetadata state = 4;
 }
 
 // A captured checkout is an optional donor for precisely this commit. The
@@ -207,7 +249,16 @@ message PackCheckoutMetadata {
 
 message CheckoutRef {
   string name = 1;
+  // sha is the object the ref names: for an annotated tag, the tag object.
   string sha = 2;
+  // The rest is set in CheckoutMetadata only.
+  //
+  // object_type is the type of the object the ref names, such as "commit".
+  string object_type = 3;
+  // peeled_sha is the object an annotated tag leads to, through any tags in
+  // between, and peeled_type is its type. Both are empty for any other ref.
+  string peeled_sha = 4;
+  string peeled_type = 5;
 }
 
 // Remote routing only; never a credential grant or arbitrary host Git config.

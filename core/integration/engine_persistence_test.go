@@ -1864,12 +1864,23 @@ main = true
 	// restarts the engine with its state kept, and checks again. It returns
 	// the second check's output and error. From a git workspace at one
 	// commit, the second engine plans the checks from what the first saved,
-	// the workspace's modules among them, and a check cached per session runs
-	// again with them.
+	// the workspace's modules among them, which it loads no module again for,
+	// and a check cached per session runs again with them.
 	checkAcrossRestart := func(ctx context.Context, t *testctx.T, content func(*dagger.Client) *core.Directory) (string, error) {
 		t.Helper()
 		c := connect(ctx, t)
 		stateKey := "persist-module-view-state-" + rand.Text()
+		opts := snapshotTestOptions(ctx, t)
+		// modules are the Module rows that an engine holds, by the field that made each.
+		modules := func(svc *core.Service) map[uint64]string {
+			made := map[uint64]string{}
+			for id, row := range readSnapshotRows(ctx, t, c, svc) {
+				if row.Call != nil && row.Call.Type != nil && row.Call.Type.NamedType == "Module" {
+					made[id] = row.Call.Field
+				}
+			}
+			return made
+		}
 		remoteRef := workspaceSelectionRemoteRef(ctx, t, c, content(c).WithNewFile("nonce.txt", rand.Text()))
 		check := func(engineClient *dagger.Client) (string, error) {
 			return core.NewQuery(engineClient).Container().From(alpineImage).
@@ -1883,7 +1894,7 @@ main = true
 				CombinedOutput(ctx)
 		}
 
-		upstreamSvcA, engineSvcA, engineClientA := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		upstreamSvcA, engineSvcA, engineClientA := startEngine(c, ctx, t, stateKey, opts...)
 		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcA, engineSvcA, engineClientA) })
 		out, err := check(engineClientA)
 		require.NoError(t, err, out)
@@ -1892,9 +1903,15 @@ main = true
 		engineSvcA = nil
 		engineClientA = nil
 
-		upstreamSvcB, engineSvcB, engineClientB := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		upstreamSvcB, engineSvcB, engineClientB := startEngine(c, ctx, t, stateKey, opts...)
 		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcB, engineSvcB, engineClientB) })
-		return check(engineClientB)
+		saved := modules(upstreamSvcB)
+		require.NotEmpty(t, saved, "the first engine saved the workspace's modules")
+		if out, err = check(engineClientB); err != nil {
+			return out, err
+		}
+		require.Equal(t, saved, modules(upstreamSvcB), "the second check loads no module again")
+		return out, nil
 	}
 
 	t.Run("a module from a git workspace keeps the core view it declares after restart", func(ctx context.Context, t *testctx.T) {
@@ -1903,9 +1920,15 @@ main = true
 		// version, past engine.IdentifierCasingVersion, whose view spells it
 		// PER_SESSION. The entrypoint is type checked against the module's
 		// view each time a function runs, and Verify, a check cached per
-		// session, runs again in every session.
+		// session, runs again in every session. It declares its sources: types
+		// that are made with a workspace are made again in each session, and
+		// the module with them.
 		const source = `type Entrypoint implements ModuleEntrypoint {
-  pub types(workspace: Workspace!): [TypeDef!]! {
+  pub sources(workspace: Workspace!): Directory! {
+    directory.withDirectory(workspace.cwd, workspace.directory("."))
+  }
+
+  pub types: [TypeDef!]! {
     [
       typeDef
         .withObject("Tiny")
@@ -1919,7 +1942,6 @@ main = true
   }
 
   pub call(
-    workspace: Workspace!,
     receiverType: String!,
     receiverValue: JSON,
     fnName: String!,

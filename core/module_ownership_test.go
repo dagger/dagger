@@ -14,6 +14,7 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/engineutil"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
 )
 
 // moduleOwnershipRuntime is an in-process stand-in for a container runtime. It
@@ -29,6 +30,8 @@ type moduleOwnershipRuntime struct {
 	// runtime was called with. It stands for a function that takes as long as
 	// its caller lets it.
 	during func(ctx context.Context) error
+	// building, if set, is what the build of the runtime does for a call.
+	building func(ctx context.Context)
 	// newResult, if set, is what the constructor returns.
 	newResult JSON
 
@@ -41,7 +44,10 @@ func (sdk *moduleOwnershipRuntime) AlwaysEnablesSelfCalls() bool { return sdk.se
 
 func (sdk *moduleOwnershipRuntime) AsRuntime() (Runtime, bool)             { return sdk, true }
 func (sdk *moduleOwnershipRuntime) CloneForModuleSource(*ModuleSource) SDK { return sdk }
-func (sdk *moduleOwnershipRuntime) Runtime(context.Context, *SchemaBuilder, dagql.ObjectResult[*ModuleSource]) (ModuleRuntime, error) {
+func (sdk *moduleOwnershipRuntime) Runtime(ctx context.Context, _ *SchemaBuilder, _ dagql.ObjectResult[*ModuleSource]) (ModuleRuntime, error) {
+	if sdk.building != nil {
+		sdk.building(ctx)
+	}
 	return sdk, nil
 }
 
@@ -166,9 +172,9 @@ type moduleOwnershipTest struct {
 	moduleCount int
 }
 
-func newModuleOwnershipTest(t testing.TB) *moduleOwnershipTest {
+func newModuleOwnershipTest(t testing.TB, opts ...dagql.CacheOption) *moduleOwnershipTest {
 	t.Helper()
-	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+	cache, err := dagql.NewCache(t.Context(), "", nil, nil, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
 	root := &Query{}
@@ -260,9 +266,6 @@ type moduleOwnershipModuleOpts struct {
 	git         bool
 	deps        []Mod
 	includeSelf bool
-	// sourceAlone leaves the module's source without its context directory,
-	// which has no snapshot, so that the module can be exported.
-	sourceAlone bool
 }
 
 // module builds and attaches an operational module in the given session. Its
@@ -282,16 +285,20 @@ func (f *moduleOwnershipTest) module(ctx context.Context, name string, opts modu
 	}
 	srcOp := "ownership-source-" + name
 	// Every module's source has a context directory, which the hook of its
-	// functions reads the module's implementation from.
+	// functions reads the module's implementation from. It has the operation that
+	// makes an empty directory, so that the module can be exported.
 	contextRevision := "unversioned"
 	if opts.revision != "" {
 		srcOp += "-" + opts.revision
 		contextRevision = opts.revision
 	}
-	if !opts.sourceAlone {
-		src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision,
-			&Directory{filesDigest: digest.FromString(contextRevision)})
-	}
+	src.ContextDirectory = newTypeDefDetachedResult(f.t, f.dag, "ownership-context-"+contextRevision, &Directory{
+		Dir:         new(LazyAccessor[string, *Directory]),
+		Snapshot:    new(LazyAccessor[bkcache.ImmutableRef, *Directory]),
+		Platform:    Platform{OS: "linux", Architecture: "amd64"},
+		Lazy:        &DirectoryScratchLazy{LazyState: NewLazyState()},
+		filesDigest: digest.FromString(contextRevision),
+	})
 	srcRes := newTypeDefDetachedResult(f.t, f.dag, srcOp, src)
 	installed := name
 	if opts.installedAs != "" {

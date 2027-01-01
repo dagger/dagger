@@ -339,6 +339,7 @@ func TestLazyOperationResolverCapture(t *testing.T) {
 				dagql.Fields[*core.GitRepository]{dagql.NodeFunc("__cleaned", (&gitSchema{}).cleaned)}.Install(srv)
 				err = srv.Select(ctx, parent, &result, dagql.Selector{Field: "__cleaned"})
 			} else {
+				installGitTagSnapshot(srv)
 				ref := &gitutil.Ref{Name: "refs/heads/main", SHA: sha}
 				backend, e := repo.Backend.Get(ctx, ref)
 				require.NoError(t, e)
@@ -354,7 +355,7 @@ func TestLazyOperationResolverCapture(t *testing.T) {
 					result, err = (&gitSchema{}).fullCheckout(ctx, input, struct{}{})
 				default:
 					input := resolverAttach(t, ctx, srv, cache, "commit", &core.GitCommit{Repo: parent, Ref: ref, Backend: backend})
-					result, err = (&gitSchema{}).commitTree(ctx, input, commitTreeArgs{})
+					result, err = (&gitSchema{}).commitTree(ctx, input, commitTreeArgs{Depth: 1})
 				}
 			}
 			require.NoError(t, err)

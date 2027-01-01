@@ -37,12 +37,12 @@ func TestGitMirrorFetchRecorded(t *testing.T) {
 
 	refs, err := gitRefsToFetch(ctx, git, 1, []*RemoteGitRef{{Ref: &gitutil.Ref{SHA: base}}})
 	require.NoError(t, err)
-	_, err = repo.fetchObjects(ctx, git, 1, false, refs)
+	_, err = repo.fetchObjects(ctx, git, 1, refs)
 	require.NoError(t, err)
 	// The commit is in the mirror now: nothing to fetch, and no op.
 	refs, err = gitRefsToFetch(ctx, git, 1, []*RemoteGitRef{{Ref: &gitutil.Ref{SHA: base}}})
 	require.NoError(t, err)
-	_, err = repo.fetchObjects(ctx, git, 1, false, refs)
+	_, err = repo.fetchObjects(ctx, git, 1, refs)
 	require.NoError(t, err)
 	hold.End(wcprof.OutcomeOK)
 

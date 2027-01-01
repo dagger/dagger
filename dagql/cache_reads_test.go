@@ -206,11 +206,24 @@ func TestReadPlanDigestIsOfItsSteps(t *testing.T) {
 	require.Equal(t, "path", fixed.Steps[0].Args[0].Name)
 	require.Equal(t, base, fixed.Digest)
 
-	// A step takes the results of the steps before it.
-	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefStep, Index: 0} })}, refDigest)
+	// A step takes the results of the steps before it, and of those that are made at once
+	// none takes another's.
+	of := func(index uint16, withPrevious bool) ReadStep {
+		return step(func(s *ReadStep) {
+			s.Receiver, s.WithPrevious = ReadStepRef{Kind: ReadRefStep, Index: index}, withPrevious
+		})
+	}
+	_, err = NewReadPlan([]ReadStep{of(0, false)}, refDigest)
 	require.ErrorContains(t, err, "not before it")
-	_, err = NewReadPlan([]ReadStep{step(nil), step(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefStep, Index: 0} })}, refDigest)
+	_, err = NewReadPlan([]ReadStep{step(nil), of(0, false), of(0, true), of(0, true)}, refDigest)
 	require.NoError(t, err)
+	for _, index := range []uint16{1, 2, 3} {
+		_, err = NewReadPlan([]ReadStep{step(nil), of(0, false), of(0, true), of(index, true)}, refDigest)
+		require.ErrorContains(t, err, "not before it", index)
+	}
+	require.NotEqual(t, digestOf(step(nil), of(0, false), of(0, false)), digestOf(step(nil), of(0, false), of(0, true)), "which steps are made at once is part of the plan")
+	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.WithPrevious = true })}, refDigest)
+	require.ErrorContains(t, err, "no step before it")
 	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Args[0].Value = ReadStepRef{Kind: ReadRefLiteral} })}, refDigest)
 	require.ErrorContains(t, err, "no value")
 	_, err = NewReadPlan([]ReadStep{step(func(s *ReadStep) { s.Kind = 0 })}, refDigest)
@@ -260,14 +273,22 @@ func TestAPlanThatReadsTheWorkspaceLockHasOneStepForIt(t *testing.T) {
 	require.NotEqual(t, plan(read, lock(nil)).Digest, plan(lock(nil), read).Digest, "the order is part of the plan")
 	require.Greater(t, withLock.bytes, plan(read).bytes, "the step is in the plan's size")
 
+	lookup := func(name string) ReadStep { return lock(func(s *ReadStep) { s.Field = name }) }
+	lookups := plan(read, lookup("image a"), lookup("image b"))
+	require.False(t, lookups.lock, "it reads the lock for these two only")
+	require.Equal(t, 3, lookups.frontier)
+	require.NotEqual(t, plan(lock(nil)).Digest, plan(lookup("image a")).Digest)
+	require.NotEqual(t, plan(lookup("image b")).Digest, plan(lookup("image a")).Digest)
+	require.Greater(t, plan(lookup("image a")).bytes, plan(lookup("a")).bytes, "the name is in the plan's size")
+
 	for _, tc := range []struct {
 		name  string
 		steps []ReadStep
 		err   string
 	}{
 		{"twice", []ReadStep{lock(nil), lock(nil)}, "twice"},
+		{"for one lookup twice", []ReadStep{lookup("a"), lookup("a")}, "twice"},
 		{"not a frontier step", []ReadStep{lock(func(s *ReadStep) { s.Frontier = false })}, "frontier step"},
-		{"with a field", []ReadStep{lock(func(s *ReadStep) { s.Field = "file" })}, "frontier step"},
 		{"with an argument", []ReadStep{lock(func(s *ReadStep) { s.Args = []ReadStepArg{{Name: "a", Value: ReadStepRef{Kind: ReadRefRoot}}} })}, "frontier step"},
 		{"with a receiver", []ReadStep{lock(func(s *ReadStep) { s.Receiver = ReadStepRef{Kind: ReadRefRoot} })}, "frontier step"},
 	} {
@@ -783,4 +804,36 @@ func TestReadIndexLookupsMayRunTogether(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// Two calls that read the same and returned one entry are one record, which stands as
+// long as either does, only if a later call is given the entry in the same way.
+func TestARecordIsRenewedByOneThatReturnsTheSame(t *testing.T) {
+	t.Parallel()
+	h := newReadIndexTest(t)
+	target, plan := h.entry("result"), h.plan("commit")
+	index := func(expiresAt int64, ret ReadReturn) {
+		_, _, err := h.c.indexReadRecordLocked(ReadRecord{
+			BaseSelfDigest: digest.FromString("fn"), Plan: plan, AnswerEqIDs: h.classes("answer"), Return: ret, ExpiresAtUnix: expiresAt,
+		}, target, 1)
+		require.NoError(t, err)
+	}
+	rebind := func(binding string) ReadReturn { return ReadReturn{Rebind: true, Binding: []byte(binding)} }
+	index(100, ReadReturn{Reusable: true})
+	index(200, rebind("a"))
+	index(300, rebind("b"))
+	index(150, ReadReturn{Reusable: true})
+	index(250, rebind("a"))
+	index(50, rebind("b"))
+	got := map[string]int64{}
+	for _, term := range h.c.reads.terms {
+		as := "itself"
+		if term.rebuild != nil {
+			as = string(term.rebuild.Binding)
+		}
+		require.NotContains(t, got, as)
+		got[as] = term.expiresAtUnix
+	}
+	require.Equal(t, map[string]int64{"itself": 150, "a": 250, "b": 300}, got)
+	h.check()
 }

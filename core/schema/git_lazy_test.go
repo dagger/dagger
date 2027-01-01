@@ -169,7 +169,7 @@ func TestGitResolvedFrames(t *testing.T) {
 			require.False(t, lazy.IsEvaluated())
 			require.Equal(t, wantSHA, lazy.Ref.Self().Ref.SHA)
 			require.True(t, lazy.DiscardGitDir)
-			require.True(t, lazy.IncludeTags)
+			require.Nil(t, lazy.Tags.Self(), "a tree without .git has no tags")
 			require.Equal(t, 3, lazy.Depth)
 			tree, err := cache.CapturePersistedRecord(ctx, output)
 			require.NoError(t, err)
@@ -275,7 +275,7 @@ func TestGitTreeContentIdentityAfterMaterialization(t *testing.T) {
 	srv.InstallObject(dagql.NewClass[*core.Secret](srv))
 	s := &gitSchema{}
 	dagql.Fields[*core.GitRepository]{dagql.NodeFunc("ref", s.ref).View(AllVersion).IsPersistable()}.Install(srv)
-	dagql.Fields[*core.GitRef]{dagql.NodeFunc("tree", s.tree).View(AllVersion).IsPersistable()}.Install(srv)
+	dagql.Fields[*core.GitRef]{dagql.NodeFuncWithDynamicInputs("tree", s.tree, s.treeCacheKey).View(AllVersion).IsPersistable()}.Install(srv)
 	u, err := gitutil.ParseURL("https://unreachable.invalid/repository.git")
 	require.NoError(t, err)
 	sha := strings.Repeat("a", 40)

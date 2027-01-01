@@ -9,9 +9,10 @@ import (
 
 type Test struct{}
 
-// Holder stores a credential object in a private field. The function result
-// is cached across sessions by default function caching; the seed arg gives
-// each test run a distinct cache identity.
+// Holder stores a credential object in a private field. Its TTL has the result
+// cached across sessions, though the credential is fetched at every call; the seed
+// arg gives each test run a distinct cache identity.
+// +cache="1h"
 func (*Test) Holder(seed string) *Holder {
 	_ = seed
 	return &Holder{Cred: dag.Cred().Login()}

@@ -6,8 +6,6 @@ import (
 
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
-
-	"github.com/dagger/dagger/engine/remotecache/protocol"
 )
 
 // racedCall is what one caller of a call that another caller made at the same
@@ -73,8 +71,7 @@ func (w *serveWorld) raceForeign(commit int, gate *readGate, executor, joiner *C
 func (w *serveWorld) foreignRecordOf(reads string) TransferredRead {
 	w.t.Helper()
 	require.NotEmpty(w.t, reads)
-	read, err := protocol.DecodeCallReads(reads)
-	require.NoError(w.t, err)
+	read := onlyCallRead(w.t, reads)
 	base := digest.FromString("fnForeign")
 	plans, _ := w.plans(base)
 	require.Len(w.t, plans, 1)

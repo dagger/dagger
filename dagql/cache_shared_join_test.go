@@ -191,7 +191,7 @@ func (f *cacheTestShare) run(session string) *ongoingCall {
 	f.cache.callsMu.Lock()
 	defer f.cache.callsMu.Unlock()
 	for keys, oc := range f.cache.ongoingCalls {
-		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+		if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 			return oc
 		}
 	}
@@ -204,7 +204,7 @@ func (f *cacheTestShare) waitersOf(session string) int {
 	f.cache.callsMu.Lock()
 	defer f.cache.callsMu.Unlock()
 	for keys, oc := range f.cache.ongoingCalls {
-		if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+		if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 			return oc.waiters
 		}
 	}
@@ -1098,7 +1098,7 @@ func TestCacheCrossSessionOwnRunIsJoinedByItsSessionOnly(t *testing.T) {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for keys, oc := range f.cache.ongoingCalls {
-			if keys.session == "b" {
+			if keys.scope.session == "b" {
 				return oc.waiters == 2
 			}
 		}
@@ -1897,4 +1897,41 @@ func testCallsOverTwoRunsStayApart(t *testing.T, sessionIDs []string) {
 	out := <-first
 	assert.NilError(t, out.err)
 	assert.Equal(t, stepped[0].Self().Value, out.value)
+}
+
+// A caller that waited on another session's run is told how long its own claim on the
+// result stands, and not how long the run's does: its call can have a shorter TTL.
+func TestCacheCrossSessionJoinerKeepsItsOwnDeadline(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheTestShare(t, "xdeadline")
+	aReq := f.requestOn("a", f.receiverOf("a", "xdeadline-content"))
+	bReq := f.requestOn("b", f.receiverOf("b", "xdeadline-content"))
+	aReq.TTL, bReq.TTL = 3600, 60
+	over := &CallRequest{ResultCall: cacheTestIntCall("xdeadline-over")}
+
+	gate := newCacheTestGate(t)
+	aDone := f.call(f.ctx("a"), "a", aReq, f.gated(gate, aReq, 7, nil))
+	gate.awaitStarted(t)
+	overDone := f.call(f.ctx("b"), "b", over, func(ctx context.Context) (AnyResult, error) {
+		if _, err := f.cache.GetOrInitCall(ctx, "b", noopTypeResolver{}, bReq, f.mustNotRun); err != nil {
+			return nil, err
+		}
+		return f.value(over, 1), nil
+	})
+	f.awaitForeign("a", 1)
+	gate.release()
+
+	a, b := f.receive(aDone, "the producer's call"), f.receive(overDone, "the call above the joiner")
+	assert.NilError(t, a.err)
+	assert.NilError(t, b.err)
+	assert.Equal(t, uint64(1), f.cache.SharedCallStats().Joins)
+	left := func(res AnyResult) int64 {
+		f.cache.egraphMu.RLock()
+		defer f.cache.egraphMu.RUnlock()
+		return res.cacheSharedResult().expiresAtUnix - time.Now().Unix()
+	}
+	assert.Assert(t, left(b.res) > 0 && left(b.res) <= 60, "what was made from the joiner's result stands as long as that does: %d", left(b.res))
+	assert.Assert(t, left(a.res) > 3000, "and the entry is as good as it was: %d", left(a.res))
+	f.releaseSessions("a", "b")
 }

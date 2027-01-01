@@ -560,6 +560,12 @@ var ErrGitCheckoutStateChanged = errors.New("git checkout state changed")
 // working-tree delta. Callers may fall back to syncing the checkout directory.
 var ErrGitUncommittedUnsupported = errors.New("client cannot pack git worktrees")
 
+// ErrGitCheckoutMetadataUnsupported reports that the client answers for the
+// state of a checkout with its digest alone, because it predates
+// CheckoutMetadata or the state is too large for a message. Callers may read the
+// state from a pack of the checkout.
+var ErrGitCheckoutMetadataUnsupported = errors.New("client cannot describe git checkouts")
+
 // GitCheckoutState asks the client for a digest of a local checkout's current
 // git state (HEAD, symbolic HEAD, branch and tag refs), resolved by the
 // client's own git so every checkout layout works. The digest changes exactly
@@ -567,39 +573,75 @@ var ErrGitUncommittedUnsupported = errors.New("client cannot pack git worktrees"
 //
 // A checkout that is not a git repository reports gitutil.ErrGitNoRepo.
 func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (string, error) {
-	md, err := engine.ClientMetadataFromContext(ctx)
+	dagql.MarkHostRead(ctx)
+	response, err := c.gitCheckoutState(ctx, &git.CheckoutStateRequest{CheckoutPath: checkoutPath})
 	if err != nil {
 		return "", err
 	}
-	caller, err := c.GetHostServiceCaller(ctx, md.ClientID)
-	if err != nil {
-		return "", fmt.Errorf("failed to get client caller for %q: %w", md.ClientID, err)
-	}
-	if !caller.Supports(checkoutStateMethod) {
-		return "", ErrGitPackUnsupported
-	}
+	return response.GetStateDigest(), nil
+}
 
-	response, err := git.NewGitClient(caller.Conn()).CheckoutState(ctx, &git.CheckoutStateRequest{
-		CheckoutPath: checkoutPath,
+// GitCheckoutMetadata asks the client for the git state of a local checkout that
+// stateDigest, from GitCheckoutState, is the digest of: its HEAD, refs and
+// remotes, without a pack of its objects. It reports ErrGitCheckoutStateChanged
+// when the checkout has moved since, and ErrGitCheckoutMetadataUnsupported when
+// the client only answers with the digest.
+func (c *Client) GitCheckoutMetadata(ctx context.Context, checkoutPath, stateDigest string) (*git.CheckoutMetadata, error) {
+	response, err := c.gitCheckoutState(ctx, &git.CheckoutStateRequest{
+		CheckoutPath:        checkoutPath,
+		WithMetadata:        true,
+		ExpectedStateDigest: stateDigest,
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to query git checkout state: %w", err)
+		return nil, err
+	}
+	if response.Metadata == nil {
+		return nil, ErrGitCheckoutMetadataUnsupported
+	}
+	return response.Metadata, nil
+}
+
+func (c *Client) gitCheckoutState(ctx context.Context, req *git.CheckoutStateRequest) (*git.CheckoutStateResponse, error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caller, err := c.GetHostServiceCaller(ctx, md.ClientID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get client caller for %q: %w", md.ClientID, err)
+	}
+	if !caller.Supports(checkoutStateMethod) {
+		return nil, ErrGitPackUnsupported
 	}
 
+	response, err := git.NewGitClient(caller.Conn()).CheckoutState(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query git checkout state: %w", err)
+	}
+	if err := checkoutStateError(response); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+// checkoutStateError is the error that a client's response reports.
+func checkoutStateError(response *git.CheckoutStateResponse) error {
 	switch result := response.Result.(type) {
 	case *git.CheckoutStateResponse_StateDigest:
-		return result.StateDigest, nil
+		return nil
 	case *git.CheckoutStateResponse_Error:
 		switch result.Error.Type {
 		case git.NOT_A_REPO:
-			return "", fmt.Errorf("%s: %w", result.Error.Message, gitutil.ErrGitNoRepo)
+			return fmt.Errorf("%s: %w", result.Error.Message, gitutil.ErrGitNoRepo)
 		case git.NOT_FOUND:
-			return "", fmt.Errorf("%s: %w", result.Error.Message, ErrGitPackUnsupported)
+			return fmt.Errorf("%s: %w", result.Error.Message, ErrGitPackUnsupported)
+		case git.CHECKOUT_STATE_MISMATCH:
+			return fmt.Errorf("%s: %w", result.Error.Message, ErrGitCheckoutStateChanged)
 		default:
-			return "", errors.New(result.Error.Message)
+			return errors.New(result.Error.Message)
 		}
 	default:
-		return "", fmt.Errorf("unexpected response type")
+		return fmt.Errorf("unexpected response type")
 	}
 }
 
@@ -646,7 +688,12 @@ func (pack *GitCheckoutPack) Close() error {
 // reconstruction the caller already holds, which the pack may be relative to;
 // a client that predates them sends a complete pack. A checkout that is not a
 // git repository reports gitutil.ErrGitNoRepo.
-func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string) (*GitCheckoutPack, error) {
+//
+// A checkout in another state than expectedStateDigest reports
+// ErrGitCheckoutStateChanged. With earlier, the client's answer from
+// GitCheckoutMetadata for the expected state, the client packs the checkout as it
+// was then, whole, and that error means that its repository can't tell anymore.
+func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStateDigest string, haves []string, earlier *git.CheckoutMetadata) (*GitCheckoutPack, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -659,11 +706,14 @@ func (c *Client) PackGitCheckout(ctx context.Context, checkoutPath, expectedStat
 		return nil, ErrGitPackUnsupported
 	}
 
-	stream, err := git.NewGitClient(caller.Conn()).PackCheckout(ctx, &git.PackCheckoutRequest{
-		CheckoutPath:        checkoutPath,
-		ExpectedStateDigest: expectedStateDigest,
-		HaveShas:            haves,
-	})
+	req := &git.PackCheckoutRequest{CheckoutPath: checkoutPath, ExpectedStateDigest: expectedStateDigest, HaveShas: haves}
+	if earlier != nil {
+		if earlier.StateDigest != expectedStateDigest {
+			return nil, fmt.Errorf("pack git checkout: described state %s is not the expected %s", earlier.StateDigest, expectedStateDigest)
+		}
+		req = git.EarlierCheckoutRequest(checkoutPath, earlier)
+	}
+	stream, err := git.NewGitClient(caller.Conn()).PackCheckout(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open pack stream: %w", err)
 	}
@@ -861,6 +911,7 @@ func (pack *GitUncommittedPack) Close() error {
 // report ErrGitUncommittedUnsupported so callers can retain the directory-sync
 // fallback.
 func (c *Client) PackGitUncommitted(ctx context.Context, checkoutPath, expectedHeadSHA string) (_ *GitUncommittedPack, rerr error) {
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1263,6 +1314,7 @@ func (c *Client) ReadImage(
 	ctx context.Context,
 	name string,
 ) (*ImageReader, error) {
+	dagql.MarkHostRead(ctx)
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err

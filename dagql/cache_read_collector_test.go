@@ -732,7 +732,8 @@ func TestWhatTheCallsInsideAResolverReadReachesTheFunction(t *testing.T) {
 
 // A call that fails to be planned never reaches the cache, so the function's
 // collector does not see it, and nothing says what it would have read: the
-// function has no record. With no function collecting there is nothing to tell.
+// function has no record that answers a call at another commit. With no function
+// collecting there is nothing to tell.
 func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 	t.Parallel()
 	ctx := cacheTestContext(t.Context())
@@ -763,9 +764,9 @@ func TestACallThatFailsToBePlannedPinsTheFunction(t *testing.T) {
 		rc := newReadCollector(&CallRequest{ResultCall: &ResultCall{Field: "fn"}}, "", &ReadPlanCall{BaseSelfDigest: digest.FromString("fn")}, nil, nil, nil)
 		var out Int
 		require.ErrorIs(t, srv.Select(ContextWithReadCollector(ctx, rc), obj, &out, Selector{Field: field}), fail)
-		require.NotEmpty(t, rc.pinned, field)
-		require.Equal(t, ReadUnrecordedPlanFailed, rc.pinnedCode, field)
-		require.Equal(t, "CacheTestObject."+field, rc.pinnedCall, "the call that failed is the one named")
+		require.Equal(t, ReadUnrecordedPlanFailed, rc.narrowed.code, field)
+		require.Equal(t, "CacheTestObject."+field, rc.narrowed.call, "the call that failed is the one named")
+		require.Empty(t, rc.pinned, "%s: it read nothing of the world", field)
 	}
 
 	var out Int
@@ -1631,6 +1632,19 @@ func TestAnInputOfTheCallIsTakenFromItsPlace(t *testing.T) {
 	require.Equal(t, []sharedResultID{resultID(results[0])}, h.findWith(hook.base, plans[0], []string{answer(5), flag.String()}, reply))
 	require.Equal(t, []sharedResultID{resultID(results[1])}, h.findWith(hook.base, plans[0], []string{answer(6), flag.String()}, reply))
 	require.Empty(t, h.findWith(hook.base, plans[0], []string{answer(5), digest.FromString("other").String()}, reply), "an input of another value")
+
+	// one that the hook says the key of has its place all the same
+	keyed := digest.FromString("what it is")
+	src := h.published("src-7", 7)
+	hook.nonRev = []ReadPlanInput{{Result: src, Digest: keyed}, {Digest: flag}}
+	third := h.function(hook, "fn", func(ctx context.Context) AnyResult {
+		req := h.request("build", nil, h.refArg("source", src), strArg("mode", "fast"))
+		req.ReadMetadata.PlanHook = child
+		h.call(ctx, req, 9)
+		return nil
+	}, strArg("input", "7"))
+	require.Equal(t, []sharedResultID{resultID(third)}, h.findWith(hook.base, plans[0], []string{keyed.String(), flag.String()}, reply))
+	require.Empty(t, h.findWith(hook.base, plans[0], []string{answer(7), flag.String()}, reply))
 }
 
 // An input that is not what a plan can place is no record: it has neither a
@@ -2003,7 +2017,7 @@ func TestAValueIsTheAnswerOfAReadByWhatItIs(t *testing.T) {
 
 // What the hooks of a call read of the commit, when a function is collecting,
 // is the call's own read: a selection through a server marks its request, and
-// a function that selects such a field has no record.
+// a function that selects such a field has no record that answers a call at another commit.
 func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 	t.Parallel()
 	ctx := cacheTestContext(t.Context())
@@ -2032,11 +2046,11 @@ func TestWhatTheHooksOfASelectionReadIsItsOwn(t *testing.T) {
 		require.NoError(t, srv.Select(ContextWithReadCollector(ctx, rc), srv.Root(), &out, Selector{Field: field}))
 		return rc
 	}
-	require.Empty(t, collecting("quiet").pinned)
+	require.Empty(t, collecting("quiet").narrowed)
 	ambient := collecting("ambient")
-	require.NotEmpty(t, ambient.pinned)
-	require.Equal(t, ReadUnrecordedAmbientRevision, ambient.pinnedCode)
-	require.Equal(t, "Query.ambient", ambient.pinnedCall, "the call that read the commit is the one named")
+	require.Equal(t, ReadUnrecordedAmbientRevision, ambient.narrowed.code)
+	require.Equal(t, "Query.ambient", ambient.narrowed.call, "the call that read the commit is the one named")
+	require.Empty(t, ambient.pinned)
 
 	// with no function collecting, nothing is marked: there is no call to mark
 	var out Int
@@ -2410,12 +2424,12 @@ func TestTheIDOfAnObjectIsAHandleThroughWhichItsRecipeIsNone(t *testing.T) {
 			var id AnyID
 			require.NoError(t, srv.Select(ContextWithReadCollector(tc.ctx, rc), obj, &id, Selector{Field: "id", Args: tc.args}))
 			require.Empty(t, rc.steps, "the call is no step")
+			require.Empty(t, rc.pinned)
 			if tc.pins {
-				require.NotEmpty(t, rc.pinned)
-				require.Equal(t, ReadUnrecordedRecipeID, rc.pinnedCode)
-				require.Equal(t, "CacheTestObject.id", rc.pinnedCall)
+				require.Equal(t, ReadUnrecordedRecipeID, rc.narrowed.code)
+				require.Equal(t, "CacheTestObject.id", rc.narrowed.call)
 			} else {
-				require.Empty(t, rc.pinned, "its handle names the result it is the ID of, which the plan takes from its place")
+				require.Empty(t, rc.narrowed, "its handle names the result it is the ID of, which the plan takes from its place")
 			}
 		})
 	}
@@ -2782,5 +2796,67 @@ func TestAStaticReadCheckAcceptsOnlyWhatTheImplementationFixesAndTheWorkspaceLoc
 			returned := tc.work(h, ctx, other)
 			require.Equal(t, tc.want, check.OnlyStaticAndWorkspaceLock(returned))
 		})
+	}
+}
+
+// A plan reads the world again only where it makes a call again: by one that is declared to
+// be (ReadMetadata.Repeatable), and by a handle to the commit, which reads where its client is.
+// A function that read the world by another call has no record, though the call is a step
+// of its plan: a derivation from an input that no commit changes, or a call that takes the
+// commit. Where the call was made already, the plan would be answered with what the first
+// read.
+func TestAReadOfTheWorldThatNoStepMakesAgainLeavesNoRecord(t *testing.T) {
+	t.Parallel()
+	const fromInput, fromCommit, fromNothing = "input", "commit", ""
+	for name, tc := range map[string]struct {
+		receiver string
+		meta     ReadMetadata
+		read     func(context.Context)
+		recorded bool
+	}{
+		"a derivation":                       {fromInput, ReadMetadata{}, MarkExternalRead, false},
+		"a derivation that reads nothing":    {fromInput, ReadMetadata{}, func(context.Context) {}, true},
+		"a read that is made again":          {fromInput, ReadMetadata{Repeatable: true}, MarkExternalRead, true},
+		"a call that takes the commit":       {fromCommit, ReadMetadata{}, MarkExternalRead, false},
+		"one that is made again":             {fromCommit, ReadMetadata{Repeatable: true}, MarkExternalRead, true},
+		"a handle through the commit":        {fromCommit, ReadMetadata{PassthroughHandle: true}, MarkExternalRead, false},
+		"a handle that is made again":        {fromCommit, ReadMetadata{PassthroughHandle: true, Repeatable: true}, MarkExternalRead, true},
+		"a handle to the client's workspace": {fromNothing, ReadMetadata{AmbientHandle: true}, MarkBindingRead, true},
+		"one that reads more than where that is": {fromNothing, ReadMetadata{AmbientHandle: true}, func(ctx context.Context) {
+			MarkBindingRead(ctx)
+			MarkExternalRead(ctx)
+		}, false},
+	} {
+		for _, times := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s, %d times", name, times), func(t *testing.T) {
+				t.Parallel()
+				h := newCollectorTest(t)
+				receivers := map[string]AnyResult{fromCommit: h.published("ws", 1), fromInput: h.published("input", 2), fromNothing: nil}
+				hook := newReadHook("fn", receivers[fromCommit])
+				hook.nonRev = []ReadPlanInput{{Result: receivers[fromInput]}}
+
+				_, decided := h.functionDecided(hook, "fn", func(ctx context.Context) AnyResult {
+					for range times {
+						req := h.request("tree", receivers[tc.receiver])
+						object(req)
+						req.ReadMetadata = tc.meta
+						tree, err := h.callWith(ctx, req, func(ctx context.Context) (AnyResult, error) {
+							tc.read(ctx)
+							return cacheTestObjectResult(t, h.srv, req.ResultCall, 3, nil), nil
+						})
+						require.NoError(t, err)
+						h.call(ctx, h.request("contents", tree), 7)
+					}
+					return nil
+				})
+				if tc.recorded {
+					require.Empty(t, decided.ReadUnrecorded, decided.ReadUnrecordedCall)
+					h.onlyPlan(hook)
+					return
+				}
+				require.Equal(t, ReadUnrecordedWorldRead, decided.ReadUnrecorded)
+				require.Contains(t, decided.ReadUnrecordedCall, "tree")
+			})
+		}
 	}
 }

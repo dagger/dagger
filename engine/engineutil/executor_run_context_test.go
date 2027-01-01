@@ -9,12 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// waitNodeTestResolver resolves no type: the results of the test are integers.
-type waitNodeTestResolver struct{}
+// runContextTestResolver resolves no type: the results of the test are integers.
+type runContextTestResolver struct{}
 
-func (waitNodeTestResolver) ObjectType(string) (dagql.ObjectType, bool) { return nil, false }
+func (runContextTestResolver) ObjectType(string) (dagql.ObjectType, bool) { return nil, false }
 
-func (waitNodeTestResolver) ScalarType(string) (dagql.ScalarType, bool) { return nil, false }
+func (runContextTestResolver) ScalarType(string) (dagql.ScalarType, bool) { return nil, false }
 
 // The requests of a process in an exec are new requests, which carry nothing of
 // the work that runs the exec. The exec's metadata hands them that work, which
@@ -30,20 +30,20 @@ func TestExecutionMetadataRequestsAreMadeUnderTheWorkThatRunsTheExec(t *testing.
 		require.NoError(t, cache.WaitSessionRelease(ctx, "session"))
 	})
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Type: dagql.NewResultCallType(dagql.Int(0).Type()), Field: "runs-an-exec"}
-	var node dagql.WaitNode
-	_, err = cache.GetOrInitCall(ctx, "session", waitNodeTestResolver{}, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
+	var work dagql.RunContext
+	_, err = cache.GetOrInitCall(ctx, "session", runContextTestResolver{}, &dagql.CallRequest{ResultCall: frame}, func(ctx context.Context) (dagql.AnyResult, error) {
 		// What core takes as it runs the exec.
-		node = dagql.CurrentWaitNode(ctx)
+		work = dagql.CurrentRunContext(ctx)
 		return dagql.NewResultForCall(dagql.NewInt(1), frame)
 	})
 	require.NoError(t, err)
-	require.False(t, node.IsZero(), "the work of a cached call is a node")
+	require.False(t, work.WithoutWork() == work, "the work of a cached call is a run")
 
-	md := &ExecutionMetadata{WaitNode: node}
-	require.True(t, dagql.CurrentWaitNode(md.ContextForRequests(t.Context())) == node, "the request runs the work that runs the exec")
+	md := &ExecutionMetadata{RunContext: work}
+	require.True(t, dagql.CurrentRunContext(md.ContextForRequests(t.Context())) == work, "the request is made under the work that runs the exec")
 
-	// An exec with no node leaves what the request carries.
-	own := dagql.ContextWithWaitNode(t.Context(), node)
-	require.True(t, dagql.CurrentWaitNode((&ExecutionMetadata{}).ContextForRequests(own)) == node)
-	require.True(t, dagql.CurrentWaitNode((*ExecutionMetadata)(nil).ContextForRequests(own)) == node)
+	// An exec with none leaves what the request carries.
+	own := dagql.ContextWithRunContext(t.Context(), work)
+	require.True(t, dagql.CurrentRunContext((&ExecutionMetadata{}).ContextForRequests(own)) == work)
+	require.True(t, dagql.CurrentRunContext((*ExecutionMetadata)(nil).ContextForRequests(own)) == work)
 }

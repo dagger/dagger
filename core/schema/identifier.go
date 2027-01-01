@@ -64,7 +64,7 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 			),
 		dagql.Func("formatIdentifiers", s.beta25FormatIdentifiers).
 			View(beta25View).
-			DoNotCache(formatIdentifiersDoNotCache).
+			DoNotCache(formatIdentifiersDoNotCache).World(dagql.WorldNeutral).
 			Experimental(identifierExperimental).
 			Doc(`Format many names at once, for codegen. Returns them in input order.`).
 			Args(
@@ -104,7 +104,7 @@ func (s identifierSchema) Install(srv *dagql.Server) {
 				dagql.Arg("name").Doc("The name to parse."),
 			),
 		dagql.Func("formatIdentifiers", s.formatIdentifiers).
-			DoNotCache(formatIdentifiersDoNotCache).
+			DoNotCache(formatIdentifiersDoNotCache).World(dagql.WorldNeutral).
 			Doc(`Format many names at once, for codegen. Returns them in input order.`).
 			Args(
 				dagql.Arg("names").Doc("The names to format, in any casing."),

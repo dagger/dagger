@@ -23,6 +23,7 @@ import (
 	"github.com/dagger/dagger/cmd/codegen/introspection"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/testctx"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1005,22 +1006,25 @@ func (ModuleSuite) TestGitModuleCallAnsweredAtAnotherCommit(ctx context.Context,
 	require.Equal(t, generatedA, generatedB, "the note changed, which the function did not read")
 
 	// A function of a module loaded from the checkout on the client's own disk
-	// has no commit to read: its hook has no plan for its call, and a local
-	// checkout keeps the exact keys of its calls.
+	// reads a file there. It has a record, whose plan reads that file again on the
+	// disk of the client that asks (TestCheckoutModuleCallsAnsweredInAnotherSession).
 	checkout := client.WithDirectory("/checkout", repoDir)
 	hostNote, spans := callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "note")
-	ranUnrecorded(t, spans["Probe.note"], "hook_declined", "")
+	ranKept(t, spans["Probe.note"])
 	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout: %s", hostNote)
 
 	// A function of a module loaded from Git, called in such a checkout, reads
-	// a file where no plan made again at another commit can check what it
-	// read: the file is the client's, and not the commit's. The function has no
-	// record, and its span says which call of the function ended its chance of
-	// one.
-	hostNote, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
+	// the file of the checkout too, which isn't the one of the module's commit. Its
+	// record is one more of the same function, which a call in the same checkout is
+	// answered by.
+	hostNote, _ = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
-	ranUnrecorded(t, spans["Probe.note"], "uncheckable_read", "Query.currentWorkspace")
 	require.True(t, strings.HasSuffix(hostNote, ":b"), "the file of the checkout, which the module read, and not the file of the commit: %s", hostNote)
+	hostNoteAgain, spans := callAt(checkout, "/checkout", "the same checkout, with a module from Git, in another session", "Probe",
+		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "note")
+	// the plan asks for the workspace, and then for the file in it
+	answeredByRecord(t, spans["Probe.note"], "2")
+	require.Equal(t, hostNote, hostNoteAgain, "the file of the checkout didn't change")
 }
 
 // A call whose receiver, arguments and dependencies share the workspace of a
@@ -1094,13 +1098,19 @@ func (ModuleSuite) TestGitModuleCallsThatShareAWorkspace(ctx context.Context, t 
 	answeredByRecord(t, spansA2["ProbeBuilder.note"], "1")
 	ranKept(t, spansB["ProbeBuilder.note"])
 
-	// A receiver that keeps a workspace whose files are on the client's disk,
-	// which no commit decides, is no record's, as a call that is given one is not.
+	// So is one on a receiver that keeps a workspace whose files are on the client's
+	// disk: the plan reads them there again.
 	checkout := client.WithDirectory("/checkout", h.repoDir)
-	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
-		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "builder", "with-workspace", "note")
-	ranUnrecorded(t, spans["ProbeBuilder.withWorkspace"], "hook_declined", "")
-	ranUnrecorded(t, spans["ProbeBuilder.note"], "hook_declined", "")
+	onDisk := func(title string) (string, map[string]span) {
+		t.Helper()
+		return callAt(checkout, "/checkout", title, "Probe",
+			[]string{"-m", repo + "/.dagger/modules/probe@" + sha["a"]}, "builder", "with-workspace", "note")
+	}
+	diskNote, _ := onDisk("a checkout on the client's disk, with a module from Git")
+	require.True(t, strings.HasSuffix(diskNote, ":b"), diskNote)
+	diskNoteAgain, spans := onDisk("the same checkout, in another session")
+	answeredByRecord(t, spans["ProbeBuilder.note"], "1")
+	require.Equal(t, diskNote, diskNoteAgain, "the file it read did not change")
 
 	// A function that lists the modules artifact discovery finds depends on the
 	// modules its client loads, which the commit does not decide, whether it
@@ -1240,7 +1250,7 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	h := newModuleReadReuse(ctx, t, c)
 	fixture, repo, sha, client := h.fixture, h.repo, h.sha, h.client
 	callAt, callOn, call := h.callAt, h.callOn, h.call
-	answeredByRecord := h.answeredByRecord
+	answeredByRecord, answeredByReplayedRecord := h.answeredByRecord, h.answeredByReplayedRecord
 	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
 
 	// A function that serves a module, before or after it reads a file of the
@@ -1278,14 +1288,14 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	// A function that serves a module and calls a function of it is answered at a
 	// commit where the module is made of the same, with the call of the module
 	// answered inside the replay, and runs at e and at f, where the module differs
-	// from the one it served at e. Serving this module reads the workspace's
-	// lock, so the plan has the step that reads it besides the three that serve
-	// the module and call it.
+	// from the one it served at e. Serving this module looks up the addresses of the
+	// modules that the SDK of its dependency is made of, which the lock can pin, so the
+	// plan has a step for each besides the three that serve the module and call it.
 	siblingA, spans := call("a", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
 	siblingA2, spans := call("a2", "call-sibling")
 	require.Equal(t, siblingA, siblingA2, "the module did not change")
-	answeredByRecord(t, spans["Probe.callSibling"], "4")
+	answeredByReplayedRecord(t, spans["Probe.callSibling"])
 	answeredByRecord(t, spans["Marked.pure"], "0")
 	siblingE, spans := call("e", "call-sibling")
 	ranKept(t, spans["Probe.callSibling"])
@@ -1298,8 +1308,7 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	spans = h.checkOn("a", "sibling-check", "Probe", "__check_siblingCheck")
 	ranKept(t, spans["Probe.__check_siblingCheck"])
 	spans = h.checkOn("a2", "sibling-check", "Probe", "__check_siblingCheck")
-	// the plan has the step that reads the lock too
-	answeredByRecord(t, spans["Probe.__check_siblingCheck"], "4")
+	answeredByReplayedRecord(t, spans["Probe.__check_siblingCheck"])
 
 	// A function whose module serves another, which serves a third and calls it,
 	// is answered at a commit where all are made of the same, at both levels, and
@@ -1309,9 +1318,8 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	ranKept(t, spans["Holder.serveMarked"])
 	viaA2, spans := call("a2", "via-holder")
 	require.Equal(t, viaA, viaA2, "none of the modules changed")
-	// both plans have the step that reads the lock
-	answeredByRecord(t, spans["Probe.viaHolder"], "4")
-	answeredByRecord(t, spans["Holder.serveMarked"], "4")
+	answeredByReplayedRecord(t, spans["Probe.viaHolder"])
+	answeredByReplayedRecord(t, spans["Holder.serveMarked"])
 	viaE, spans := call("e", "via-holder")
 	ranKept(t, spans["Probe.viaHolder"])
 	ranKept(t, spans["Holder.serveMarked"])
@@ -1328,22 +1336,27 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	_, spans = call("a", "serve-address", "--address", repo+"/.dagger/modules/unmarked@"+sha["a"])
 	ranUnrecorded(t, spans["Probe.serveAddress"], "uncheckable_read", "Query.serveModule")
 
-	// So is a module that is served from the directory of a module on the client's
-	// disk, though the workspace is a Git tree: that tree is the client's.
+	// A module that is served from the directory of a module on the client's disk is
+	// what its files there are.
 	local := client.
 		WithDirectory("/mods/probe", fixture("module-read-reuse-local")).
 		WithNewFile("/mods/probe/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n").
 		WithDirectory("/mods/probe/sibling", fixture("module-read-reuse-dep")).
 		WithNewFile("/mods/probe/sibling/nonce.go", "package main\n\nconst nonce = \""+rand.Text()+"\"\n")
-	_, spans = callAt(local, repo+"@"+sha["a"], "a module on the client's disk", "Probe",
-		[]string{"-m", "/mods/probe"}, "serve-sibling")
-	ranUnrecorded(t, spans["Probe.serveSibling"], "uncheckable_read", "Query.serveModule")
-
-	// A module that is loaded from a checkout on the client's disk has no commit,
-	// whatever it serves.
-	checkout := client.WithDirectory("/checkout", h.repoDir)
-	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk", "Probe", nil, "serve-then-read")
-	ranUnrecorded(t, spans["Probe.serveThenRead"], "hook_declined", "")
+	serveSiblingOf := func(ctr *core.Container, label string) (string, span) {
+		t.Helper()
+		out, spans := callAt(ctr, repo+"@"+sha["a"], label, "Probe", []string{"-m", "/mods/probe"}, "serve-sibling")
+		return out, spans["Probe.serveSibling"]
+	}
+	siblingFirst, served := serveSiblingOf(local, "a module on the client's disk")
+	ranKept(t, served)
+	siblingAgain, served := serveSiblingOf(local, "a module on the client's disk, as it was")
+	answeredByReplayedRecord(t, served)
+	require.Equal(t, siblingFirst, siblingAgain)
+	siblingEdited, served := serveSiblingOf(
+		local.WithNewFile("/mods/probe/sibling/edited.go", "package main\n\n// edited\n"), "a module on the client's disk, edited")
+	ranKept(t, served)
+	require.NotEqual(t, siblingFirst, siblingEdited)
 
 	// A function of a module the probe depends on, called by a function that
 	// served a module before, is answered as it is where nothing was served: the
@@ -1367,12 +1380,112 @@ func (ModuleSuite) TestGitModuleCallsThatServeAModule(ctx context.Context, t *te
 	ranKept(t, spans["Dep.note"])
 }
 
-// A function whose lookups the workspace's lock pins has read the lock, and is
-// answered at another commit that has the same lock and runs at one that has
-// another, whatever else the commit changed. A commit with no lock has the lock
-// that pins nothing, and is answered by a record of another commit with none.
-// The lock of a workspace that is a checkout on the client's disk is a file no
-// commit decides, so a function that reads it keeps no record.
+// A module of a checkout on the client's disk has no commit, and neither has the
+// workspace. Its functions read the files as they are, committed or not: a call of a
+// later session is answered while they are what the function read, by its key where it
+// read nothing of them, and the function runs where they are not. The session can be of
+// another host, unless the function read the .git of the workspace, which can hold more
+// than the history of its commit.
+func (ModuleSuite) TestCheckoutModuleCallsAnsweredInAnotherSession(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+
+	h := newModuleReadReuse(ctx, t, c)
+	// The engine reads the commit of a checkout with the git that its client has.
+	otherHost := h.client.WithExec([]string{"apk", "add", "git"}).WithDirectory("/checkout", h.repoDir)
+	sameHost := withStableClientID(rand.Text())
+	checkout := otherHost.With(sameHost)
+	otherFiles := otherHost.WithNewFile("/checkout/README.md", "edited\n").WithNewFile("/checkout/untracked.md", "new\n")
+	otherNotes := otherFiles.WithNewFile("/checkout/notes/other.md", "edited\n").WithNewFile("/checkout/notes/unrelated.md", "edited\n")
+
+	const ran, answered = "executed", "hit read-record"
+	for _, tc := range []struct {
+		path     []string
+		object   string
+		function string
+		args     []string
+		// what the function reads: nothing of the checkout, all of its files, or the
+		// contents of the notes
+		nothing, everything, notes bool
+		// whether it reads the .git of the checkout, which is for sessions of its host alone
+		git bool
+	}{
+		{function: "pure", nothing: true},
+		{function: "nested", nothing: true},
+		{function: "note", notes: true},
+		{function: "copy-note", notes: true},
+		{function: "notes-files", notes: true},
+		{function: "root-note", everything: true},
+		{function: "glob-notes"},
+		{function: "find-config"},
+		{function: "roots-of-config"},
+		{function: "stamp"},
+		{function: "nested-default", notes: true},
+		{function: "constructed-note", notes: true},
+		{function: "serve-then-read", notes: true},
+		// The module that these two serve depends on another. That one is served from the
+		// directory of the checkout, and so is made of all that is in it.
+		{function: "call-sibling", everything: true},
+		{function: "via-holder", everything: true},
+		{function: "note-of", notes: true},
+		{function: "head"},
+		{function: "git-config", git: true},
+		{function: "through", notes: true},
+		// a workspace that the object the function is called on keeps, and that it is given too
+		{path: []string{"builder", "with-workspace"}, object: "ProbeBuilder", function: "note", notes: true},
+		{path: []string{"builder", "with-workspace"}, object: "ProbeBuilder", function: "compare", notes: true},
+		{function: "sync-notes", args: []string{"--image", h.image}, notes: true},
+	} {
+		if tc.object == "" {
+			tc.object = "Probe"
+		}
+		words := strings.Split(tc.function, "-")
+		for i, word := range words[1:] {
+			words[i+1] = strings.ToUpper(word[:1]) + word[1:]
+		}
+		// One call after the other, as the harness tells what the cache decided for the
+		// last command.
+		call := func(ctr *core.Container, label, want string) string {
+			t.Helper()
+			out, spans := h.callAt(ctr, "/checkout", label, tc.object, tc.path, tc.function, tc.args...)
+			s := spans[tc.object+"."+strings.Join(words, "")]
+			decided := s.Attrs["dagger.io/cache.outcome"]
+			for _, attr := range []string{"dagger.io/cache.hit.route", "dagger.io/cache.read.unrecorded", "dagger.io/cache.read.unrecorded_call"} {
+				if s.Attrs[attr] != "" {
+					decided += " " + s.Attrs[attr]
+				}
+			}
+			if tc.nothing {
+				// It has no plan, and is answered by its key, by one route or another.
+				if decided = ran; s.Attrs["dagger.io/cache.outcome"] == "hit" {
+					decided = answered
+				}
+			}
+			assert.Equal(t, want, decided, "%s, %s", s.Name, label)
+			return out
+		}
+
+		first := call(checkout, "the first session", ran)
+		switch {
+		case tc.everything:
+			assert.NotEqual(t, first, call(otherFiles, "a session that finds other files changed", ran))
+			assert.Equal(t, first, call(otherHost, "a session that finds the files as they were", answered))
+		case tc.notes:
+			assert.Equal(t, first, call(otherFiles, "a session that finds other files changed", answered))
+			assert.NotEqual(t, first, call(otherNotes, "a session that finds the notes changed", ran))
+		case tc.git:
+			assert.Equal(t, first, call(otherNotes.With(sameHost), "a session of the host that finds all of them changed", answered))
+			assert.NotEqual(t, first, call(otherHost, "a session of another host that finds the files as they were", ran))
+		default:
+			assert.Equal(t, first, call(otherNotes, "a session that finds all of them changed", answered))
+		}
+	}
+}
+
+// A function that looks up a Git ref is answered at another commit whose lock pins
+// the ref where the function found it, and runs at one whose lock pins it elsewhere.
+// So is one that pulls an image by its tag. A commit with no lock has one that pins
+// nothing, and is answered by a record of another commit whose lock pins none of what
+// the function looked up.
 func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
@@ -1380,7 +1493,7 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	repo, sha, client := h.repo, h.sha, h.client
 	callAt, call := h.callAt, h.call
 	answeredByRecord := h.answeredByRecord
-	ranKept, ranUnrecorded := h.ranKept, h.ranUnrecorded
+	ranKept := h.ranKept
 	// pinned is the commit a call returned: the part of its value after the
 	// random one.
 	pinned := func(out string) string {
@@ -1428,17 +1541,21 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	answeredByRecord(t, spans["Probe.locked"], "1")
 	require.Equal(t, atI, atM)
 
-	// Checks run in one session, which reads the lock of the workspace once: the
-	// check that looks up the tag after another has read it is not answered by
-	// the record of a commit with another lock. Each of them reads the lock.
+	// Checks run in one session, which reads the lock of the workspace once. Each is
+	// answered where its own lookup finds what it did: the check of the tag that the
+	// lock pins as the function above is, and the one of a tag that no lock pins at
+	// every commit after the first.
 	const checks = "locked-check-t locked-check-u"
 	for _, tc := range []struct {
-		tag      string
-		answered bool
-	}{{"g", false}, {"h", true}, {"i", false}, {"j", false}, {"k", true}, {"l", true}, {"m", true}} {
+		tag                      string
+		answered, answeredNoPins bool
+	}{{"g", false, false}, {"h", true, true}, {"i", false, true}, {"j", false, true}, {"k", true, true}, {"l", true, true}, {"m", true, true}} {
 		spans = h.checkOn(tc.tag, checks, "Probe", "__check_lockedCheckT")
-		for _, name := range []string{"Probe.__check_lockedCheckT", "Probe.__check_lockedCheckU"} {
-			if tc.answered {
+		for name, answered := range map[string]bool{
+			"Probe.__check_lockedCheckT": tc.answered,
+			"Probe.__check_lockedCheckU": tc.answeredNoPins,
+		} {
+			if answered {
 				answeredByRecord(t, spans[name], "1")
 			} else {
 				ranKept(t, spans[name])
@@ -1456,12 +1573,14 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 	runH, spans := call("h", "run", "--image="+alpineImage)
 	answeredByRecord(t, spans["Probe.run"], "1")
 	require.Equal(t, runG, runH)
-	_, spans = call("i", "run", "--image="+alpineImage)
-	ranKept(t, spans["Probe.run"])
+	// Commit i changed what the lock pins for the Git ref, and no lock pins the image.
+	runI, spans := call("i", "run", "--image="+alpineImage)
+	answeredByRecord(t, spans["Probe.run"], "1")
+	require.Equal(t, runG, runI)
 	for _, tc := range []struct {
 		tag      string
 		answered bool
-	}{{"g", false}, {"h", true}, {"i", false}, {"l", true}} {
+	}{{"g", false}, {"h", true}, {"i", true}, {"l", true}} {
 		spans = h.checkOn(tc.tag, "from-check-a from-check-b", "Probe", "__check_fromCheckA")
 		for _, name := range []string{"Probe.__check_fromCheckA", "Probe.__check_fromCheckB"} {
 			if tc.answered {
@@ -1474,12 +1593,11 @@ func (ModuleSuite) TestGitModuleCallsThatReadTheWorkspaceLock(ctx context.Contex
 
 	// A module loaded from Git and called in a checkout on the client's disk
 	// reads a lock that is the client's file, and not the commit's: the
-	// function has no record, and its span says which call ended its chance of
-	// one.
+	// function has a record of what the lock pinned there.
 	checkout := client.WithDirectory("/checkout", h.repoDir)
 	_, spans = callAt(checkout, "/checkout", "a checkout on the client's disk, with a module from Git", "Probe",
 		[]string{"-m", repo + "/.dagger/modules/probe@" + sha["g"]}, "locked")
-	ranUnrecorded(t, spans["Probe.locked"], "uncheckable_read", "GitRepository.tag")
+	ranKept(t, spans["Probe.locked"])
 }
 
 // A function of a module whose entrypoint declares a runtime has read the

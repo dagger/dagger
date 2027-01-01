@@ -19,10 +19,10 @@ func (f *cacheTestShare) callNamed(session, name string) *CallRequest {
 }
 
 // nested makes a call as the nested client of the work that runCtx runs does: as
-// a new request, which carries nothing of runCtx but the node of that work
-// (ContextWithWaitNode).
+// a new request, which carries nothing of runCtx but the run context of that
+// work.
 func (f *cacheTestShare) nested(runCtx context.Context, session string, req *CallRequest, fn func(context.Context) (AnyResult, error)) (AnyResult, error) {
-	ctx := ContextWithWaitNode(f.ctx(session), CurrentWaitNode(runCtx))
+	ctx := ContextWithRunContext(f.ctx(session), CurrentRunContext(runCtx))
 	return f.cache.GetOrInitCall(ctx, session, noopTypeResolver{}, req, fn)
 }
 
@@ -41,7 +41,7 @@ func (f *cacheTestShare) awaitWaitsOf(session string, n int) {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
 		for keys, oc := range f.cache.ongoingCalls {
-			if keys.concurrencyKey == session && keys.session == "" && oc.producerSession == session {
+			if keys.concurrencyKey == session && keys.scope == (executionScope{}) && oc.producerSession == session {
 				return len(oc.waits.edges) >= n
 			}
 		}
@@ -295,13 +295,13 @@ func TestCacheLeaderOfALazyEvaluationWaitsOnItsAttemptBeforeTheCallbackRuns(t *t
 	lead := f.callNamed("a", "lead")
 	lazyCall := &ResultCall{Kind: ResultCallKindField, Type: NewResultCallType((&cacheTestObject{}).Type()), Field: "xleader-object"}
 	aCtx := f.ctx("a")
-	leader := make(chan WaitNode, 1)
+	leader := make(chan waitNode, 1)
 	waits := make(chan bool, 1)
 	lazy, err := f.cache.GetOrInitCall(aCtx, "a", srv, &CallRequest{ResultCall: lazyCall}, func(context.Context) (AnyResult, error) {
 		return cacheTestObjectResultWithValue(t, srv, lazyCall, &cacheTestObject{Value: 1, lazyEval: func(ctx context.Context) error {
-			from, attempt := <-leader, CurrentWaitNode(ctx)
+			from, attempt := <-leader, waitNodeOf(ctx)
 			f.cache.callsMu.Lock()
-			_, waiting := from.node.waitSet().edges[attempt.node]
+			_, waiting := from.waitSet().edges[attempt]
 			f.cache.callsMu.Unlock()
 			waits <- waiting
 			return nil
@@ -309,7 +309,7 @@ func TestCacheLeaderOfALazyEvaluationWaitsOnItsAttemptBeforeTheCallbackRuns(t *t
 	})
 	assert.NilError(t, err)
 	got := f.receive(f.call(aCtx, "a", lead, func(ctx context.Context) (AnyResult, error) {
-		leader <- CurrentWaitNode(ctx)
+		leader <- waitNodeOf(ctx)
 		if err := f.cache.Evaluate(ctx, lazy); err != nil {
 			return nil, err
 		}
@@ -359,19 +359,6 @@ func TestCacheCycleThroughTwoRunsOfOneSessionFails(t *testing.T) {
 	f.releaseSessions("a")
 }
 
-// The node a request carries survives the trip through a context.
-func TestWaitNodeRoundTripsThroughAContext(t *testing.T) {
-	t.Parallel()
-
-	run := &ongoingCall{}
-	ctx := withWaitNode(t.Context(), run)
-	node := CurrentWaitNode(ctx)
-	assert.Assert(t, !node.IsZero())
-	assert.Assert(t, waitNodeOf(ContextWithWaitNode(t.Context(), node)) == waitNode(run), "the context of the request runs the work of the run")
-	assert.Assert(t, CurrentWaitNode(t.Context()).IsZero(), "a context that runs no work has no node")
-	assert.Assert(t, waitNodeOf(ContextWithWaitNode(ctx, WaitNode{})) == waitNode(run), "no node leaves the context's own as it is")
-}
-
 // A node whose work is over, such as the run of a call that started a service,
 // records no wait: a request the service makes later, which carries the node,
 // holds nothing up that the node's end depended on. A run's work is over when
@@ -389,24 +376,25 @@ func TestCacheRunWhoseWorkEndedRecordsNoWait(t *testing.T) {
 
 			f := newCacheTestShare(t, "xended")
 			started, later := f.callNamed("a", "started"), f.callNamed("a", "later")
-			nodes := make(chan WaitNode, 1)
+			runs := make(chan context.Context, 1)
 			got := f.receive(f.call(f.ctx("a"), "a", started, func(ctx context.Context) (AnyResult, error) {
 				f.callbacks.Add(1)
-				nodes <- CurrentWaitNode(ctx)
+				runs <- ctx
 				if fails {
 					return nil, errors.New("the call failed")
 				}
 				return f.value(started, 1), nil
 			}), "the call that started the service")
 			assert.Equal(t, fails, got.err != nil)
-			node := <-nodes
-			assert.Assert(t, !node.IsZero())
+			run := <-runs
+			node := waitNodeOf(run)
+			assert.Assert(t, node != nil)
 
 			gate := newCacheTestGate(t)
-			request := f.call(ContextWithWaitNode(f.ctx("a"), node), "a", later, f.gated(gate, later, 2, nil))
+			request := f.call(ContextWithRunContext(f.ctx("a"), CurrentRunContext(run)), "a", later, f.gated(gate, later, 2, nil))
 			gate.awaitStarted(t)
 			f.cache.callsMu.Lock()
-			recorded := len(node.node.waitSet().edges)
+			recorded := len(node.waitSet().edges)
 			f.cache.callsMu.Unlock()
 			assert.Equal(t, 0, recorded, "the ended run waits on nothing")
 			gate.release()
@@ -448,9 +436,8 @@ func TestCacheRunThatEndedItsWorkIsJoinedByARequestItLeftWaiting(t *testing.T) {
 	}
 	fFn := func(ctx context.Context) (AnyResult, error) {
 		f.callbacks.Add(1)
-		node := CurrentWaitNode(ctx)
 		go func() {
-			_, err := f.cache.GetOrInitCall(ContextWithWaitNode(f.ctx("a"), node), "a", noopTypeResolver{}, gReq, gFn)
+			_, err := f.nested(ctx, "a", gReq, gFn)
 			gErr <- err
 		}()
 		// The request is made, and waits, before the callback returns.
@@ -491,8 +478,8 @@ func newWaitGraphTest(t *testing.T) *waitGraphTest {
 // run is a run that the session started. Its resolver can decline reuse
 // (decline), which releases the callers that joined it as the run's own does.
 func (g *waitGraphTest) run(session string) *ongoingCall {
-	oc := &ongoingCall{producerSession: session, reuseDeclinedCh: make(chan struct{}), persistDecline: &persistDecline{}}
-	oc.persistDecline.raise = func() { g.cache.releaseJoinersOfDeclinedReuse(oc) }
+	oc := &ongoingCall{producerSession: session, reuseDeclinedCh: make(chan struct{})}
+	oc.facts.releaseAll = func() { g.cache.releaseJoinersOfDeclinedReuse(oc) }
 	return oc
 }
 
@@ -507,15 +494,20 @@ func (g *waitGraphTest) local(from, to waitNode) {
 // session makes it: checked for a cycle, and recorded if it closes none. It
 // returns the waiter if the call is of another session than the run's.
 func (g *waitGraphTest) join(waiter waitNode, target *ongoingCall, session string) (*foreignWaiter, error) {
+	return g.joinIn(waiter, target, executionScope{session: session})
+}
+
+// joinIn is join for a call of the scope.
+func (g *waitGraphTest) joinIn(waiter waitNode, target *ongoingCall, scope executionScope) (*foreignWaiter, error) {
 	g.cache.callsMu.Lock()
 	defer g.cache.callsMu.Unlock()
-	return g.cache.joinRunLocked(withWaitNode(context.Background(), waiter), target, session, &CallRequest{}, requestIdentity{})
+	return g.cache.joinRunLocked(withWaitNode(context.Background(), waiter), target, scope, &CallRequest{}, requestIdentity{})
 }
 
 // decline is the resolver of the run declining reuse, as it does outside
 // callsMu.
 func (g *waitGraphTest) decline(run *ongoingCall) {
-	DeclineReuse(context.WithValue(context.Background(), persistDeclineKey{}, run.persistDecline))
+	DeclineReuse(withRunFacts(context.Background(), &run.facts))
 }
 
 // waitsOn is how many nodes the work of from waits on, as the graph records it.
@@ -535,11 +527,16 @@ func (g *waitGraphTest) foreign(from waitNode, to *ongoingCall) *foreignWaiter {
 	return fw
 }
 
-// check is the join of the run target by the work of waiter.
+// check is the join of the run target by the work of waiter, with a call of the
+// run's own scope or, when foreign, of another session.
 func (g *waitGraphTest) check(waiter waitNode, target *ongoingCall, foreign bool) error {
+	scope := target.scope()
+	if foreign {
+		scope.session += "-other"
+	}
 	g.cache.callsMu.Lock()
 	defer g.cache.callsMu.Unlock()
-	return g.cache.checkJoinCycleLocked(withWaitNode(context.Background(), waiter), target, foreign)
+	return g.cache.checkJoinCycleLocked(withWaitNode(context.Background(), waiter), target, scope)
 }
 
 // checkLazy is the wait of the work of waiter on the lazy evaluation attempt.
@@ -996,30 +993,30 @@ func TestCacheWaitOnARunLeavesTheGraphWhenItEnds(t *testing.T) {
 	f := newCacheTestShare(t, "xleaves")
 	gate := newCacheTestGate(t)
 	x, y, z := f.callNamed("a", "x"), f.callNamed("a", "y"), f.callNamed("a", "z")
-	waitsOf := func(node WaitNode) int {
+	waitsOf := func(node waitNode) int {
 		f.cache.callsMu.Lock()
 		defer f.cache.callsMu.Unlock()
-		return len(node.node.waitSet().edges)
+		return len(node.waitSet().edges)
 	}
 	yDone := f.call(f.ctx("a"), "a", y, f.gated(gate, y, 7, nil))
 	gate.awaitStarted(t)
 
-	nodes := make(chan WaitNode, 1)
+	nodes := make(chan waitNode, 1)
 	var afterJoin, afterStart int
 	xDone := f.call(f.ctx("a"), "a", x, func(ctx context.Context) (AnyResult, error) {
-		nodes <- CurrentWaitNode(ctx)
+		nodes <- waitNodeOf(ctx)
 		// A nested request that joins the run of y, then one that starts a run of z.
 		if _, err := f.nested(ctx, "a", f.callNamed("a", "y"), f.mustNotRun); err != nil {
 			return nil, err
 		}
-		afterJoin = waitsOf(CurrentWaitNode(ctx))
+		afterJoin = waitsOf(waitNodeOf(ctx))
 		if _, err := f.nested(ctx, "a", z, f.immediate(z, 1)); err != nil {
 			return nil, err
 		}
-		afterStart = waitsOf(CurrentWaitNode(ctx))
+		afterStart = waitsOf(waitNodeOf(ctx))
 		return f.value(x, 1), nil
 	})
-	var node WaitNode
+	var node waitNode
 	select {
 	case node = <-nodes:
 	case got := <-xDone:

@@ -98,6 +98,18 @@ func TestAModuleServedUnderAPlanMadeAgainIsServedToThePlanAlone(t *testing.T) {
 		require.Same(t, before, active.Deps())
 	})
 
+	t.Run("its steps are no work of the function that made the call", func(t *testing.T) {
+		client.fnCall = &core.FunctionCall{Name: "outer"}
+		defer func() { client.fnCall = nil }()
+		fnCall, err := srv.EnclosingFunctionCall(clientCtx)
+		require.NoError(t, err)
+		require.Same(t, client.fnCall, fnCall)
+
+		_, ctx := newPlan()
+		_, err = srv.EnclosingFunctionCall(ctx)
+		require.ErrorIs(t, err, core.ErrNoCurrentFunctionCall)
+	})
+
 	t.Run("a client serving a module is served it, as it is without a plan", func(t *testing.T) {
 		live := sessionTestModuleResultWithGitSource(t, "live", "github.com/acme/live", commit)
 		require.NoError(t, srv.ServeModule(clientCtx, live, false, false))
