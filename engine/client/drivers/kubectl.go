@@ -429,6 +429,8 @@ func (k kubectl) buildEngineObjects(namespace, podName string, image *imageTarge
 			if err != nil {
 				return err
 			}
+			// rel names a file in a Linux container, whatever OS this is.
+			rel = filepath.ToSlash(rel)
 
 			engineCertificateBytes, err := os.ReadFile(path)
 			if err != nil {
@@ -463,7 +465,7 @@ func (k kubectl) buildEngineObjects(namespace, podName string, image *imageTarge
 				Name:      engineCertificateVolume.Name,
 				ReadOnly:  true,
 				SubPath:   rel,
-				MountPath: filepath.Join(distconsts.EngineCustomCACertsDir, rel),
+				MountPath: distconsts.EngineCustomCACertsDir + "/" + rel,
 			})
 
 			i++
