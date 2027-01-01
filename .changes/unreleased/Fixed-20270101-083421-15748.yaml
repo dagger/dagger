@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Changing a container's label, annotation, exposed port or healthcheck no longer runs later `withExec` calls again
+  The same holds for calls that write files, such as `withDirectory` and `withNewFile`.
+time: 2027-01-01T08:34:21Z
+custom:
+    Author: sipsma
+    PR: "15748"
