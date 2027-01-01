@@ -144,7 +144,7 @@ func (c *Launcher) Run(ctx context.Context, v View, cmd *exec.Cmd) error {
 		// the view's and with few capabilities. It is never unlocked, so it
 		// ends with this goroutine, and no other goroutine ever runs on it.
 		runtime.LockOSThread()
-		done <- c.runInView(ctx, plan, cmd)
+		done <- c.runInView(ctx, plan, v.Umask, cmd)
 	}()
 	return <-done
 }
@@ -351,9 +351,9 @@ func mountAttributesOf(statfsFlags uint64) uintptr {
 
 // runInView builds the root of the view, moves to it, and runs cmd in it. It
 // must run on a locked thread that is not unlocked afterwards.
-func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd) error {
-	// The root and working directory that the thread changes are its own, and
-	// it can move to another mount namespace.
+func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, umask int, cmd *exec.Cmd) error {
+	// The root, working directory and umask that the thread changes are its
+	// own, and it can move to another mount namespace.
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("unshare fs attributes: %w", err)
 	}
@@ -426,6 +426,9 @@ func (c *Launcher) runInView(ctx context.Context, plan *viewPlan, cmd *exec.Cmd)
 	}
 	if err := restrictCapabilities(); err != nil {
 		return err
+	}
+	if umask != 0 {
+		unix.Umask(umask)
 	}
 
 	// A process that dies when the engine does, however it ends the command

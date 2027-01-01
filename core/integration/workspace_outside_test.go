@@ -78,6 +78,13 @@ type Files {
     rooted(ws).withMountedDirectory(path, git(url).head.tree)
   }
 
+  # The next two change nothing in the files.
+  @cache(policy: FunctionCachePolicy.NEVER)
+  branch(url: String!, name: String!): Workspace! { git(url).branch(name).asWorkspace }
+
+  @cache(policy: FunctionCachePolicy.NEVER)
+  remote(url: String!, name: String!): Workspace! { git(url).withRemote(name, url).head.asWorkspace }
+
   # Any project with this module has this one check.
   verify: Void @check { null }
 }

@@ -23,7 +23,7 @@ func samePathInfo(
 		return true, nil
 	}
 
-	if (comparison == CompareInodeThenContent || comparison == CompareInodeOnly) && sameInode(f1, f2) {
+	if (comparison == CompareInodeThenContent || comparison == CompareInodeOnly || comparison == CompareIgnoringTimes) && sameInode(f1, f2) {
 		// Two mounts of snapshots sharing a lineage report different st_dev,
 		// so os.SameFile misses files that resolve to the same backing
 		// inode. Both trees live on the same backing filesystem and
@@ -56,10 +56,7 @@ func samePathInfo(
 
 	t1 := f1.ModTime()
 	t2 := f2.ModTime()
-	if t1.Unix() != t2.Unix() {
-		return false, nil
-	}
-	if t1.Nanosecond() != t2.Nanosecond() {
+	if comparison != CompareIgnoringTimes && !t1.Equal(t2) {
 		return false, nil
 	}
 
@@ -75,7 +72,7 @@ func samePathInfo(
 			return compareFileContent(p1, p2)
 		}
 		return true, nil
-	case CompareContentOnMetadataMatch, CompareInodeThenContent:
+	case CompareContentOnMetadataMatch, CompareInodeThenContent, CompareIgnoringTimes:
 		if (f1.Mode() & os.ModeSymlink) == os.ModeSymlink {
 			return compareSymlinkTarget(p1, p2)
 		}

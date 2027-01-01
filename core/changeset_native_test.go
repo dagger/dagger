@@ -107,8 +107,7 @@ func TestNativeWorkspaceMergeMatchesCheckout(t *testing.T) {
 								require.NoError(t, os.RemoveAll(filepath.Join(work, "dir")))
 							case "introduced-directory-modes":
 								// Directories a delta introduces keep whatever mode
-								// their producer gave them: a patch applied under the
-								// engine's umask 000 creates 0777 ones.
+								// their producer gave them.
 								paths[0].Added = []string{"fresh/", "fresh/deep/", "fresh/deep/ours", "shared/", "shared/same", "dir/sub/", "dir/sub/ours"}
 								write(work, "fresh/deep/ours", "ours", 0644)
 								write(work, "shared/same", "same", 0644)

@@ -49,22 +49,22 @@ type View struct {
 	ReadOnly []string
 	// ReadWrite paths can be read and written.
 	ReadWrite []string
+	// Umask is the umask of the command, if it isn't the engine's.
+	Umask int
 }
 
 // WithReadWrite is v with paths it can read and write too.
 func (v View) WithReadWrite(paths ...string) View {
-	return View{
-		ReadOnly:  slices.Clone(v.ReadOnly),
-		ReadWrite: append(slices.Clone(v.ReadWrite), paths...),
-	}
+	v.ReadOnly = slices.Clone(v.ReadOnly)
+	v.ReadWrite = append(slices.Clone(v.ReadWrite), paths...)
+	return v
 }
 
 // WithReadOnly is v with paths it can read too.
 func (v View) WithReadOnly(paths ...string) View {
-	return View{
-		ReadOnly:  append(slices.Clone(v.ReadOnly), paths...),
-		ReadWrite: slices.Clone(v.ReadWrite),
-	}
+	v.ReadOnly = append(slices.Clone(v.ReadOnly), paths...)
+	v.ReadWrite = slices.Clone(v.ReadWrite)
+	return v
 }
 
 // ReadOnlyPaths are all the paths of v.
