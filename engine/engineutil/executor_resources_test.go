@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	telemetry "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -40,4 +41,16 @@ func TestResourceMetricsViewDropsOnlyExecExemplars(t *testing.T) {
 	require.Empty(t, points["exec"].Exemplars)
 	require.Equal(t, int64(29), points["other"].Value)
 	require.Len(t, points["other"].Exemplars, 1)
+}
+
+// An exec's readings name the call whose row shows them, which is the exec's
+// own call unless another call ran the exec for it.
+func TestExecResourceReadingsNameTheShownCall(t *testing.T) {
+	named := func(execMD *ExecutionMetadata) string {
+		_, _, attrs := execResourceTelemetry(t.Context(), &execState{execMD: execMD})
+		value, _ := attrs.Value(telemetry.DagDigestAttr)
+		return value.AsString()
+	}
+	require.Equal(t, "sha256:own", named(&ExecutionMetadata{CallDigest: "sha256:own"}))
+	require.Equal(t, "sha256:shown", named(&ExecutionMetadata{CallDigest: "sha256:own", ShownCallDigest: "sha256:shown"}))
 }

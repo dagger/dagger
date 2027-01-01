@@ -1,6 +1,7 @@
 package engineutil
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -54,7 +55,8 @@ func execResourceTelemetry(ctx context.Context, state *execState) (context.Conte
 	meter = enginetel.WorkloadReadingMeter(ctx, meter, InstrumentationLibrary)
 	var attrs []attribute.KeyValue
 	if hasCallDigest {
-		attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, string(state.execMD.CallDigest)))
+		shown := cmp.Or(state.execMD.ShownCallDigest, state.execMD.CallDigest)
+		attrs = append(attrs, attribute.String(telemetry.DagDigestAttr, string(shown)))
 	}
 	if span.HasSpanID() {
 		attrs = append(attrs, attribute.String(telemetry.MetricsSpanIDAttr, span.SpanID().String()))

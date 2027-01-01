@@ -601,6 +601,13 @@ func TestWithImageConfigMetadataRejectsInvalidHealthcheckJSON(t *testing.T) {
 // calls need no command to run.
 func coreSchemaFixture(t *testing.T) (context.Context, *dagql.Server) {
 	t.Helper()
+	return coreSchemaFixtureAt(t, "")
+}
+
+// coreSchemaFixtureAt is coreSchemaFixture as a client of the given view sees
+// it.
+func coreSchemaFixtureAt(t *testing.T, view call.View) (context.Context, *dagql.Server) {
+	t.Helper()
 	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{
 		ClientID:  "core-schema-fixture-client",
 		SessionID: "core-schema-fixture-session",
@@ -614,7 +621,7 @@ func coreSchemaFixture(t *testing.T) (context.Context, *dagql.Server) {
 	ctx = core.ContextWithQuery(ctx, root)
 	base, err := NewCoreSchemaBase(ctx, server)
 	require.NoError(t, err)
-	dag, err := base.Fork(ctx, root, "")
+	dag, err := base.Fork(ctx, root, view)
 	require.NoError(t, err)
 	server.dag = dag
 	return dagql.ContextWithServer(ctx, dag), dag

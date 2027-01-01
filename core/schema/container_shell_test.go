@@ -55,7 +55,11 @@ func TestShellNestingCallView(t *testing.T) {
 				{Name: "command", Value: dagql.String("echo two words")},
 				{Name: "insecureRootCapabilities", Value: dagql.Opt(dagql.Boolean(false))},
 			}, tc.overrides...)}))
-			lazy, ok := executed.Self().Lazy.(*core.ContainerExecLazy)
+			// The shell's setting is image metadata, so the result takes it from
+			// the container it was made on, and the command is under that.
+			ran, err := executed.Receiver(ctx, dag)
+			require.NoError(t, err)
+			lazy, ok := ran.(dagql.ObjectResult[*core.Container]).Self().Lazy.(*core.ContainerExecLazy)
 			require.True(t, ok)
 			require.Equal(t, tc.wantExecution, lazy.State.Opts.ExperimentalPrivilegedNesting)
 			require.False(t, lazy.State.Opts.InsecureRootCapabilities)
