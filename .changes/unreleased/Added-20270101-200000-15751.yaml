@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+  Desktop notifications now auto-detect Witty Terminal (`TERM=xterm-witty`, `TERM_PROGRAM=witty`)
+time: 2027-01-01T20:00:00Z
+custom:
+    Author: saaranshgarg1
+    PR: "15751"

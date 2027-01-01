@@ -38,6 +38,8 @@ func TestDetectNotifyChannel(t *testing.T) {
 		{"ghostty by TERM", map[string]string{"TERM": "xterm-ghostty"}, notifyGhostty},
 		{"ghostty under tmux", map[string]string{"TERM_PROGRAM": "tmux", "GHOSTTY_RESOURCES_DIR": "/usr/share/ghostty"}, notifyGhostty},
 		{"ghostty wins over inherited kitty id", map[string]string{"TERM_PROGRAM": "ghostty", "KITTY_WINDOW_ID": "3"}, notifyGhostty},
+		{"witty by TERM_PROGRAM", map[string]string{"TERM_PROGRAM": "witty"}, notifyGhostty},
+		{"witty by TERM", map[string]string{"TERM": "xterm-witty"}, notifyGhostty},
 		{"wezterm", map[string]string{"TERM_PROGRAM": "WezTerm"}, notifyITerm2},
 		{"apple terminal", map[string]string{"TERM_PROGRAM": "Apple_Terminal"}, notifyBell},
 		{"vscode", map[string]string{"TERM_PROGRAM": "vscode"}, notifyOff},
