@@ -135,6 +135,8 @@ func autoNotifyChannel(getenv func(string) string) notifyChannel {
 		return notifyITerm2
 	case strings.EqualFold(program, "ghostty"), term == "xterm-ghostty":
 		return notifyGhostty
+	case strings.EqualFold(program, "witty"), term == "xterm-witty":
+		return notifyGhostty // Witty implements OSC 777
 	case term == "xterm-kitty":
 		return notifyKitty
 	case program == "WezTerm":
