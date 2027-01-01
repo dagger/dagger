@@ -3,6 +3,7 @@ package gitutil
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 )
 
@@ -51,7 +52,11 @@ func translateError(err error, stderr string) error {
 	}
 	if strings.Contains(stderr, "failed to connect to") ||
 		strings.Contains(stderr, "connection refused") ||
+		strings.Contains(stderr, "connection reset by peer") ||
+		strings.Contains(stderr, "recv failure") ||
 		strings.Contains(stderr, "connection timed out") ||
+		strings.Contains(stderr, "tls handshake timeout") ||
+		strings.Contains(stderr, "ssl connection timeout") ||
 		strings.Contains(stderr, "network is unreachable") {
 		return ErrGitConnectionFailed
 	}
@@ -79,6 +84,38 @@ func translateError(err error, stderr string) error {
 	}
 
 	return err
+}
+
+// IsConnectionError reports whether err is a failure to reach a Git host,
+// such as a DNS lookup failure, a refused connection or a dropped one, which
+// may succeed if retried. Errors that did not come from Git's stderr are
+// recognized through the network error they wrap.
+func IsConnectionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrGitConnectionFailed) || errors.Is(err, ErrGitHostNotFound) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"connection refused",
+		"connection reset by peer",
+		"recv failure",
+		"no such host",
+		"tls handshake timeout",
+		"i/o timeout",
+		"network is unreachable",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // isEntireAuthFailure matches git-remote-entire's messages for a missing,

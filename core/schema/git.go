@@ -1639,7 +1639,12 @@ func IsRemotePublic(ctx context.Context, remote *gitutil.GitURL) (bool, error) {
 // A nil advertisement means the repository requires authentication.
 // Published advertisements are immutable in the session cache.
 func probePublicRemote(ctx context.Context, remote *gitutil.GitURL) (*gitutil.Remote, error) {
-	metadata, err := publicRemoteAdvertisement(ctx, remote)
+	var metadata *gitutil.Remote
+	err := gitutil.RetryConnection(ctx, remote.RedactedRemote(), func(ctx context.Context) error {
+		var err error
+		metadata, err = publicRemoteAdvertisement(ctx, remote)
+		return err
+	})
 	if err != nil {
 		// Some Git hosts return a 200 HTML login page for unauthenticated refs: go-git reports ErrInvalidPktLen
 		// treat as auth-required/private

@@ -535,7 +535,12 @@ func (repo *RemoteGitRepository) runLsRemote(ctx context.Context) (*gitutil.Remo
 		Ident:    remoteGitLockPrefix + repo.URL.RedactedRemote(),
 		WorkType: wcprof.WorkTypeExternal,
 	})
-	remote, err := git.LsRemote(lsCtx, repo.URL.Remote())
+	var remote *gitutil.Remote
+	err = gitutil.RetryConnection(lsCtx, repo.URL.RedactedRemote(), func(ctx context.Context) error {
+		var err error
+		remote, err = git.LsRemote(ctx, repo.URL.Remote())
+		return err
+	})
 	lsOp.End(ProfStepOutcome(err))
 	if err != nil {
 		return nil, err
@@ -1069,7 +1074,10 @@ func (repo *RemoteGitRepository) fetchObjects(ctx context.Context, git *gitutil.
 		args = append(args, "origin")
 		args = append(args, refSpecs...)
 
-		if _, err := git.Run(ctx, args...); err != nil {
+		if err := gitutil.RetryConnection(ctx, repo.URL.RedactedRemote(), func(ctx context.Context) error {
+			_, err := git.Run(ctx, args...)
+			return err
+		}); err != nil {
 			if errors.Is(err, gitutil.ErrShallowNotSupported) {
 				// fallback to full fetch
 				args = slices.DeleteFunc(args, func(s string) bool {
