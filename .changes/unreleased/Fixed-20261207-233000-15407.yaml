@@ -1,0 +1,7 @@
+kind: Fixed
+body: |
+  An invalid row in `dagger.lock` is now an error that names the line, instead of a warning that discards every pin in the file.
+time: 2026-12-07T23:30:00Z
+custom:
+  Author: pcbeingused33
+  PR: "15407"
