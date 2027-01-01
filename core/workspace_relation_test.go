@@ -27,6 +27,7 @@ func newWorkspaceRelationFixture(t *testing.T) *workspaceRelationFixture {
 	srv := newCoreDagqlServerForTest(t, &Query{})
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Directory]{}))
 	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{}))
 	return &workspaceRelationFixture{t: t, ctx: ctx, cache: cache, srv: srv}
 }
 

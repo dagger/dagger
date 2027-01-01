@@ -461,6 +461,17 @@ defmodule Dagger.Workspace do
   end
 
   @doc """
+  Absolute path of the project in this workspace's filesystem: / unless set by withRoot.
+  """
+  @spec root(t()) :: {:ok, String.t()} | {:error, term()}
+  def root(%__MODULE__{} = workspace) do
+    query_builder =
+      workspace.query_builder |> QB.select("root")
+
+    Client.execute(workspace.client, query_builder)
+  end
+
+  @doc """
   An installed SDK, by name.
   """
   @spec sdk(t(), String.t()) :: Dagger.WorkspaceSDK.t()
@@ -998,6 +1009,32 @@ defmodule Dagger.Workspace do
       |> QB.select("withReset")
       |> QB.put_arg("commit", commit)
       |> QB.maybe_put_arg("hard", optional_args[:hard])
+
+    %Dagger.Workspace{
+      query_builder: query_builder,
+      client: workspace.client
+    }
+  end
+
+  @doc """
+  Return this workspace with its project placed at the given path of a larger filesystem, so that other absolute paths name files outside the project.
+
+  With the project at /workspace, /workspace/go.mod is the project's file and /tmp/notes.md is not. Files outside the project are kept in the engine with the workspace: they are never read from or written to a host, and never in the workspace's changes, Git state, commits or exports. There is an empty /tmp to start with.
+
+  Absolute paths, given or returned, then start at the filesystem's root instead of the project's, and mounts can be placed outside the project. Relative paths still resolve from the workspace cwd, in the project. The working directory and local modules have to be in the project.
+
+  The path / is the whole filesystem: the project at its place, beside /tmp and everything else outside it. Patterns match from there, so directory("/", include: ["go.mod"]) does not select /workspace/go.mod. To read only the project, use directory("/workspace").
+
+  search covers the project unless given an absolute path outside it, and glob does unless its pattern is absolute. findUp stays in the project when it starts there, and outside it otherwise.
+
+  Changesets and patches given to the workspace are relative to the project: compare directory("/workspace"), not directory("/"). The ones from changes are relative to the workspace cwd, as without a root. To change what is outside, write there. A directory written over mounts, such as /mnt as a container left it, changes the mounted content too.
+
+  The root holds for the returned value and the workspaces made from it. A workspace passed to a function, or returned from one, has its project at / again. Its files outside the project come along, for withRoot to reach.
+  """
+  @spec with_root(t(), String.t()) :: Dagger.Workspace.t()
+  def with_root(%__MODULE__{} = workspace, path) do
+    query_builder =
+      workspace.query_builder |> QB.select("withRoot") |> QB.put_arg("path", path)
 
     %Dagger.Workspace{
       query_builder: query_builder,

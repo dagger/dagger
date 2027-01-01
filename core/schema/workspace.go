@@ -118,7 +118,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			)
 	}
 
-	identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.Workspace]{
+	s.rootedWorkspaceFields(identifyModuleSourceResults(identifyWorkspaceResults(dagql.Fields[*core.Workspace]{
 		dagql.NodeFunc("resolve", s.resolve).FollowsFromInputs().
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Resolve an address in this workspace.",
@@ -350,6 +350,24 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("path").Doc("Workspace-relative path to use as the working directory."),
 			),
+		dagql.NodeFunc("withRoot", s.withRoot).
+			View(workspaceRootView).
+			Doc("Return this workspace with its project placed at the given path of a larger filesystem, so that other absolute paths name files outside the project.",
+				"With the project at /workspace, /workspace/go.mod is the project's file and /tmp/notes.md is not. Files outside the project are kept in the engine with the workspace: they are never read from or written to a host, and never in the workspace's changes, Git state, commits or exports. There is an empty /tmp to start with.",
+				"Absolute paths, given or returned, then start at the filesystem's root instead of the project's, and mounts can be placed outside the project. Relative paths still resolve from the workspace cwd, in the project. The working directory and local modules have to be in the project.",
+				"The path / is the whole filesystem: the project at its place, beside /tmp and everything else outside it. Patterns match from there, so directory(\"/\", include: [\"go.mod\"]) does not select /workspace/go.mod. To read only the project, use directory(\"/workspace\").",
+				"search covers the project unless given an absolute path outside it, and glob does unless its pattern is absolute. findUp stays in the project when it starts there, and outside it otherwise.",
+				"Changesets and patches given to the workspace are relative to the project: compare directory(\"/workspace\"), not directory(\"/\"). The ones from changes are relative to the workspace cwd, as without a root. To change what is outside, write there. A directory written over mounts, such as /mnt as a container left it, changes the mounted content too.",
+				"The root holds for the returned value and the workspaces made from it. A workspace passed to a function, or returned from one, has its project at / again. Its files outside the project come along, for withRoot to reach.").
+			Args(
+				dagql.Arg("path").Doc("Absolute path to place the project at, such as /workspace. The default is /, where no path is outside the project."),
+			),
+		dagql.Func("root", s.root).
+			View(workspaceRootView).
+			Doc("Absolute path of the project in this workspace's filesystem: / unless set by withRoot."),
+		dagql.NodeFunc("__withOutside", s.withOutside).
+			View(workspaceRootView).
+			Doc("(Internal-only) Return this workspace with the given workspace of files outside its project."),
 		dagql.NodeFunc("withMountedDirectory", s.withMountedDirectory).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Return this workspace with a directory mounted at the given path, without mutating the source.",
@@ -642,7 +660,7 @@ func (s *workspaceSchema) Install(srv *dagql.Server) {
 			WithInput(dagql.PerClientInput).
 			Doc("(Internal-only) Validate workspace module loading and configured settings."),
 		migrateField,
-	})).Install(srv)
+	}))).Install(srv)
 
 	srv.InstallObject(dagql.NewClass[*core.WorkspaceGit](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.WorkspaceCommitPick](srv).View(AfterVersion("v1.0.0-0")))

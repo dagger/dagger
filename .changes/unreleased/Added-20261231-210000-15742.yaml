@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  Added `Workspace.withRoot` and `Workspace.root`, so that agent tools can keep files and mounts outside the project
+  After `ws.withRoot("/workspace")`, `/workspace/go.mod` is the project's file, and `/tmp/notes.md` or a mount at `/mnt/lib` is kept beside it in the engine. Files outside the project are never in the workspace's changes, Git state, commits or exports, and its modules never find them. They stay with an agent's conversation when it switches repository or is restored. Modules still get a workspace with its project at `/` unless they call `withRoot`.
+time: 2026-12-31T21:00:00Z
+custom:
+    Author: vito
+    PR: "15742"

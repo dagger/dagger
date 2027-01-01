@@ -563,7 +563,7 @@ func (s *llmSchema) withWorkspace(ctx context.Context, llm *core.LLM, args struc
 	if err != nil {
 		return nil, err
 	}
-	return llm.WithWorkspace(ws), nil
+	return llm.WithConversationWorkspace(ctx, srv, ws)
 }
 
 func (s *llmSchema) workspace(ctx context.Context, llm *core.LLM, args struct{}) (res dagql.ObjectResult[*core.Workspace], _ error) {

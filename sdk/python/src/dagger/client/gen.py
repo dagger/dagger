@@ -21593,6 +21593,28 @@ class Workspace(Type):
         _ctx = self._select("resolve", _args)
         return Address(_ctx)
 
+    async def root(self) -> str:
+        """Absolute path of the project in this workspace's filesystem: / unless
+        set by withRoot.
+
+        Returns
+        -------
+        str
+            The `String` scalar type represents textual data, represented as
+            UTF-8 character sequences. The String type is most often used by
+            GraphQL to represent free-form human-readable text.
+
+        Raises
+        ------
+        ExecuteTimeoutError
+            If the time to execute the query exceeds the configured timeout.
+        QueryError
+            If the API returns an error.
+        """
+        _args: list[Arg] = []
+        _ctx = self._select("root", _args)
+        return await _ctx.execute(str)
+
     def sdk(self, name: str) -> "WorkspaceSDK":
         """An installed SDK, by name.
 
@@ -22326,6 +22348,55 @@ class Workspace(Type):
             Arg("hard", hard, False),
         ]
         _ctx = self._select("withReset", _args)
+        return Workspace(_ctx)
+
+    def with_root(self, path: str) -> Self:
+        """Return this workspace with its project placed at the given path of a
+        larger filesystem, so that other absolute paths name files outside the
+        project.
+
+        With the project at /workspace, /workspace/go.mod is the project's
+        file and /tmp/notes.md is not. Files outside the project are kept in
+        the engine with the workspace: they are never read from or written to
+        a host, and never in the workspace's changes, Git state, commits or
+        exports. There is an empty /tmp to start with.
+
+        Absolute paths, given or returned, then start at the filesystem's root
+        instead of the project's, and mounts can be placed outside the
+        project. Relative paths still resolve from the workspace cwd, in the
+        project. The working directory and local modules have to be in the
+        project.
+
+        The path / is the whole filesystem: the project at its place, beside
+        /tmp and everything else outside it. Patterns match from there, so
+        directory("/", include: ["go.mod"]) does not select /workspace/go.mod.
+        To read only the project, use directory("/workspace").
+
+        search covers the project unless given an absolute path outside it,
+        and glob does unless its pattern is absolute. findUp stays in the
+        project when it starts there, and outside it otherwise.
+
+        Changesets and patches given to the workspace are relative to the
+        project: compare directory("/workspace"), not directory("/"). The ones
+        from changes are relative to the workspace cwd, as without a root. To
+        change what is outside, write there. A directory written over mounts,
+        such as /mnt as a container left it, changes the mounted content too.
+
+        The root holds for the returned value and the workspaces made from it.
+        A workspace passed to a function, or returned from one, has its
+        project at / again. Its files outside the project come along, for
+        withRoot to reach.
+
+        Parameters
+        ----------
+        path:
+            Absolute path to place the project at, such as /workspace. The
+            default is /, where no path is outside the project.
+        """
+        _args = [
+            Arg("path", path),
+        ]
+        _ctx = self._select("withRoot", _args)
         return Workspace(_ctx)
 
     def with_sdk(

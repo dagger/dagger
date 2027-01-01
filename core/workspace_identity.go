@@ -106,6 +106,16 @@ func (ws *Workspace) ContentIdentity(ctx context.Context, digests dagql.InputDig
 	if err := addResult("mounts", ws.mounts, ws.mounts.Self() != nil); err != nil {
 		return "", false, err
 	}
+	// Named only when set, so a workspace that never used them keeps the
+	// identity it had.
+	if ws.outside.Self() != nil {
+		if err := addResult("outside", ws.outside, true); err != nil {
+			return "", false, err
+		}
+	}
+	if ws.projectRoot != "" {
+		parts = append(parts, "projectRoot", ws.projectRoot)
+	}
 	address := ws.Address
 	if strings.HasPrefix(address, DirectoryWorkspaceAddressScheme) {
 		address = ""

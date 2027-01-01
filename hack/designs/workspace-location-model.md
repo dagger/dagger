@@ -312,6 +312,35 @@ directory("/")          -> repo
 file("package.json")    -> repo/apps/web/package.json
 ```
 
+`withRoot` places the workspace root at another path, such as `/workspace`. Other
+absolute paths then name files and mounts kept in the engine beside the project,
+such as `/tmp/notes.md` or `/mnt/lib`:
+
+```text
+withRoot("/workspace").directory(".")             -> repo/apps/web
+withRoot("/workspace").directory("/workspace")    -> repo
+withRoot("/workspace").moduleSource("/workspace/lib") -> repo/lib
+withRoot("/workspace").file("/tmp/notes.md")      -> outside the project
+withRoot("/workspace").directory("/")             -> all of it: workspace/, tmp/, mnt/
+```
+
+`/` is then the whole filesystem, as in a container, and patterns match from
+there: `directory("/", include: ["go.mod"])` does not select the project's
+`/workspace/go.mod`. `directory("/workspace")` is only the project.
+
+Files outside the project are never read from or written to the host, and are
+not in changes, Git state, commits or exports. `search` and `glob` cover them only
+when given an absolute path there. Module discovery never does.
+
+Changesets and patches given to the workspace are relative to the project, so
+compare `directory("/workspace")`. What is outside changes by writing there: a
+directory written over mounts, such as `/mnt` as a container left it, changes the
+mounted content too, and fails if it leaves out a mount.
+
+The root is opt-in and holds within one function. Every function receives a
+workspace with its project at `/`, whatever its caller did, so code written for
+`/` keeps working. The files come along for `withRoot` to reach.
+
 ## CLI Behavior
 
 ### `-W/--workspace`
