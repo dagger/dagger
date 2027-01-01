@@ -4462,8 +4462,15 @@ type FunctionArg implements Node {
 
 """The behavior configured for function result caching."""
 enum FunctionCachePolicy {
+  """
+  Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.
+  """
+  LOCK
+
   DEFAULT
+
   PER_SESSION
+
   NEVER
 }
 

@@ -746,6 +746,7 @@ Place each directive on its own comment line above the declaration it describes.
 | `// +generate` | Method | Expose a [generator](#generators) |
 | `// +up` | Service method | Explicitly mark a [service](#up-services) |
 | `// +cache="session"` | Method | Limit reuse to the current session |
+| `// +cache="lock"` | Method | [Pin the result](../config-files/dagger-lock.mdx#module-functions) in `dagger.lock` |
 | `// +collection` | Struct | Declare a [collection](#collections) |
 | `// +keys` | Field | Store the keys |
 | `// +get` | Method | Select one item |

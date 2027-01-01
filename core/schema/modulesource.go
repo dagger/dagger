@@ -112,6 +112,7 @@ func (s *moduleSourceSchema) Install(dag *dagql.Server) {
 				dagql.Arg("originRoot"),
 				dagql.Arg("originHostPath").View(AfterVersion("v1.0.0-beta.26")),
 				dagql.Arg("originGit").View(AfterVersion("v1.0.0-beta.26")),
+				dagql.Arg("originAddress").View(AfterVersion("v1.0.2")),
 			),
 	}).Install(dag)
 
@@ -913,12 +914,17 @@ func (s *moduleSourceSchema) gitModuleSource(
 			RepoRootPath:     parsed.RepoRoot.Root,
 			Version:          cmp.Or(gitRef.Self().Ref.ShortName(), gitRef.Self().Ref.SHA),
 			VersionQuery:     versionQuery,
+			RequestedVersion: parsed.ModVersion,
 			Selector:         parsed.Selector,
 			Commit:           gitRef.Self().Ref.SHA,
 			Ref:              gitRef.Self().Ref.Name,
 			CloneRef:         parsed.SourceCloneRef,
 			ResolvedCloneRef: gitRef.Self().Repo.Self().URL.Value.String(),
 		},
+	}
+
+	if refPin != "" {
+		gitSrc.Git.RequestedVersion = gitSrc.Git.Commit
 	}
 
 	// TODO:(sipsma) support sparse loading of git repos similar to how local dirs are loaded.
@@ -1036,6 +1042,10 @@ type directoryAsModuleSourceArgs struct {
 	// OriginGit is set when a git module loads this directory from its own
 	// tree; see core.DirModuleSource.OriginGit.
 	OriginGit dagql.Optional[dagql.ID[*core.GitRepository]] `internal:"true"`
+
+	// OriginAddress is set when a git module loads this directory from its own
+	// tree; see core.DirModuleSource.OriginAddress.
+	OriginAddress string `internal:"true" default:""`
 }
 
 func (s *moduleSourceSchema) directoryAsModule(
@@ -1088,6 +1098,7 @@ func (s *moduleSourceSchema) directoryAsModuleSource(
 		dirSrc.DirSrc.OriginRoot = &root
 	}
 	dirSrc.DirSrc.OriginHostPath = args.OriginHostPath
+	dirSrc.DirSrc.OriginAddress = args.OriginAddress
 	if args.OriginGit.Valid {
 		srv, err := core.CurrentDagqlServer(ctx)
 		if err != nil {
@@ -1189,6 +1200,7 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 			ResolvedCloneRef: cloneRef,
 			HTMLRepoURL:      repoURL.HTMLURL(),
 			Version:          cmp.Or(ref.Ref.ShortName(), ref.Ref.SHA),
+			RequestedVersion: ref.Ref.SHA,
 			Commit:           ref.Ref.SHA,
 			Ref:              ref.Ref.Name,
 		}
@@ -2486,7 +2498,7 @@ func (s *moduleSourceSchema) moduleSourceUpdateItems(
 	// Updating a module dependency is an explicit request to resolve it live.
 	// Do not let the consuming workspace's lock reuse the old resolution or
 	// record this module-authoring operation back into that workspace's lock.
-	updateCtx := withoutWorkspaceLookupLock(ctx)
+	updateCtx := core.WithoutWorkspaceLookupLock(ctx)
 
 	type updateReq struct {
 		symbolic string

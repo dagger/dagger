@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/dagger/dagger/core/gitref"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	serverresolver "github.com/dagger/dagger/engine/server/resolver"
@@ -28,7 +29,8 @@ func UpdateWorkspaceLock(ctx context.Context, query *Query, lock *workspace.Lock
 
 // UpdateWorkspaceLockEntries refreshes entries selected by any of selectors.
 // An empty selector list refreshes every supported entry. It returns the
-// existing entries selected for refresh, in lockfile order.
+// existing entries selected for refresh, in lockfile order. Those of modules'
+// locked functions are left for UpdateLockedFunctionEntries.
 func UpdateWorkspaceLockEntries(ctx context.Context, query *Query, lock *workspace.Lock, selectors []string) ([]workspace.LookupEntry, error) {
 	entries, err := SelectWorkspaceLockEntries(lock, selectors)
 	if err != nil {
@@ -87,7 +89,7 @@ func UpdateWorkspaceLockEntries(ctx context.Context, query *Query, lock *workspa
 	}
 
 	for _, entry := range entries {
-		if isLatestLockEntry(entry) || containsLockEntry(refreshedEntries, entry) {
+		if isLatestLockEntry(entry) || isLockedFunctionEntry(entry) || containsLockEntry(refreshedEntries, entry) {
 			continue
 		}
 		result, err := updateWorkspaceLockEntry(ctx, query, entry)
@@ -161,6 +163,9 @@ func SelectWorkspaceLockEntries(lock *workspace.Lock, selectors []string) ([]wor
 // WorkspaceLockEntrySelector is the stable, copyable selector printed by
 // `dagger lock update --dry-run`.
 func WorkspaceLockEntrySelector(entry workspace.LookupEntry) string {
+	if isLockedFunctionEntry(entry) {
+		return entry.Namespace + "#" + entry.Operation
+	}
 	required, _, err := workspace.ParseLookupInputs(entry.Inputs)
 	if err != nil || len(required) == 0 {
 		return ""
@@ -212,6 +217,18 @@ func lockEntryMatchesSelector(entry workspace.LookupEntry, selector string) (boo
 }
 
 func workspaceLockEntrySelectorCandidates(entry workspace.LookupEntry) []string {
+	if isLockedFunctionEntry(entry) {
+		var candidates []string
+		unversioned, name, version := splitModuleAddress(entry.Namespace)
+		modules := []string{entry.Namespace, unversioned, name}
+		if version != "" {
+			modules = append(modules, name+"@"+version)
+		}
+		for _, module := range modules {
+			candidates = append(candidates, module+"#"+entry.Operation, module)
+		}
+		return candidates
+	}
 	required, _, err := workspace.ParseLookupInputs(entry.Inputs)
 	if err != nil || len(required) == 0 {
 		return nil
@@ -297,9 +314,38 @@ func matchLockSelector(pattern, candidate string) (bool, error) {
 	)
 }
 
+// splitModuleAddress is a module's address without its version, the name that is the last part of
+// that, and the version, if the address has one. An address is one that Module.lockNamespace
+// returned.
+func splitModuleAddress(address string) (unversioned, name, version string) {
+	unversioned = address
+	if remote, selector, ok := strings.Cut(address, "#"); ok {
+		// protocol://repository#ref[:directory]
+		ref, dir, _ := strings.Cut(selector, ":")
+		unversioned, version = gitref.RefString(remote, dir, ""), ref
+	} else if !strings.HasPrefix(address, ".") {
+		// The first "@" of the path is before the version. An earlier one is after a user.
+		_, rest, ok := strings.Cut(address, "://")
+		if !ok {
+			rest = address
+		}
+		_, modulePath, _ := strings.Cut(rest, "/")
+		if _, version, ok = strings.Cut(modulePath, "@"); ok {
+			unversioned = strings.TrimSuffix(address, "@"+version)
+		}
+	}
+	return unversioned, strings.TrimSuffix(path.Base(unversioned), ".git"), version
+}
+
+// isLockedFunctionEntry is whether the entry is of a call of a locked function, whose
+// namespace is the address of its module.
+func isLockedFunctionEntry(entry workspace.LookupEntry) bool {
+	return entry.Namespace != workspace.CoreLockNamespace
+}
+
 func isSupportedLockEntry(entry workspace.LookupEntry) bool {
-	if entry.Namespace != workspace.CoreLockNamespace {
-		return false
+	if isLockedFunctionEntry(entry) {
+		return true
 	}
 	switch entry.Operation {
 	case workspace.LockOperationOCILatest,
@@ -313,10 +359,12 @@ func isSupportedLockEntry(entry workspace.LookupEntry) bool {
 	}
 }
 
-var errUnsupportedLockEntry = errors.New("unsupported lock entry")
+// ErrUnsupportedLockEntry is of an entry that an update leaves as it is, because nothing says
+// how to make its lookup again.
+var ErrUnsupportedLockEntry = errors.New("unsupported lock entry")
 
 func ignoreUnsupportedLockEntry(ctx context.Context, entry workspace.LookupEntry, err error) bool {
-	if !errors.Is(err, errUnsupportedLockEntry) {
+	if !errors.Is(err, ErrUnsupportedLockEntry) {
 		return false
 	}
 	slog.GlobalLogger(ctx, InstrumentationLibrary).Warn(
@@ -421,7 +469,7 @@ func updateWorkspaceLockEntry(ctx context.Context, query *Query, entry workspace
 	if entry.Namespace != workspace.CoreLockNamespace {
 		return "", fmt.Errorf(
 			"%w %q %q",
-			errUnsupportedLockEntry,
+			ErrUnsupportedLockEntry,
 			entry.Namespace,
 			entry.Operation,
 		)
@@ -441,7 +489,7 @@ func updateWorkspaceLockEntry(ctx context.Context, query *Query, entry workspace
 	default:
 		return "", fmt.Errorf(
 			"%w %q %q",
-			errUnsupportedLockEntry,
+			ErrUnsupportedLockEntry,
 			entry.Namespace,
 			entry.Operation,
 		)
@@ -802,7 +850,7 @@ func unsupportedLockOptionError(operation, name string) error {
 	return fmt.Errorf(
 		"%w: cannot update %s: unsupported option %q; "+
 			"upgrade Dagger or remove the option",
-		errUnsupportedLockEntry,
+		ErrUnsupportedLockEntry,
 		operation,
 		name,
 	)

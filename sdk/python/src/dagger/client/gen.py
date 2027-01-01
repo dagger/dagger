@@ -255,6 +255,9 @@ class FunctionCachePolicy(Enum):
 
     DEFAULT = "DEFAULT"
 
+    LOCK = "LOCK"
+    """Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there."""
+
     NEVER = "NEVER"
 
     PER_SESSION = "PER_SESSION"

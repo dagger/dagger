@@ -390,7 +390,7 @@ func (s *workspaceSchema) workspaceOverlayLookupContext(
 
 // withWorkspaceOwnLock makes lookups under the returned context pin through
 // the workspace's own lock — its tree plus pending overlay — rather than the
-// session's on-disk lock (see loadWorkspaceLookupLock), as the overlay
+// session's on-disk lock (see core.LoadWorkspaceLookupLock), as the overlay
 // builders do. The cache scope is named after the lock's contents, so an
 // unchanged lock stays a cache hit while a repinned one re-resolves.
 func (s *workspaceSchema) withWorkspaceOwnLock(ctx context.Context, ws *core.Workspace) (context.Context, error) {
@@ -402,7 +402,7 @@ func (s *workspaceSchema) withWorkspaceOwnLock(ctx context.Context, ws *core.Wor
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace lock: %w", err)
 	}
-	ctx = withWorkspaceLookupLockOverride(ctx, lock)
+	ctx = core.WithWorkspaceLookupLockOverride(ctx, lock)
 	scope := []string{"workspaceLock", string(data)}
 	// The scope replaces the one set for the workspace's .env, so it holds both.
 	if env := core.WorkspaceDotEnvFromContext(ctx); env != nil {

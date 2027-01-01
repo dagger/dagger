@@ -6,7 +6,7 @@ description: "How Dagger pins workspace lookups and how to inspect and refresh t
 
 # dagger.lock
 
-Resolved image, Git, and vanity URL lookups are pinned in `dagger.lock` alongside the workspace’s [`dagger.toml`](./dagger-toml.mdx). A workspace with multiple `dagger.toml` files can therefore contain multiple lockfiles.
+Resolved image, Git, and vanity URL lookups are pinned in `dagger.lock` alongside the workspace’s [`dagger.toml`](./dagger-toml.mdx), as are the results of [module functions](#module-functions) that ask for it. A workspace with multiple `dagger.toml` files can therefore contain multiple lockfiles.
 
 A remote Git workspace, such as `dagger check -W github.com/org/repo@main` or a Dagger Cloud check, uses the `dagger.lock` committed with it. Its pins apply as they do locally, but Dagger never changes the committed file: a lookup that has no entry resolves live and is not recorded.
 
@@ -34,3 +34,57 @@ dagger lock list dagger
 dagger lock update --list dagger
 dagger lock update dagger
 ```
+
+## Module functions {#module-functions}
+
+A module can pin what one of its functions returned, such as the package versions that a list of package names resolves to. Dagger runs the function once for each set of arguments and records the string it returns. Later runs return the recorded string without running the function.
+
+An entry's identity is the address that the module was loaded by, followed by `#` and the function's name. An update runs the function again with the arguments recorded in each matching entry:
+
+```shell
+dagger lock update 'github.com/acme/packages#plan'
+dagger lock update 'packages#plan'
+```
+
+A selector without a version, such as these, matches the module at every version. Add the version to match one, as in `packages@v1.2.0#plan`.
+
+An entry stays in the lockfile after the call that wrote it is gone, and an update without selectors refreshes it too. Delete its line to remove it. An update skips an entry with a warning when no call can use it any more, because the workspace no longer has the module or because the function's name or arguments have changed. If a module fails to load or a function fails, the update fails and the lockfile stays as it was.
+
+### Pin a function's result
+
+Set the `lock` cache policy where the function is declared. The module needs an `engineVersion` of v1.0.2 or later.
+
+| SDK | Declaration |
+| --- | --- |
+| [Dang](../sdks/dang.mdx#caching-directives) | `@cache(policy: FunctionCachePolicy.LOCK)` |
+| [Go](../sdks/go.mdx) | `// +cache="lock"` |
+| [TypeScript](../sdks/typescript.mdx#cache-directive) | `@func({ cache: "lock" })` |
+
+The lockfile entry has to hold everything that decides the result, so the function must:
+
+- Belong to the module's main object
+- Take only strings, numbers, booleans, enum values, custom scalars, or lists of them
+- Use a literal, such as `"3.22"` or `["curl"]`, for each argument that has a default value
+- Return a string, for example a JSON document, that isn't empty
+
+Pass everything the function needs as an argument. It is called on an object whose fields have no values. The images, Git refs, and other lookups that the function's own code makes resolve live and aren't recorded.
+
+A result is not recorded when an argument or the result contains a URL with credentials, or when the workspace's lockfile can't be written. The function then runs once per session.
+
+### Call the function from its own module
+
+A module's own code must call the function through the Dagger API for the lockfile to apply. In Dang, assign `self` to a variable and call the function on that variable:
+
+```dang
+install: Container! {
+  let me = self
+  let pinned = me.plan(packages: packages)
+  ...
+}
+```
+
+These calls run the function without the lockfile:
+
+- In Dang, `self.plan(...)` and `plan(...)`
+- In Dang, a call on an object that the module's code created or changed, for example in `new` or after setting a field
+- In Go and TypeScript, a direct call of the method. Query the function with a GraphQL client instead

@@ -385,6 +385,20 @@ func TestResolveDaggerGetRedirectWritesWorkspaceLock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://github.com/dagger/dagger@other", resolved)
 	require.EqualValues(t, 1, requests.Load(), "HTTPS lookup should reuse the schemeless lookup's lock entry")
+
+	// A lookup made live asks the URL, whatever the lock pins, and pins nothing.
+	require.NoError(t, lock.SetLookup(workspace.CoreLockNamespace, workspace.LockOperationVanityURL, []any{ref}, "https://github.com/dagger/pinned"))
+	before, err := lock.Marshal()
+	require.NoError(t, err)
+	resolved, err = ResolveDaggerGetRedirect(ctx, ref)
+	require.NoError(t, err)
+	require.Equal(t, "https://github.com/dagger/pinned", resolved)
+	resolved, err = ResolveDaggerGetRedirect(dagql.WithLiveLookups(ctx, "run"), ref)
+	require.NoError(t, err)
+	require.Equal(t, "https://github.com/dagger/dagger", resolved)
+	after, err := lock.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, string(before), string(after))
 }
 
 func TestSourceURLWithVersionOverridesDestinationVersion(t *testing.T) {

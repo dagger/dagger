@@ -115,6 +115,11 @@ func markLockRead(ctx context.Context, reads commitReads) {
 		return
 	}
 	st.marks.add(reads)
+	if st.marks == nil && st.collector != nil {
+		// A function's own work reads the lock, and not a call that the function makes, whose
+		// marks tell the collector of it.
+		st.collector.noteLockReads(ctx, st.collector.field, reads)
+	}
 	st.world.observe(ctx, readLock, false, "")
 }
 

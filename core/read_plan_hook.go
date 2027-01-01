@@ -310,10 +310,18 @@ func clientWorkspaceHasContentIdentity(ctx context.Context) bool {
 	return ws.HasContentIdentity()
 }
 
+// errLiveLookups is why no plan can tell the lock that the lookups of a function are pinned
+// by where none is (dagql.WithLiveLookups). So the function has no record of a call made
+// there, and no record of another call answers one.
+var errLiveLookups = errors.New("the lookups are made live, and not as the workspace lock says")
+
 // clientWorkspaceLockIdentity identifies the lock that applies to the lookups of
 // the client of ctx (Workspace.LockIdentity, hostWorkspaceLockIdentity). It reads
 // without taking the read for the function that asks.
 func clientWorkspaceLockIdentity(ctx context.Context) (string, error) {
+	if dagql.LiveLookups(ctx) {
+		return "", errLiveLookups
+	}
 	ctx = dagql.WithoutReadState(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -347,7 +355,7 @@ func hostWorkspaceLockIdentity(ctx context.Context, query *Query) (string, error
 // client's workspace or nil if that has none, can pin: value is what it found, in the
 // lock or by itself, or "" if it found nothing that the lock pins or would.
 func NoteWorkspaceLookup(ctx context.Context, lock *workspace.Lock, operation string, inputs []any, value string) {
-	name, err := workspace.LookupName(operation, inputs)
+	name, err := workspace.LookupName(workspace.CoreLockNamespace, operation, inputs)
 	if err != nil {
 		// Nothing tells the lookup from the others.
 		dagql.MarkWorkspaceLockRead(ctx)
@@ -360,6 +368,9 @@ func NoteWorkspaceLookup(ctx context.Context, lock *workspace.Lock, operation st
 // the lookup that NoteWorkspaceLookup noted by that name, and whether it does. It reads
 // without taking the read for the function that asks.
 func clientWorkspaceLockPin(ctx context.Context, name string) (string, bool, error) {
+	if dagql.LiveLookups(ctx) {
+		return "", false, errLiveLookups
+	}
 	ctx = dagql.WithoutReadState(ctx)
 	query, err := CurrentQuery(ctx)
 	if err != nil {

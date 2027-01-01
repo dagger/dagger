@@ -10,7 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/iancoleman/strcase"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagger/dagger/core"
 )
 
 // goBindingsTestGenerated has the forms the generator writes, for the source
@@ -371,6 +374,20 @@ func TestGoRegistrationExpr(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := goRegistrationExpr(tc.src)
 			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// The generated code can set any of the policies that a function can have.
+func TestGoRegistrationReaderKnowsEveryCachePolicy(t *testing.T) {
+	for _, policy := range core.FunctionCachePolicyEnum.PossibleValues("v1.0.2") {
+		name := "FunctionCachePolicy" + strcase.ToCamel(strings.ToLower(policy.Name))
+		t.Run(name, func(t *testing.T) {
+			expr, err := parser.ParseExprFrom(token.NewFileSet(), "x.go", "dagger."+name, 0)
+			require.NoError(t, err)
+			value, err := goRegistrationReader{}.input(t.Context(), expr)
+			require.NoError(t, err)
+			require.Equal(t, core.FunctionCachePolicy(policy.Name), value)
 		})
 	}
 }

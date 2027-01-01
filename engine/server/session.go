@@ -3306,6 +3306,11 @@ func (srv *Server) clientRequestContext(ctx context.Context, client *clientRunti
 	}
 	// A module client's calls are made under the function call it answers.
 	ctx = client.fnCall.ContextForRequests(ctx)
+	if client.clientMetadata.SDKEntrypoint {
+		// What the entrypoint looks up is of how the module runs, and not of what its
+		// function does.
+		ctx = dagql.WithoutLiveLookups(ctx)
+	}
 
 	// A module client's typedef constructors name the module's declarations
 	// by the module's rules, even when the client declared a core view of
@@ -3976,6 +3981,33 @@ func (srv *Server) SetCurrentWorkspaceLookup(
 	inputs []any,
 	value string,
 ) error {
+	return srv.stageCurrentWorkspaceLookup(ctx, func(state *workspaceLockState) error {
+		return state.stage(namespace, operation, inputs, value)
+	})
+}
+
+// GetOrSetCurrentWorkspaceLookup is the value that the lock of the client's workspace has for
+// a lookup, or value, staged there, if it has none. Of two calls of the session that found
+// none and resolved the lookup at the same time, both get the value of the first.
+func (srv *Server) GetOrSetCurrentWorkspaceLookup(
+	ctx context.Context,
+	namespace, operation string,
+	inputs []any,
+	value string,
+) (string, error) {
+	err := srv.stageCurrentWorkspaceLookup(ctx, func(state *workspaceLockState) error {
+		if had, ok := state.lock.GetLookup(namespace, operation, inputs); ok {
+			value = had
+			return nil
+		}
+		return state.stage(namespace, operation, inputs, value)
+	})
+	return value, err
+}
+
+// stageCurrentWorkspaceLookup runs stage on the state of the lock of the client's workspace,
+// and nothing else on it meanwhile.
+func (srv *Server) stageCurrentWorkspaceLookup(ctx context.Context, stage func(*workspaceLockState) error) error {
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return err
@@ -3997,6 +4029,11 @@ func (srv *Server) SetCurrentWorkspaceLookup(
 	if err != nil {
 		return err
 	}
+	return stage(state)
+}
+
+// stage sets the value of a lookup in the lock, and in what of it the session writes back.
+func (state *workspaceLockState) stage(namespace, operation string, inputs []any, value string) error {
 	if err := state.lock.SetLookup(namespace, operation, inputs, value); err != nil {
 		return err
 	}

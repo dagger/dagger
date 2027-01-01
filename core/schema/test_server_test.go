@@ -284,3 +284,7 @@ func (s *currentTypeDefsTestServer) CurrentWorkspaceLockDigest(context.Context) 
 func (s *currentTypeDefsTestServer) SetCurrentWorkspaceLookup(context.Context, string, string, []any, string) error {
 	return nil
 }
+
+func (s *currentTypeDefsTestServer) GetOrSetCurrentWorkspaceLookup(_ context.Context, _, _ string, _ []any, value string) (string, error) {
+	return value, nil
+}

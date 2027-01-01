@@ -223,7 +223,7 @@ func (c *entrypointFuncCtx) renderTypeDef(t *TypedefType) string {
 	}
 }
 
-func (c *entrypointFuncCtx) renderArgCall(arg *TypedefArgument) string {
+func (c *entrypointFuncCtx) renderArgCall(arg *TypedefArgument, locked bool) string {
 	opts := map[string]string{}
 	if arg.Description != "" {
 		opts["description"] = jsString(arg.Description)
@@ -251,7 +251,7 @@ func (c *entrypointFuncCtx) renderArgCall(arg *TypedefArgument) string {
 	// An explicit `null` default must still be registered as the arg's default
 	// (unlike the coercion path's hasDefault, which excludes null on purpose).
 	if len(arg.DefaultValue) > 0 {
-		dv, ok := c.resolveDefaultValue(arg)
+		dv, ok := c.resolveDefaultValue(arg, locked)
 		if !ok {
 			if !arg.IsOptional {
 				td += ".withOptional(true)"
@@ -363,18 +363,36 @@ func (c *entrypointFuncCtx) renderInterfaceDef(iface *TypedefInterface) string {
 	return fmt.Sprintf("dag.typeDef().withInterface(%s%s)", jsString(iface.Name), optsLit(opts))
 }
 
-func (c *entrypointFuncCtx) resolveDefaultValue(arg *TypedefArgument) (any, bool) {
-	if !isPrimitive(arg.Type) {
+// resolveDefaultValue is the default of arg as the engine is told of it. The
+// module works out the default of a list when it is called, unless that is of a
+// locked function, whose entry in the workspace's lock has to say what it was.
+func (c *entrypointFuncCtx) resolveDefaultValue(arg *TypedefArgument, locked bool) (any, bool) {
+	if !isPrimitive(arg.Type) && (!locked || arg.Type == nil || arg.Type.Kind != KindList) {
 		return nil, false
 	}
 	var v any
 	if err := json.Unmarshal(arg.DefaultValue, &v); err != nil {
 		return nil, false
 	}
-	if arg.Type.Kind != KindEnum {
+	return c.enumMembers(arg.Type, v)
+}
+
+// enumMembers is v, a value of type t, with the members of the module's enums
+// named as the engine names them, and not by their values.
+func (c *entrypointFuncCtx) enumMembers(t *TypedefType, v any) (any, bool) {
+	if elems, ok := v.([]any); ok && t.Kind == KindList && t.TypeDef != nil {
+		members := make([]any, len(elems))
+		for i, elem := range elems {
+			if members[i], ok = c.enumMembers(t.TypeDef, elem); !ok {
+				return nil, false
+			}
+		}
+		return members, true
+	}
+	if t.Kind != KindEnum {
 		return v, true
 	}
-	e, ok := c.module.Enums[arg.Type.Name]
+	e, ok := c.module.Enums[t.Name]
 	if !ok {
 		return v, true
 	}
@@ -400,13 +418,15 @@ func (c *entrypointFuncCtx) renderFunctionExpr(fn *TypedefFunction) string {
 		parts = append(parts, fmt.Sprintf(".withSourceMap(%s)", sm))
 	}
 	for _, arg := range fn.Arguments {
-		parts = append(parts, c.renderArgCall(arg))
+		parts = append(parts, c.renderArgCall(arg, fn.Cache == "lock"))
 	}
 	switch fn.Cache {
 	case "never":
 		parts = append(parts, ".withCachePolicy(FunctionCachePolicy.Never)")
 	case "session":
 		parts = append(parts, ".withCachePolicy(FunctionCachePolicy.PerSession)")
+	case "lock":
+		parts = append(parts, ".withCachePolicy(FunctionCachePolicy.Lock)")
 	case "", "default":
 		// nothing
 	default:

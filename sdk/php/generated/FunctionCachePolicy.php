@@ -13,6 +13,8 @@ namespace Dagger;
  */
 enum FunctionCachePolicy: string
 {
+    /** Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there. */
+    case LOCK = 'LOCK';
     case DEFAULT = 'DEFAULT';
     case PER_SESSION = 'PER_SESSION';
     case NEVER = 'NEVER';

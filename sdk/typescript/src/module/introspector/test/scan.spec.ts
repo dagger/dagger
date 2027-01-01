@@ -127,6 +127,10 @@ describe("scan by reference TypeScript", function () {
       name: "Should correctly scan decorators",
       directory: "decorators",
     },
+    {
+      name: "Should resolve the exact default values of a locked function",
+      directory: "lockedFunction",
+    },
   ]
 
   for (const test of testCases) {
@@ -185,6 +189,23 @@ ${jsonResult}
         )
       }
     })
+
+    for (const [directory, argument] of [
+      ["lockedDefault", "branch"],
+      ["lockedListDefault", "versions"],
+    ]) {
+      it(`Should throw an error if a locked function has a default that isn't a literal - ${directory}`, async function () {
+        this.timeout(60000)
+
+        const files = await listFiles(`${rootDirectory}/${directory}`)
+
+        await assert.rejects(scan(files, directory), {
+          message: new RegExp(
+            `the default value of argument ${argument} of function plan, which has the cache policy "lock", must be a literal`,
+          ),
+        })
+      })
+    }
 
     it("Should throw an error if a primitive type is used", async function () {
       this.timeout(60000)

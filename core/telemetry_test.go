@@ -223,6 +223,13 @@ func (ms *mockServer) SetCurrentWorkspaceLookup(_ context.Context, namespace, op
 	return ms.workspaceLock.SetLookup(namespace, operation, inputs, value)
 }
 
+func (ms *mockServer) GetOrSetCurrentWorkspaceLookup(_ context.Context, namespace, operation string, inputs []any, value string) (string, error) {
+	if ms.workspaceLock == nil {
+		return value, nil
+	}
+	return ms.workspaceLock.GetOrSetLookup(namespace, operation, inputs, value)
+}
+
 func (ms *mockServer) NonModuleParentClientMetadata(context.Context) (*engine.ClientMetadata, error) {
 	return nil, nil
 }

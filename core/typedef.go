@@ -537,6 +537,10 @@ var (
 	_                             = FunctionCachePolicyEnum.AliasViewPrimary("PerSession", FunctionCachePolicyPerSession, LegacyNamesView)
 	FunctionCachePolicyNever      = FunctionCachePolicyEnum.RegisterView("NEVER", CasedNamesView)
 	_                             = FunctionCachePolicyEnum.AliasViewPrimary("Never", FunctionCachePolicyNever, LegacyNamesView)
+	// FunctionCachePolicyLock keeps what the function returned in the lock of the workspace
+	// (see locked_function.go).
+	FunctionCachePolicyLock = FunctionCachePolicyEnum.RegisterView("LOCK", AfterVersion("v1.0.2"),
+		"Keep what the function returned in the workspace's lockfile, and run it only for arguments that have no entry there.")
 )
 
 // UnmarshalJSON decodes either spelling of a policy to its value, so values
@@ -2148,6 +2152,34 @@ type EnumTypeDef struct {
 	OriginalName string
 }
 
+// memberByOriginalName is the member that the SDK that defined the enum calls name.
+func (enum *EnumTypeDef) memberByOriginalName(name string) (*EnumMemberTypeDef, bool) {
+	for _, member := range enum.Members {
+		if member.Self().OriginalName == name {
+			return member.Self(), true
+		}
+	}
+	return nil, false
+}
+
+// withMemberNames is elems, the default of a list of the enum, with the names that the members
+// have in the API in place of those that the SDK has for them. Any other element stays: a list
+// can have the API's names already.
+func (enum *EnumTypeDef) withMemberNames(elems []any) []any {
+	named := slices.Clone(elems)
+	for i, elem := range elems {
+		switch elem := elem.(type) {
+		case []any:
+			named[i] = enum.withMemberNames(elem)
+		case string:
+			if member, ok := enum.memberByOriginalName(elem); ok {
+				named[i] = member.Name
+			}
+		}
+	}
+	return named
+}
+
 func (*EnumTypeDef) Type() *ast.Type {
 	return &ast.Type{
 		NamedType: "EnumTypeDef",
@@ -2652,6 +2684,11 @@ type FunctionCall struct {
 	// engine-side only like processSpan. A module entrypoint runs such a call
 	// in a new exec each time dagql evaluates it.
 	cacheTTLSeconds int64
+
+	// Locked marks a call of a locked function (FunctionCachePolicyLock). Its receiver is an
+	// object with no fields, whichever one it was called on. It is carried engine-side only
+	// like processSpan.
+	Locked bool `json:"-"`
 
 	// moduleProcess marks a call whose runtime runs the function in a process
 	// that the call starts, as a module entrypoint does. That process serves

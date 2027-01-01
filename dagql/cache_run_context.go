@@ -33,18 +33,22 @@ type RunContext struct {
 	// world is the run that the requests' reads of the world are noted on, when
 	// they are a module function's.
 	world worldNotes
+	// liveLookups is the scope that the requests make their lookups live in, if they do
+	// (WithLiveLookups).
+	liveLookups string
 }
 
 // CurrentRunContext returns the run context of the work that ctx runs.
 func CurrentRunContext(ctx context.Context) RunContext {
 	reads := readStateFrom(ctx)
 	return RunContext{
-		caller:    CallerRecipe(ctx),
-		readScope: readScope(ctx),
-		scoped:    true,
-		waitNode:  waitNodeOf(ctx),
-		collector: reads.collector,
-		world:     reads.world,
+		caller:      CallerRecipe(ctx),
+		readScope:   readScope(ctx),
+		scoped:      true,
+		waitNode:    waitNodeOf(ctx),
+		collector:   reads.collector,
+		world:       reads.world,
+		liveLookups: liveLookupsScope(ctx),
 	}
 }
 
@@ -63,6 +67,9 @@ func ContextWithRunContext(ctx context.Context, rc RunContext) context.Context {
 	}
 	if rc.waitNode != nil {
 		ctx = withWaitNode(ctx, rc.waitNode)
+	}
+	if rc.liveLookups != "" {
+		ctx = WithLiveLookups(ctx, rc.liveLookups)
 	}
 	return ctx
 }
@@ -93,9 +100,10 @@ func (rc RunContext) IsOfRun(ctx context.Context) bool {
 
 // WithReadsOf returns rc for requests whose reads are those of fn, the run
 // context of a function call, as the requests of the process that runs the
-// function's own code are.
+// function's own code are. Their lookups are live if those of fn are.
 func (rc RunContext) WithReadsOf(fn RunContext) RunContext {
 	rc.collector = fn.collector
 	rc.world = fn.world
+	rc.liveLookups = fn.liveLookups
 	return rc
 }

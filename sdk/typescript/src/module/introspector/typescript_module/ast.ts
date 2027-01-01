@@ -531,9 +531,10 @@ export class AST {
 
   // Try to extract literal values (enum members, string/number/boolean/bigint
   // literals) directly from the type checker. Returns undefined if the
-  // expression is not a literal.
+  // expression is not a literal, or if it is exact and can have one of several.
   private getLiteralValueFromExpression(
     expression: ts.Expression,
+    exact: boolean,
   ): string | number | boolean | bigint | undefined {
     const type = this.checker.getTypeAtLocation(expression)
     if (!type) {
@@ -579,6 +580,10 @@ export class AST {
     }
 
     if (type.isUnion()) {
+      if (exact) {
+        return undefined
+      }
+
       // Walk union members to surface the literal. Example:
       // ```ts
       // const defaults = { proto: NetworkProtocol.Udp }
@@ -606,22 +611,44 @@ export class AST {
     )
   }
 
-  public resolveParameterDefaultValue(expression: ts.Expression): any {
+  /**
+   * Resolve the default value of a parameter, or undefined if it can't be.
+   *
+   * An exact value is the one that the function gets when TypeScript resolves the default, elements of lists
+   * included. Otherwise a number is cut to an integer, and the elements of a list are evaluated where nothing of
+   * the module is defined.
+   */
+  public resolveParameterDefaultValue(
+    expression: ts.Expression,
+    exact = false,
+  ): any {
     const kind = expression.kind
 
     switch (kind) {
       case ts.SyntaxKind.StringLiteral:
         return `${eval(expression.getText())}`
       case ts.SyntaxKind.NumericLiteral:
-        return parseInt(expression.getText())
+        return exact
+          ? Number((expression as ts.NumericLiteral).text)
+          : parseInt(expression.getText())
       case ts.SyntaxKind.TrueKeyword:
         return true
       case ts.SyntaxKind.FalseKeyword:
         return false
       case ts.SyntaxKind.NullKeyword:
         return null
-      case ts.SyntaxKind.ArrayLiteralExpression:
-        return eval(expression.getText())
+      case ts.SyntaxKind.ArrayLiteralExpression: {
+        if (!exact) {
+          return eval(expression.getText())
+        }
+
+        const list = expression as ts.ArrayLiteralExpression
+        const elements = list.elements.map((elem) =>
+          this.resolveParameterDefaultValue(elem, exact),
+        )
+
+        return elements.includes(undefined) ? undefined : elements
+      }
       case ts.SyntaxKind.Identifier: {
         const symbol = this.checker.getSymbolAtLocation(expression)
         if (!symbol) {
@@ -644,7 +671,7 @@ export class AST {
         }
 
         if (ts.isVariableDeclaration(decl) && decl.initializer) {
-          return this.resolveParameterDefaultValue(decl.initializer)
+          return this.resolveParameterDefaultValue(decl.initializer, exact)
         }
 
         // Parse the default value from the enum member
@@ -659,7 +686,7 @@ export class AST {
           const val = this.checker.getConstantValue(decl)
           if (val !== undefined) return val
           if (decl.initializer)
-            return this.resolveParameterDefaultValue(decl.initializer)
+            return this.resolveParameterDefaultValue(decl.initializer, exact)
         }
 
         // Parse the default value from the import specifier
@@ -677,7 +704,10 @@ export class AST {
             ts.isVariableDeclaration(aliasedDecl) &&
             aliasedDecl.initializer
           ) {
-            return this.resolveParameterDefaultValue(aliasedDecl.initializer)
+            return this.resolveParameterDefaultValue(
+              aliasedDecl.initializer,
+              exact,
+            )
           }
         }
 
@@ -711,19 +741,39 @@ export class AST {
               }
 
               if (decl.initializer) {
-                return this.resolveParameterDefaultValue(decl.initializer)
+                return this.resolveParameterDefaultValue(
+                  decl.initializer,
+                  exact,
+                )
               }
             }
           }
         }
 
         // Fall back to literal type information if available.
-        const literal = this.getLiteralValueFromExpression(propertyAccess)
+        const literal = this.getLiteralValueFromExpression(
+          propertyAccess,
+          exact,
+        )
         if (literal !== undefined) {
           return literal
         }
 
         // Warn the user if the default value cannot be resolved.
+        this.warnUnresolvedDefaultValue(expression)
+
+        return undefined
+      }
+      case ts.SyntaxKind.PrefixUnaryExpression: {
+        const { operator, operand } = expression as ts.PrefixUnaryExpression
+        if (
+          exact &&
+          operator === ts.SyntaxKind.MinusToken &&
+          ts.isNumericLiteral(operand)
+        ) {
+          return -Number(operand.text)
+        }
+
         this.warnUnresolvedDefaultValue(expression)
 
         return undefined

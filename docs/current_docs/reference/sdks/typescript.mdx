@@ -781,7 +781,9 @@ Use `@func({ cache: "10m" })` for a ten-minute lifetime or
 `@func({ cache: "session" })` for reuse within one session.
 `@func({ cache: "never" })` runs the function on each call, as in
 `timestamp` above. The Dagger operations inside it can still reuse cached
-results.
+results. `@func({ cache: "lock" })`
+[pins the result](../config-files/dagger-lock.mdx#module-functions) in
+`dagger.lock`.
 
 ### Ignore
 

@@ -20,7 +20,7 @@ async function register(): Promise<string> {
 {{- end }}
 {{- if $obj.Constructor }}
   obj_{{ $obj.Name }} = obj_{{ $obj.Name }}.withConstructor(dag.function_("", obj_{{ $obj.Name }})
-    {{- range $arg := $obj.Constructor.Arguments }}{{ renderArgCall $arg }}{{ end }})
+    {{- range $arg := $obj.Constructor.Arguments }}{{ renderArgCall $arg false }}{{ end }})
 {{- end }}
   mod = mod.withObject(obj_{{ $obj.Name }})
 {{- end }}

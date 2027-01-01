@@ -60,7 +60,11 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 	lock, lockOverridden := ctx.Value(vanityURLLookupLockKey{}).(*workspace.Lock)
 	var setLookup func(string, string, []any, string) error
 	query, queryErr := CurrentQuery(ctx)
-	if lockOverridden {
+	live := dagql.LiveLookups(ctx)
+	if live {
+		dagql.MarkWorkspaceLockRead(ctx)
+		lock = nil
+	} else if lockOverridden {
 		setLookup = lock.SetLookup
 	} else if queryErr == nil {
 		var ok bool
@@ -75,7 +79,7 @@ func ResolveDaggerGetRedirect(ctx context.Context, refString string) (string, er
 
 	lockInputs := []any{sourceURL}
 	note := func(resolvedURL string) {
-		if !lockOverridden && queryErr == nil {
+		if !live && !lockOverridden && queryErr == nil {
 			NoteWorkspaceLookup(ctx, lock, workspace.LockOperationVanityURL, lockInputs, resolvedURL)
 		}
 	}

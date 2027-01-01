@@ -23530,6 +23530,8 @@ pub enum ForwardLevel {
 pub enum FunctionCachePolicy {
     #[serde(rename = "DEFAULT")]
     Default,
+    #[serde(rename = "LOCK")]
+    Lock,
     #[serde(rename = "NEVER")]
     Never,
     #[serde(rename = "PER_SESSION")]

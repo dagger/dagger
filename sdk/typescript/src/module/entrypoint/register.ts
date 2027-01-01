@@ -152,7 +152,7 @@ export class Register {
       .function_(fct.alias ?? fct.name, addTypeDef(fct.returnType!))
       .withDescription(fct.description)
       .withSourceMap(addSourceMap(fct))
-      .with(this.addArg(fct.arguments))
+      .with(this.addArg(fct.arguments, fct.cache === "lock"))
 
     switch (fct.cache) {
       case "never": {
@@ -161,6 +161,10 @@ export class Register {
       }
       case "session": {
         fnDef = fnDef.withCachePolicy(FunctionCachePolicy.PerSession)
+        break
+      }
+      case "lock": {
+        fnDef = fnDef.withCachePolicy(FunctionCachePolicy.Lock)
         break
       }
       case "": {
@@ -196,9 +200,9 @@ export class Register {
   }
 
   /**
-   * Register all arguments in the function.
+   * Register all arguments in the function, which may be a locked one (cache: "lock").
    */
-  addArg(args: Arguments): (fct: Function_) => Function_ {
+  addArg(args: Arguments, locked = false): (fct: Function_) => Function_ {
     return (fct: Function_): Function_ => {
       Object.values(args).forEach((arg) => {
         const opts: FunctionWithArgOpts = {
@@ -227,7 +231,7 @@ export class Register {
         // to workaround the fact that the API isn't aware of the default value and will
         // expect it to be set as required input.
         if (arg.defaultValue !== undefined) {
-          const defaultValue = this.getDefaultValueFromArg(arg)
+          const defaultValue = this.getDefaultValueFromArg(arg, locked)
           if (defaultValue === undefined) {
             typeDef = typeDef.withOptional(true)
           } else {
@@ -261,33 +265,56 @@ export class Register {
    * Extract the default value from the argument.
    * - If the argument isn't a primitive type, we can't resolve it so we make it optional and let the runtime
    *   resolve it on execution.
+   * - If it's a list of a locked function, we resolve it: the entry of the call in the workspace's lockfile
+   *   has to say what the default was.
    * - If the argument is a primitive type but not an enum, we resolve it directly.
    * - If the argument is an enum but not registered in the module, it must be a core enum so we keep the value as is.
    * - If the argument is an enum registered in the module, we resolve the value to the member name.
    */
-  getDefaultValueFromArg(arg: DaggerArgument): unknown | undefined {
-    if (!isPrimitiveType(arg.type!)) {
+  getDefaultValueFromArg(
+    arg: DaggerArgument,
+    locked = false,
+  ): unknown | undefined {
+    if (
+      !isPrimitiveType(arg.type!) &&
+      !(locked && arg.type!.kind === TypeDefKind.ListKind)
+    ) {
       return undefined
     }
 
-    if (arg.type!.kind !== TypeDefKind.EnumKind) {
-      return arg.defaultValue
+    return this.resolveEnumMembers(arg.type!, arg.defaultValue)
+  }
+
+  /**
+   * Replace the values of the module's enums in the default value of an argument by the names of their members.
+   */
+  private resolveEnumMembers(
+    type: ScannerTypeDef<TypeDefKind>,
+    value: unknown,
+  ): unknown {
+    if (type.kind === TypeDefKind.ListKind && Array.isArray(value)) {
+      const elemType = (type as ListTypeDef).typeDef
+      return value.map((elem) => this.resolveEnumMembers(elemType, elem))
     }
 
-    const enumObj = this.module.enums[(arg.type! as EnumTypeDef).name]
+    if (type.kind !== TypeDefKind.EnumKind) {
+      return value
+    }
+
+    const enumObj = this.module.enums[(type as EnumTypeDef).name]
     if (!enumObj) {
       // If the enum isn't found in the module, it may be a core enum so we keep the value
-      return arg.defaultValue
+      return value
     }
 
     // If it's a known enum, we need to resolve set the name of the member as default value instead of the actual value
     const enumMember = Object.entries(enumObj.values).find(
-      ([, member]) => member.value === arg.defaultValue,
+      ([, member]) => member.value === value,
     )
 
     if (!enumMember) {
       throw new Error(
-        `could not resolve default value '${arg.defaultValue}' for enum ${(arg.type! as EnumTypeDef).name}`,
+        `could not resolve default value '${value}' for enum ${(type as EnumTypeDef).name}`,
       )
     }
 

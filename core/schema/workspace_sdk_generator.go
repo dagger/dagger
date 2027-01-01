@@ -414,7 +414,7 @@ func (s *workspaceSchema) resolveSDKModuleScopeClients(
 	if err != nil {
 		return operationCtx, nil, err
 	}
-	operationCtx = withWorkspaceLookupLockOverride(operationCtx, overlayLock.Lock)
+	operationCtx = core.WithWorkspaceLookupLockOverride(operationCtx, overlayLock.Lock)
 
 	clients := make([]dagql.ObjectResult[*core.ModuleSource], 0, len(targets))
 	for _, recordedTarget := range targets {

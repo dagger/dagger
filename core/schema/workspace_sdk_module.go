@@ -301,7 +301,7 @@ func (s *workspaceSchema) withSDKModuleClient(
 	if err != nil {
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
-	operationCtx = withWorkspaceLookupLockOverride(operationCtx, overlayLock.Lock)
+	operationCtx = core.WithWorkspaceLookupLockOverride(operationCtx, overlayLock.Lock)
 	moduleLoadRef, configTarget, err := resolveWorkspaceClientModuleInput(
 		staged.ConfigDir,
 		ws.Cwd,
@@ -565,7 +565,7 @@ func (s *workspaceSchema) withUpdatedSDKModuleClients(
 		return dagql.ObjectResult[*core.Workspace]{}, err
 	}
 	refreshed := workspace.NewLock()
-	refreshCtx := withWorkspaceLookupLockOverride(operationCtx, refreshed)
+	refreshCtx := core.WithWorkspaceLookupLockOverride(operationCtx, refreshed)
 	for _, selection := range selections {
 		for _, target := range selection.targets {
 			loadRef, err := resolveSDKManagedClientModule(staged.ConfigDir, target)
