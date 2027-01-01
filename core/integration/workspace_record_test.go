@@ -45,14 +45,22 @@ func (LLMSuite) TestReturnedWorkspaceRecorded(ctx context.Context, t *testctx.T)
 		want []string
 		// reruns is set when restoring the session runs the containers again.
 		reruns bool
+		// rejects are the .rej files in the project then.
+		rejects []string
 	}{
 		{
 			"text",
 			[]string{"wc -l < /tmp/notes.md > /tmp/count; mkdir /tmp/empty; cp /tmp/notes.md from-tmp.txt"},
-			[]string{"count 644 0", "empty 755 0", "notes.md 644 0"}, false,
+			[]string{"count 644 0", "empty 755 0", "notes.md 644 0"}, false, nil,
 		},
-		{"binary", []string{"head -c 100 /dev/zero > /tmp/zeros"}, []string{"notes.md 644 0", "zeros 644 0"}, true},
-		{"private file", []string{"echo secret > /tmp/key; chmod 600 /tmp/key"}, []string{"key 600 0", "notes.md 644 0"}, true},
+		{
+			// As a patch that didn't fit leaves: the files themselves stay.
+			"rejected hunks",
+			[]string{`printf -- '--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n' | tee code.txt.rej > /tmp/notes.md.rej`},
+			[]string{"notes.md 644 0", "notes.md.rej 644 0"}, false, []string{"code.txt.rej"},
+		},
+		{"binary", []string{"head -c 100 /dev/zero > /tmp/zeros"}, []string{"notes.md 644 0", "zeros 644 0"}, true, nil},
+		{"private file", []string{"echo secret > /tmp/key; chmod 600 /tmp/key"}, []string{"key 600 0", "notes.md 644 0"}, true, nil},
 		{
 			// Git sees no change in what the second one does.
 			"modes and owners",
@@ -60,7 +68,7 @@ func (LLMSuite) TestReturnedWorkspaceRecorded(ctx context.Context, t *testctx.T)
 				"echo secret > /tmp/key; chmod 600 /tmp/key; mkdir -m 700 /tmp/dir; echo x > /tmp/dir/x",
 				"chmod 644 /tmp/key; chmod 755 /tmp/dir; chown 1000 /tmp/notes.md",
 			},
-			[]string{"dir 755 0", "key 644 0", "notes.md 644 1000"}, true,
+			[]string{"dir 755 0", "key 644 0", "notes.md 644 1000"}, true, nil,
 		},
 	} {
 		t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
@@ -78,9 +86,11 @@ func (LLMSuite) TestReturnedWorkspaceRecorded(ctx context.Context, t *testctx.T)
 				t.Helper()
 				id, err := ws.ID(ctx)
 				require.NoError(t, err)
-				got, err := onWorkspace(ctx, t, c, id, `file(path: "code.txt") { contents } withRoot(path: "/workspace") { directory(path: "/tmp") { id } }`)
+				got, err := onWorkspace(ctx, t, c, id, `file(path: "code.txt") { contents } glob(pattern: "*.rej") withRoot(path: "/workspace") { file(path: "/tmp/notes.md") { contents } directory(path: "/tmp") { id } }`)
 				require.NoError(t, err)
 				require.Equal(t, "code\n", got.Get("file.contents").String())
+				require.Equal(t, "notes\n", got.Get("withRoot.file.contents").String())
+				require.ElementsMatch(t, tc.rejects, strs(got.Get("glob")))
 				q := core.NewQuery(c)
 				out, err := q.Container().From(alpineImage).
 					WithDirectory("/tmp", core.Ref[*core.Directory](q, core.ID(got.Get("withRoot.directory.id").String()))).

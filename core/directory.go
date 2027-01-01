@@ -2290,11 +2290,12 @@ func applyGitPatch(ctx context.Context, dir string, patch io.Reader, stdio telem
 	if runErr != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if !leaveMarkers {
-		if runErr != nil {
-			return fmt.Errorf("git apply: %w", runErr)
-		}
+	if runErr == nil {
+		// Nothing was rejected: a new .rej file is one the patch itself adds.
 		return nil
+	}
+	if !leaveMarkers {
+		return fmt.Errorf("git apply: %w", runErr)
 	}
 	rejects, err := findRejectFiles(dir)
 	if err != nil {
@@ -2306,26 +2307,21 @@ func applyGitPatch(ctx context.Context, dir string, patch io.Reader, stdio telem
 			conflicted = append(conflicted, rej)
 		}
 	}
-	if runErr != nil {
-		// --reject reports a hunk it could not place and a file it could not
-		// patch at all with the same exit status, but only the former leaves
-		// a .rej behind. The latter — creating a file that already exists,
-		// editing one that is gone, a binary diff without full index lines —
-		// is skipped outright, leaving nothing in the tree to show that the
-		// change was dropped. The markers below cannot express that, so it
-		// stays a failure rather than passing for a conflict whenever some
-		// other hunk happened to be rejected as well.
-		if failed := wholeFileApplyErrors(stderr.String()); len(failed) > 0 {
-			return wholeFileApplyError(failed)
-		}
-		if len(conflicted) == 0 {
-			// No rejects written: a hard failure (bad patch, not a content
-			// conflict).
-			return fmt.Errorf("git apply: %w", runErr)
-		}
+	// --reject reports a hunk it could not place and a file it could not
+	// patch at all with the same exit status, but only the former leaves
+	// a .rej behind. The latter — creating a file that already exists,
+	// editing one that is gone, a binary diff without full index lines —
+	// is skipped outright, leaving nothing in the tree to show that the
+	// change was dropped. The markers below cannot express that, so it
+	// stays a failure rather than passing for a conflict whenever some
+	// other hunk happened to be rejected as well.
+	if failed := wholeFileApplyErrors(stderr.String()); len(failed) > 0 {
+		return wholeFileApplyError(failed)
 	}
 	if len(conflicted) == 0 {
-		return nil
+		// No rejects written: a hard failure (bad patch, not a content
+		// conflict).
+		return fmt.Errorf("git apply: %w", runErr)
 	}
 	sort.Strings(conflicted)
 	conflictedTargets := make([]string, 0, len(conflicted))
