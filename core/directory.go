@@ -2273,6 +2273,8 @@ func applyGitPatch(ctx context.Context, dir string, patch io.Reader, stdio telem
 	// The directory is a client's, so the command sees it and nothing else of
 	// the engine's filesystem.
 	apply := newGitCommand(ctx, dir, args...)
+	// Under the engine's umask, 0, every file git writes is writable by all.
+	apply.view.Umask = 0o022
 	// wholeFileApplyErrors reads git's messages, so pin their language.
 	apply.Env = append(apply.Env, "GIT_CONFIG_NOSYSTEM=1", "HOME=/dev/null", "LC_ALL=C")
 	apply.Stdin = patch

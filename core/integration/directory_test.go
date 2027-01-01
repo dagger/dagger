@@ -2104,6 +2104,35 @@ func (DirectorySuite) TestPatch(ctx context.Context, t *testctx.T) {
 		require.Equal(t, "Hello, Dagger!\n", content)
 	})
 
+	t.Run("modes", func(ctx context.Context, t *testctx.T) {
+		patched := sdkcore.NewQuery(c).Directory().
+			WithNewFile("edited", "old\n").
+			WithNewFile("script", "old\n", sdkcore.DirectoryWithNewFileOpts{Permissions: 0o755}).
+			WithPatch(`diff --git a/edited b/edited
+--- a/edited
++++ b/edited
+@@ -1 +1 @@
+-old
++new
+diff --git a/script b/script
+--- a/script
++++ b/script
+@@ -1 +1 @@
+-old
++new
+diff --git a/made/file b/made/file
+new file mode 100644
+--- /dev/null
++++ b/made/file
+@@ -0,0 +1 @@
++new
+`)
+		out, err := sdkcore.NewQuery(c).Container().From(alpineImage).WithMountedDirectory("/d", patched).WithWorkdir("/d").
+			WithExec([]string{"stat", "-c", "%n %a", "edited", "script", "made", "made/file"}).Stdout(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "edited 644\nscript 755\nmade 755\nmade/file 644\n", out)
+	})
+
 	t.Run("patching a subdirectory", func(ctx context.Context, t *testctx.T) {
 		// Create a directory with a simple file
 		dir := sdkcore.NewQuery(c).Directory().

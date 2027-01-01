@@ -189,8 +189,7 @@ func validateNativeWorkspaceDelta(ctx context.Context, delta string, paths *Chan
 		}
 		// Directories may carry any metadata: mode, owner, xattrs, the root's
 		// included, whether the delta introduces them or changes existing
-		// ones (a patch applied under the engine's umask 000 makes 0777 ones;
-		// a diff snapshot's root may differ from Before's). Git records none
+		// ones (a diff snapshot's root may differ from Before's). Git records none
 		// of it, and the replay applies the same raw deltas through the same
 		// checkout transitions as the legacy merge, so it ends with the same
 		// directories: Git's own where a transition recreates one, the raw
