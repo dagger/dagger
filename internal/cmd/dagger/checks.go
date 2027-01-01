@@ -158,7 +158,11 @@ func runChecks(ctx context.Context, dag *dagger.Client, ws *core.Workspace, chec
 			}
 		}
 	}
-	if err := validateCheckSelection(include, len(results)); err != nil {
+	matched, err := includePatternMatches(ctx, dag, ws, cmd, include)
+	if err != nil {
+		return err
+	}
+	if err := validateCheckSelection(include, len(results), matched); err != nil {
 		return err
 	}
 	if err := artifactResultErrors(results); err != nil {
@@ -174,22 +178,69 @@ func validateParallel(n int) error {
 	return nil
 }
 
-func validateCheckSelection(include []string, selected int) error {
-	if selected > 0 {
+// includePatternMatches reports, for each positional include pattern, whether it
+// selected at least one check. It is nil when include is empty or has one entry.
+func includePatternMatches(ctx context.Context, dag *dagger.Client, ws *core.Workspace, cmd *cobra.Command, include []string) ([]int, error) {
+	if len(include) <= 1 {
+		return nil, nil
+	}
+	matched := make([]int, len(include))
+	for i, pattern := range include {
+		selection, err := commandArtifactsWithFlags(ctx, dag, ws, cmd, []string{pattern}, false)
+		if err != nil {
+			return nil, err
+		}
+		selection, err = commandArtifactTargets(ctx, dag, ws, cmd, selection)
+		if err != nil {
+			return nil, err
+		}
+		types, err := selection.Types(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(types) > 0 {
+			matched[i] = 1
+		}
+	}
+	return matched, nil
+}
+
+func validateCheckSelection(include []string, selected int, patternMatched []int) error {
+	unmatched := unmatchedIncludePatterns(include, selected, patternMatched)
+	if len(unmatched) == 0 {
+		if len(include) == 0 && selected == 0 {
+			return fmt.Errorf("no checks selected; use 'dagger check -l' to list available checks")
+		}
 		return nil
 	}
-	if len(include) == 0 {
-		return fmt.Errorf("no checks selected; use 'dagger check -l' to list available checks")
-	}
-	if len(include) == 1 {
-		return fmt.Errorf("no checks matched pattern %q", include[0])
+	if len(unmatched) == 1 {
+		return fmt.Errorf("no checks matched pattern %q", unmatched[0])
 	}
 
-	patterns := make([]string, 0, len(include))
-	for _, pattern := range include {
+	patterns := make([]string, 0, len(unmatched))
+	for _, pattern := range unmatched {
 		patterns = append(patterns, fmt.Sprintf("%q", pattern))
 	}
 	return fmt.Errorf("no checks matched any of the patterns: %s", strings.Join(patterns, ", "))
+}
+
+func unmatchedIncludePatterns(include []string, selected int, patternMatched []int) []string {
+	if len(include) == 0 {
+		return nil
+	}
+	if patternMatched != nil {
+		var unmatched []string
+		for i, pattern := range include {
+			if patternMatched[i] == 0 {
+				unmatched = append(unmatched, pattern)
+			}
+		}
+		return unmatched
+	}
+	if selected > 0 {
+		return nil
+	}
+	return slices.Clone(include)
 }
 
 // selectsItemKeys reports whether an address, a dimension flag or a --skip
