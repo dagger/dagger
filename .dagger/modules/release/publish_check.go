@@ -79,8 +79,6 @@ type publishCheckEnv struct {
 
 // Exercise the release publish path against local mock endpoints.
 // +check
-//
-//nolint:gocyclo
 func (r *Release) PublishWithMockEndpoints(
 	ctx context.Context,
 
@@ -168,16 +166,16 @@ func (r *Release) PublishWithMockEndpoints(
 	}
 
 	// A publish whose engine push fails must publish nothing else: the CLI
-	// needs its engine image. Run the main publish once with a wrong registry
-	// password, before anything has been published. Its engine builds are
-	// the ones the real main publish below needs, so this costs little more
-	// than the failed push.
+	// needs its engine image. Publish once with a wrong registry password,
+	// before anything has been published. Its engine and CLI builds are the
+	// ones the real publish below needs, so this costs little more than the
+	// failed push.
 	failedStart := time.Now()
-	failedOut, err := env.runReleasePublish(ctx, engine, "main", "wrong-registry-password", "")
+	failedOut, err := env.runReleasePublish(ctx, engine, "wrong-registry-password", "")
 	if err != nil {
 		return err
 	}
-	if err := env.assertNothingPublished(ctx, "main with a failing engine push", failedStart); err != nil {
+	if err := env.assertNothingPublished(ctx, env.releaseTag+" with a failing engine push", failedStart); err != nil {
 		return err
 	}
 	if err := requireContains(failedOut, "Error while publishing 🚙 Engine", "publish with a failing engine push should report the engine error"); err != nil {
@@ -187,49 +185,8 @@ func (r *Release) PublishWithMockEndpoints(
 		return err
 	}
 
-	initialStart := time.Now()
-	initialOut, err := env.runReleasePublish(ctx, engine, "main", publishCheckRegistryPass, "")
-	if err != nil {
-		return err
-	}
-	if err := requireContains(initialOut, "- [x] 🚙 Engine", "initial main publish should publish the engine"); err != nil {
-		return err
-	}
-	if err := requireContains(initialOut, "- [x] 🚗 CLI", "initial main publish should publish the CLI"); err != nil {
-		return err
-	}
-	if err := requireContains(initialOut, "- [x] 🐹 Go SDK", "initial main publish should publish the Go SDK"); err != nil {
-		return err
-	}
-	if err := requireContains(initialOut, "- [x] 🐘 PHP SDK", "initial main publish should publish the PHP SDK"); err != nil {
-		return err
-	}
-	if err := requireContains(initialOut, "- [x] ☕ Java SDK", "initial main publish should publish the Java SDK snapshot"); err != nil {
-		return err
-	}
-	if err := requireNotContains(initialOut, "validated by the Central Portal", "a main publish uploads nothing to the Central Portal"); err != nil {
-		return err
-	}
-	if err := env.assertPublishOrder(ctx, "main", initialStart); err != nil {
-		return err
-	}
-	var initialAsserts errgroup.Group
-	initialAsserts.Go(func() error { return env.assertInitialCLIReleaseOutputs(ctx) })
-	initialAsserts.Go(func() error { return env.assertMavenSnapshots(ctx) })
-	if err := initialAsserts.Wait(); err != nil {
-		return err
-	}
-
-	if _, err := env.gitWorktreeStdout(ctx, `
-git tag "$RELEASE_TAG" "$RELEASE_COMMIT"
-git push "$REPO_URL" "$RELEASE_TAG"
-git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
-`); err != nil {
-		return err
-	}
-
 	taggedStart := time.Now()
-	taggedOut, err := env.runReleasePublish(ctx, engine, env.releaseTag, publishCheckRegistryPass, "")
+	taggedOut, err := env.runReleasePublish(ctx, engine, publishCheckRegistryPass, "")
 	if err != nil {
 		return err
 	}
@@ -276,7 +233,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	// These only read what the publish left behind, so they run together.
 	var phpRefs string
 	var taggedAsserts errgroup.Group
-	taggedAsserts.Go(func() error { return env.assertStableCLIReleaseArtifacts(ctx) })
+	taggedAsserts.Go(func() error { return env.assertCLIReleaseArtifacts(ctx) })
 	taggedAsserts.Go(func() error { return env.assertCLIPublishMetadata(ctx) })
 	taggedAsserts.Go(func() error { return env.assertRegistryTags(ctx) })
 	taggedAsserts.Go(func() error { return env.assertCLIVersion(ctx) })
@@ -305,7 +262,7 @@ git ls-remote --tags "$REPO_URL" "$RELEASE_TAG"
 	// rerun on a fresh runner. Package registries reject re-uploads, so the
 	// rerun must recognize what they already have instead of uploading again.
 	rerunStart := time.Now()
-	rerunOut, err := env.runReleasePublish(ctx, engine, env.releaseTag, publishCheckRegistryPass, "-rerun")
+	rerunOut, err := env.runReleasePublish(ctx, engine, publishCheckRegistryPass, "-rerun")
 	if err != nil {
 		return err
 	}
@@ -431,6 +388,7 @@ func newPublishCheckEnv(ctx context.Context, source *dagger.Directory) (*publish
 	}
 
 	gitSetup := publishCheckTools("git").
+		WithEnvVariable("RELEASE_TAG", releaseTag).
 		WithDirectory("/root/repo", source).
 		WithNewFile("/root/create-release-repo.sh", `#!/bin/sh
 set -e -u -x
@@ -446,6 +404,7 @@ git checkout -B main
 find . -mindepth 2 -name .git -print -exec rm -rf {} +
 git add -A
 git commit -m "initial release source"
+git tag "$RELEASE_TAG"
 
 mkdir -p /root/srv
 git clone --no-local --bare . /root/srv/repo
@@ -684,13 +643,13 @@ func publishWorkflowEngineImage(ctx context.Context, source *dagger.Directory) (
 	return "registry.dagger.io/engine:" + version, nil
 }
 
-// runReleasePublish runs release publish for tag in the nested engine.
+// runReleasePublish runs release publish in the nested engine.
 // tokenSuffix is appended to the fake package registry, Netlify and AWS
 // tokens. Secrets are cached by value, so a new suffix makes every step that
 // uses them run again, like a rerun on a fresh CI runner instead of a cache
 // hit. The GitHub token keeps its value: the Helm publish also logs in to
 // the local registry with it.
-func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagger.Service, tag, registryPassword, tokenSuffix string) (string, error) {
+func (env *publishCheckEnv) runReleasePublish(ctx context.Context, engine *dagger.Service, registryPassword, tokenSuffix string) (string, error) {
 	script := `set +e
 	env -u DAGGER_SESSION_PORT -u DAGGER_SESSION_TOKEN dagger --progress=plain -W "$MODULE_REF" call release publish \
   --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" \
@@ -753,7 +712,7 @@ exit "$status"
 		WithSecretVariable("AWS_ACCESS_KEY_ID", core.SetSecret("fake-aws-access-key-"+randomID(), "test"+tokenSuffix)).
 		WithSecretVariable("AWS_SECRET_ACCESS_KEY", core.SetSecret("fake-aws-secret-key-"+randomID(), "test"+tokenSuffix)).
 		WithEnvVariable("MODULE_REF", env.moduleRef).
-		WithEnvVariable("RELEASE_TAG", tag).
+		WithEnvVariable("RELEASE_TAG", env.releaseTag).
 		WithEnvVariable("RELEASE_COMMIT", env.commit).
 		WithEnvVariable("AWS_BUCKET", env.awsBucket).
 		WithEnvVariable("AWS_CLOUDFRONT_DISTRIBUTION", env.awsCloudfrontDistribution).
@@ -764,7 +723,7 @@ exit "$status"
 		WithExec([]string{"sh", "-ec", script}).
 		Stdout(ctx)
 	if err != nil {
-		return out, fmt.Errorf("release publish %s failed: %w\n%s", tag, err, out)
+		return out, fmt.Errorf("release publish %s failed: %w\n%s", env.releaseTag, err, out)
 	}
 	return out, nil
 }
@@ -785,24 +744,6 @@ func (env *publishCheckEnv) gitStdout(ctx context.Context, script string) (strin
 		Stdout(ctx)
 	if err != nil {
 		return out, fmt.Errorf("git command failed: %w\n%s", err, out)
-	}
-	return strings.TrimSpace(out), nil
-}
-
-func (env *publishCheckEnv) gitWorktreeStdout(ctx context.Context, script string) (string, error) {
-	out, err := publishCheckTools("git").
-		With(gitUserConfig).
-		WithServiceBinding(env.gitHost, env.gitSvc).
-		WithDirectory("/src", env.gitWorktree).
-		WithWorkdir("/src").
-		WithEnvVariable("REPO_URL", env.repoURL).
-		WithEnvVariable("RELEASE_TAG", env.releaseTag).
-		WithEnvVariable("RELEASE_COMMIT", env.commit).
-		WithEnvVariable("GIT_CACHE_BUSTER", randomID()).
-		WithExec([]string{"sh", "-ec", script}).
-		Stdout(ctx)
-	if err != nil {
-		return out, fmt.Errorf("git worktree command failed: %w\n%s", err, out)
 	}
 	return strings.TrimSpace(out), nil
 }
@@ -957,8 +898,8 @@ for obj in listing.get("Contents") or []:
     if modified >= since:
         writes.append((modified, "s3://" + obj["Key"]))
 s3_writes = len(writes)
-# The mock server creates its records file on its first request, which a main
-# publish may never make.
+# The mock server creates its records file on its first request, which a publish
+# that stops early never makes.
 events = []
 if os.path.exists("/records/events.jsonl"):
     with open("/records/events.jsonl", encoding="utf-8") as f:
@@ -1011,43 +952,6 @@ PY
 	return nil
 }
 
-func (env *publishCheckEnv) assertInitialCLIReleaseOutputs(ctx context.Context) error {
-	var archiveSets errgroup.Group
-	archiveSets.Go(func() error {
-		if err := env.assertS3ArchiveSet(ctx, "dagger/main/"+env.commit, publishCheckArchiveNames(env.commit), false); err != nil {
-			return fmt.Errorf("check main SHA CLI artifacts: %w", err)
-		}
-		return nil
-	})
-	archiveSets.Go(func() error {
-		if err := env.assertS3ArchiveSet(ctx, "dagger/main/head", publishCheckArchiveNames("head"), false); err != nil {
-			return fmt.Errorf("check main head CLI artifacts: %w", err)
-		}
-		return nil
-	})
-	if err := archiveSets.Wait(); err != nil {
-		return err
-	}
-
-	events, err := env.mockEvents(ctx)
-	if err != nil {
-		return err
-	}
-	for _, needle := range []string{
-		`"kind": "github_release_create"`,
-		`"kind": "github_release_asset_upload"`,
-		`/api/v3/repos/dagger/nix/contents/pkgs/dagger/default.nix`,
-		`/api/v3/repos/dagger/homebrew-tap/contents/dagger.rb`,
-		`/api/v3/repos/dagger/winget-pkgs/contents/`,
-		`/api/v3/repos/microsoft/winget-pkgs/pulls`,
-	} {
-		if err := requireNotContains(events, needle, "initial main publish should not perform stable CLI publishing"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (env *publishCheckEnv) assertPrereleaseStableOutputsAbsent(ctx context.Context) error {
 	events, err := env.mockEvents(ctx)
 	if err != nil {
@@ -1071,10 +975,6 @@ func (env *publishCheckEnv) assertPrereleaseStableOutputsAbsent(ctx context.Cont
 	return nil
 }
 
-func (env *publishCheckEnv) assertStableCLIReleaseArtifacts(ctx context.Context) error {
-	return env.assertS3ArchiveSet(ctx, "dagger/releases/"+env.releaseVersion, publishCheckArchiveNames(env.releaseTag), true)
-}
-
 func (env *publishCheckEnv) assertCLIPublishMetadata(ctx context.Context) error {
 	isPrerelease := "0"
 	if semver.Prerelease(env.releaseTag) != "" {
@@ -1085,7 +985,6 @@ func (env *publishCheckEnv) assertCLIPublishMetadata(ctx context.Context) error 
 		WithEnvVariable("AWS_CLOUDFRONT_DISTRIBUTION", env.awsCloudfrontDistribution).
 		WithEnvVariable("RELEASE_TAG", env.releaseTag).
 		WithEnvVariable("RELEASE_VERSION", env.releaseVersion).
-		WithEnvVariable("RELEASE_COMMIT", env.commit).
 		WithEnvVariable("IS_PRERELEASE", isPrerelease).
 		WithExec([]string{"sh", "-ec", `
 set -eu
@@ -1125,7 +1024,6 @@ def fail(msg):
 
 tag = os.environ["RELEASE_TAG"]
 version = os.environ["RELEASE_VERSION"]
-commit = os.environ["RELEASE_COMMIT"]
 is_prerelease = os.environ["IS_PRERELEASE"] == "1"
 suffixes = [
     "darwin_amd64.tar.gz",
@@ -1138,14 +1036,10 @@ suffixes = [
 ]
 
 expected = set()
-for label, prefix in (
-    (commit, "dagger/main/" + commit),
-    ("head", "dagger/main/head"),
-    (tag, "dagger/releases/" + version),
-):
-    for suffix in suffixes:
-        expected.add(prefix + "/dagger_" + label + "_" + suffix)
-    expected.add(prefix + "/checksums.txt")
+prefix = "dagger/releases/" + version
+for suffix in suffixes:
+    expected.add(prefix + "/dagger_" + tag + "_" + suffix)
+expected.add(prefix + "/checksums.txt")
 # Mirrors the shell's ${RELEASE_VERSION%.*}: "1.0.0" -> "1.0" (stable
 # major.minor pointer), "1.0.0-beta.7" -> "1.0.0-beta" (prerelease variant).
 version_pointer = version.rsplit(".", 1)[0]
@@ -1191,19 +1085,13 @@ PY
 	return nil
 }
 
-func (env *publishCheckEnv) assertS3ArchiveSet(ctx context.Context, dir string, archives []string, inspectArchives bool) error {
-	inspect := "0"
-	if inspectArchives {
-		inspect = "1"
-	}
-
+func (env *publishCheckEnv) assertCLIReleaseArtifacts(ctx context.Context) error {
 	// py3.13-boto3 brings python3.13 with boto3. The container has no python3, so
 	// both Python steps of the script name python3.13.
 	_, err := env.awsCLI("coreutils", "py3.13-boto3", "unzip").
 		WithEnvVariable("AWS_BUCKET", env.awsBucket).
-		WithEnvVariable("S3_DIR", dir).
-		WithEnvVariable("INSPECT_ARCHIVES", inspect).
-		WithNewFile("/tmp/expected-artifacts", strings.Join(archives, "\n")+"\n").
+		WithEnvVariable("S3_DIR", "dagger/releases/"+env.releaseVersion).
+		WithNewFile("/tmp/expected-artifacts", strings.Join(publishCheckArchiveNames(env.releaseTag), "\n")+"\n").
 		WithExec([]string{"sh", "-ec", `
 set -eu
 mkdir -p /tmp/artifacts
@@ -1268,35 +1156,34 @@ done < /tmp/expected-artifacts
 sha256sum -c checksums.txt --ignore-missing >/tmp/checksums.out
 cat /tmp/checksums.out
 
-	if [ "$INSPECT_ARCHIVES" = "1" ]; then
-	while IFS= read -r file; do
-		[ -n "$file" ] || continue
-		case "$file" in
-			*.tar.gz)
-				tar -tzf "$file" > /tmp/archive-list
-				printf 'LICENSE\ndagger\n' > /tmp/expected-archive-list
-				if ! cmp -s /tmp/expected-archive-list /tmp/archive-list; then
-					echo "unexpected tar archive entries for $file" >&2
-					cat /tmp/archive-list >&2
-					exit 1
-				fi
-				;;
-			*.zip)
-				unzip -Z1 "$file" > /tmp/archive-list
-				printf 'LICENSE\ndagger.exe\n' > /tmp/expected-archive-list
-				if ! cmp -s /tmp/expected-archive-list /tmp/archive-list; then
-					echo "unexpected zip archive entries for $file" >&2
-					cat /tmp/archive-list >&2
-					exit 1
-				fi
-				;;
-			*)
-				echo "unknown archive format: $file" >&2
+while IFS= read -r file; do
+	[ -n "$file" ] || continue
+	case "$file" in
+		*.tar.gz)
+			tar -tzf "$file" > /tmp/archive-list
+			printf 'LICENSE\ndagger\n' > /tmp/expected-archive-list
+			if ! cmp -s /tmp/expected-archive-list /tmp/archive-list; then
+				echo "unexpected tar archive entries for $file" >&2
+				cat /tmp/archive-list >&2
 				exit 1
-				;;
-		esac
-	done < /tmp/expected-artifacts
-	python3.13 - <<'PY'
+			fi
+			;;
+		*.zip)
+			unzip -Z1 "$file" > /tmp/archive-list
+			printf 'LICENSE\ndagger.exe\n' > /tmp/expected-archive-list
+			if ! cmp -s /tmp/expected-archive-list /tmp/archive-list; then
+				echo "unexpected zip archive entries for $file" >&2
+				cat /tmp/archive-list >&2
+				exit 1
+			fi
+			;;
+		*)
+			echo "unknown archive format: $file" >&2
+			exit 1
+			;;
+	esac
+done < /tmp/expected-artifacts
+python3.13 - <<'PY'
 import os
 import stat
 import struct
@@ -1395,11 +1282,10 @@ for file in expected:
     else:
         fail(f"unknown archive format: {file}")
 PY
-fi
 `}).
 		Stdout(ctx)
 	if err != nil {
-		return fmt.Errorf("check S3 archive set %s: %w", dir, err)
+		return fmt.Errorf("check CLI release artifacts: %w", err)
 	}
 	return nil
 }
@@ -2063,10 +1949,8 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 		return fmt.Errorf("list registry tags: %w", err)
 	}
 	expectedTags := []string{
-		"main",
 		env.commit,
 		env.releaseTag,
-		"main-gpu",
 		env.commit + "-gpu",
 		env.releaseTag + "-gpu",
 	}
@@ -2084,13 +1968,14 @@ func (env *publishCheckEnv) assertRegistryTags(ctx context.Context) error {
 		WithEnvVariable("REGISTRY_USERNAME", publishCheckRegistryUser).
 		WithSecretVariable("REGISTRY_PASSWORD", core.SetSecret("registry-manifest-password-"+randomID(), publishCheckRegistryPass)).
 		WithEnvVariable("RELEASE_TAG", env.releaseTag).
+		WithEnvVariable("RELEASE_COMMIT", env.commit).
 		WithEnvVariable("IS_PRERELEASE", isPrerelease)
 
 	_, err = craneCtr.
 		WithExec([]string{"sh", "-ec", `
 set -eu
 	crane auth login registry.localhost:5000 --insecure --username "$REGISTRY_USERNAME" --password "$REGISTRY_PASSWORD"
-	manifest_tags="main $RELEASE_TAG"
+	manifest_tags="$RELEASE_COMMIT $RELEASE_TAG"
 	if [ "$IS_PRERELEASE" != "1" ]; then
 		manifest_tags="$manifest_tags latest"
 	fi
@@ -2413,7 +2298,6 @@ git -C php-sdk log --format=%s "$RELEASE_TAG" | grep -Fx "earlier PHP SDK"
 grep -F "return '`+env.releaseVersion+`';" php-sdk/src/Connection/version.php
 
 git clone "$PHP_CLIENTS_CORE_DEST_REMOTE" php-clients-core
-grep -F '"dagger/dagger": "dev-main"' php-clients-core/composer.json
 git -C php-clients-core checkout "$RELEASE_TAG"
 test -f php-clients-core/generated/Client.php
 test ! -e php-clients-core/src
