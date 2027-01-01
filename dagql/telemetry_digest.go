@@ -38,6 +38,37 @@ func AppendContentPreferredDigestAttr(ctx context.Context, attrs []attribute.Key
 	return attrs
 }
 
+// StoodForContentPreferredDigest returns the content-preferred digest of the
+// call that made the result that res stands for (Field.StandsForReceiver). It
+// reports false when res stands for none, or that call isn't one of field.
+func StoodForContentPreferredDigest(ctx context.Context, res AnyResult, field string) (digest.Digest, bool) {
+	if res == nil {
+		return "", false
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil {
+		return "", false
+	}
+	frame := shared.loadResultCall()
+	if !standsForReceiver(frame) {
+		return "", false
+	}
+	cache, err := EngineCache(ctx)
+	if err != nil {
+		return "", false
+	}
+	under := cache.ReceiverCall(frame)
+	if under == nil || under.Field != field || under.Module != nil {
+		return "", false
+	}
+	dig, err := under.contentPreferredDigestForTelemetry(cache)
+	if err != nil {
+		slog.WarnContext(ctx, "failed to derive content-preferred digest", "field", under.Field, "err", err)
+		return "", false
+	}
+	return dig, dig != ""
+}
+
 // ResultFrameFacts reports the recorded output content digest and the type
 // name of res's call frame, and whether res has a frame. It reads the shared
 // frame directly, which is immutable once stored: ResultCall would clone the

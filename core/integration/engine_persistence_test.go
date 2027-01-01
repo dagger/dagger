@@ -10,6 +10,7 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"dagger.io/dagger/core"
+	"dagger.io/dagger/engineconn"
 
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/dagger/dagger/engine/distconsts"
@@ -2909,5 +2911,115 @@ grep -q 'var versionAnnotation = ocispecs.AnnotationVersion + "-test"' /app/.dag
 		t.Cleanup(func() { stopEngine(ctx, t, upstreamSvcB, engineSvcB, engineClientB) })
 		readAll("call after the restart", engineClientB)
 		logItems("after the restart", upstreamSvcB)
+	})
+
+	// A label that a module function sets before its commands is no part of
+	// them: with a new value of it, after an engine restart, no command of the
+	// function or of its caller runs again. A command that was left pending
+	// below the label then shows under the session's call of it.
+	t.Run("commands below a module function's label survive restart", func(ctx context.Context, t *testctx.T) {
+		c := connect(ctx, t)
+		stateKey := "below-labels-" + rand.Text()
+		// Each command's output is random, so two sessions share one only if
+		// the command ran once.
+		random := func(path string) string {
+			return fmt.Sprintf(`["sh", "-c", "head -c 16 /dev/urandom | od -An -tx1 > %s"]`, path)
+		}
+		seed := rand.Text()
+		source := fmt.Sprintf(`type Test {
+  pub base(build: String!): Container! {
+    container
+      .from(%q)
+      .withEnvVariable("SEED", %q)
+      .withLabel("build", build)
+      .withExec(%s)
+  }
+}
+`, alpineImage, seed, random("/first"))
+
+		serve := func(client *dagger.Client) {
+			t.Helper()
+			mod := core.NewQuery(client).Directory().
+				WithNewFile("dagger.json", dangModuleConfig("test", "")).
+				WithNewFile("main.dang", source)
+			require.NoError(t, mod.AsModuleSource().AsModule().Serve(ctx))
+		}
+		// A command on the function's result, of which a session reads a label
+		// alone, which runs no command.
+		onPending := func(client *dagger.Client, selection string) {
+			t.Helper()
+			_, err := testutil.QueryWithClient[struct{}](client, t, fmt.Sprintf(
+				`{test{base(build: "1"){withExec(args: ["sh", "-c", "printf 'ran-%%s\\n' \"$SEED\" >&2"]){%s}}}}`,
+				selection), nil)
+			require.NoError(t, err)
+		}
+
+		type outputs struct{ First, Second, Third, Label string }
+		build := func(client *dagger.Client, label string) (out outputs) {
+			t.Helper()
+			serve(client)
+
+			res, err := testutil.QueryWithClient[struct {
+				Test struct {
+					Base struct {
+						File     struct{ Contents string }
+						WithExec struct {
+							Label string
+							File  struct{ ID, Contents string }
+						}
+					}
+				}
+			}](client, t, fmt.Sprintf(`{test{base(build: %q){
+				file(path: "/first"){contents}
+				withExec(args: %s){label(name: "build") file(path: "/second"){id contents}}
+			}}}`, label, random("/second")), nil)
+			require.NoError(t, err)
+			base := res.Test.Base
+			out.First = base.File.Contents
+			out.Second = base.WithExec.File.Contents
+			out.Label = base.WithExec.Label
+
+			third, err := core.NewQuery(client).Container().From(alpineImage).
+				WithFile("/second", core.Ref[*core.File](core.NewQuery(client), core.ID(base.WithExec.File.ID))).
+				WithExec([]string{"sh", "-c", "cat /second; head -c 16 /dev/urandom | od -An -tx1"}).
+				Stdout(ctx)
+			require.NoError(t, err)
+			out.Third = third
+			return out
+		}
+
+		upA, tunnelA, a := startEngine(c, ctx, t, stateKey, engineWithPersistenceTestGC(ctx, t))
+		t.Cleanup(func() { stopEngine(ctx, t, upA, tunnelA, a) })
+		first := build(a, "1")
+		require.Equal(t, "1", first.Label)
+		onPending(a, `label(name: "build")`)
+		stopEngine(ctx, t, upA, tunnelA, a)
+		upA, tunnelA, a = nil, nil, nil
+
+		upB := devEngineContainerAsService(devEngineContainerWithStateKey(c, stateKey, engineWithPersistenceTestGC(ctx, t)))
+		tunnelB, endpoint, err := startTunnelURL(ctx, core.NewQuery(c), upB, 0, "tcp")
+		require.NoError(t, err)
+		var b *dagger.Client
+		t.Cleanup(func() { stopEngine(ctx, t, upB, tunnelB, b) })
+
+		// This session calls a later command on the pending one, which runs
+		// both. The output is the first one's to show.
+		traced, sink := connectWithTrace(ctx, t, engineconn.Config{RunnerHost: endpoint})
+		serve(traced)
+		onPending(traced, `withExec(args: ["true"]){sync}`)
+		require.NoError(t, traced.Close())
+		calls := sink.shownSpans("Container.withExec")
+		require.Len(t, calls, 2)
+		under := sink.spansWithLog("ran-" + seed)
+		require.NotEmpty(t, under)
+		for _, id := range under {
+			require.Equal(t, hex.EncodeToString(calls[0].SpanId), id)
+		}
+
+		b, err = dagger.Connect(ctx, dagger.WithRunnerHost(endpoint), dagger.WithLogOutput(testutil.ClientLogOutput(t)))
+		require.NoError(t, err)
+		second := build(b, "2")
+		first.Label = "2"
+		require.Equal(t, first, second)
 	})
 }

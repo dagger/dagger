@@ -279,6 +279,10 @@ func (container *Container) terminal(
 			Stderr:      term.Stderr,
 			ResizeCh:    term.ResizeCh,
 			Interactive: true,
+			// The shell of a failed exec is for looking at what the command
+			// left. It doesn't serve the image's ports, and a health check
+			// that failed would end it and replace the command's error.
+			SkipHealthcheck: execErr != nil,
 		},
 	)
 	if err != nil {

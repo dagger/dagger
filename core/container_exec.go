@@ -133,6 +133,11 @@ type ContainerExecState struct {
 	// (dagql.CurrentReadScope), captured and carried like callerRecipe
 	// (ExecutionMetadata.ReadScope).
 	readScope dagql.ReadScope
+
+	// shownCall is the call the session sees for the exec when another call
+	// set it up in its place (ContextWithShownExecCall), captured and carried
+	// like callerRecipe (ExecutionMetadata.ShownCallDigest).
+	shownCall digest.Digest
 }
 
 type ContainerExecLazy struct {
@@ -314,6 +319,22 @@ func (lazy *ContainerExecLazy) persisted(enc *dagql.PersistEncodeContext) (persi
 	}, nil
 }
 
+type shownExecCallKey struct{}
+
+// ContextWithShownExecCall names the call that the session sees for an exec set
+// up under ctx, when another call sets it up in its place. The exec's resource
+// readings go to the named call, whose row shows them. The exec is still the
+// other call's for all else: its cache entry, its exec.run span and its
+// identity.
+func ContextWithShownExecCall(ctx context.Context, call digest.Digest) context.Context {
+	return context.WithValue(ctx, shownExecCallKey{}, call)
+}
+
+func shownExecCall(ctx context.Context) digest.Digest {
+	call, _ := ctx.Value(shownExecCallKey{}).(digest.Digest)
+	return call
+}
+
 func copyExecInputMetadata(input *engineutil.ExecutionMetadata) *engineutil.ExecutionMetadata {
 	if input == nil {
 		return nil
@@ -363,6 +384,7 @@ func (state *ContainerExecState) runMetadata(
 	// Same in-process pattern: the calls a process in the exec makes through
 	// its nested client name the exec's call as their caller.
 	execMD.CallerRecipe = state.callerRecipe
+	execMD.ShownCallDigest = state.shownCall
 	execMD.ReadScope = state.readScope
 	// Unlike the two above, which name the call that set the exec up, this is
 	// the work that runs it: a lazy evaluation, or a function runtime's run,
@@ -1519,6 +1541,7 @@ func (container *Container) WithExec(
 		EngineWork:     functionCall.EngineWork() || IsEngineWork(ctx),
 		originalExecMD: copyExecInputMetadata(execMD),
 		callerRecipe:   dagql.CallerRecipe(ctx),
+		shownCall:      shownExecCall(ctx),
 		readScope:      dagql.CurrentReadScope(ctx),
 	}
 	container.Lazy = &ContainerExecLazy{State: state}

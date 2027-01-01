@@ -308,7 +308,7 @@ func aroundFuncTelemetry(
 		)
 
 		defer endCallSpan(ctx, span, spanEndError(err), end)
-		span.SetAttributes(callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, cached)...)
+		span.SetAttributes(callEndAttrs(ctx, span, req, report.ReuseDeclined(), res, shownCached(cached, report))...)
 		logResult(ctx, res, req.ResultCall)
 	}
 }
@@ -954,13 +954,37 @@ func callEndAttrs(ctx context.Context, span trace.Span, req *dagql.CallRequest, 
 	// it would join the request to a result no other call may be answered
 	// with.
 	if span.IsRecording() && !reuseDeclined {
-		attrs = dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
+		attrs = appendCallContentDigestAttr(ctx, attrs, req, res)
 	}
 	attrs = appendPendingAttrs(attrs, res)
 	attrs = appendCacheEvidenceAttrs(ctx, attrs, req.CacheEvidence, res)
 	attrs = appendCallExtrasAttr(ctx, attrs, req, reuseDeclined)
 	attrs = appendFollowsFromInputsAttr(attrs, req)
 	return appendReuseDeclinedAttr(attrs, reuseDeclined)
+}
+
+// shownCached is whether a call's span shows it as cached: when the call was a
+// cache hit, and when a hit answered it (dagql.AnsweredBy), so that it did no
+// work of its own though its result is new.
+func shownCached(cached bool, report *dagql.CallReport) bool {
+	return cached || report.AnsweredFromCache()
+}
+
+// appendCallContentDigestAttr stamps the content-preferred digest of a call's
+// span. A withExec on a container with image metadata runs its command as a
+// withExec of the container without it, and returns that result with the
+// metadata set again (ImageMetadataFromField). Its span takes the digest of the
+// withExec that ran the command, which is the one the execution records
+// (SetExecutionIdentity), so that a reader can pair a cached call with the
+// execution it stands for. The returned result says which call that was, so a
+// hit of the whole chain, which runs no resolver, reports it too.
+func appendCallContentDigestAttr(ctx context.Context, attrs []attribute.KeyValue, req *dagql.CallRequest, res dagql.AnyResult) []attribute.KeyValue {
+	if req.ResultCall != nil && req.ResultCall.Module == nil && req.ReceiverTypeName == "Container" && req.Field == "withExec" {
+		if dig, ok := dagql.StoodForContentPreferredDigest(ctx, res, "withExec"); ok {
+			return append(attrs, attribute.String(telemetryattrs.DagContentPreferredDigestAttr, dig.String()))
+		}
+	}
+	return dagql.AppendContentPreferredDigestAttr(ctx, attrs, req.ResultCall, res)
 }
 
 // appendCallExtrasAttr stamps the extra digests of the call's own request

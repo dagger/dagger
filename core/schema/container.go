@@ -149,14 +149,14 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				),
 			),
 
-		dagql.NodeFunc("rootfs", s.rootfs).FollowsFromInputs().
+		dagql.NodeFunc("rootfs", runsBelowImageMetadata(s.rootfs)).FollowsFromInputs().
 			Doc(`Return a snapshot of the container's root filesystem. The snapshot can be modified then written back using withRootfs. Use that method for filesystem modifications.`),
-		dagql.NodeFunc("withRootfs", s.withRootfs).FollowsFromInputs().
+		dagql.NodeFunc("withRootfs", runsBelowImageMetadata(containerResult(s.withRootfs))).FollowsFromInputs().
 			Doc(`Change the container's root filesystem. The previous root filesystem will be lost.`).
 			Args(
 				dagql.Arg("directory").Doc("The new root filesystem."),
 			),
-		dagql.NodeFunc("directory", s.directory).FollowsFromInputs().
+		dagql.NodeFunc("directory", runsBelowImageMetadata(s.directory)).FollowsFromInputs().
 			Doc(`Retrieve a directory from the container's root filesystem`,
 				`Mounts are included.`).
 			Args(
@@ -166,7 +166,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("resolveBrokenSymlinks").Doc(`Repair symlinks that directory selection would break. Resolve targets across the root filesystem and directory or file mounts. Preserve working relative links and links that already have no target. Cache, volume, tmpfs, secret, and socket mounts cause an error if selection, a resolved link, or mount target resolution needs their contents.`).View(AfterVersion("v1.0.0-beta.26")),
 			),
 
-		dagql.NodeFunc("file", s.file).FollowsFromInputs().
+		dagql.NodeFunc("file", runsBelowImageMetadata(s.file)).FollowsFromInputs().
 			Doc(`Retrieves a file at the given path.`, `Mounts are included.`).
 			Args(
 				dagql.Arg("path").Doc(`The path of the file to retrieve (e.g., "./README.md").`),
@@ -425,7 +425,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 		dagql.NodeFunc("mounts", s.mounts).
 			Doc(`Retrieves the list of paths where a directory is mounted.`),
 
-		dagql.NodeFunc("withMountedDirectory", s.withMountedDirectory).FollowsFromInputs().
+		dagql.NodeFunc("withMountedDirectory", runsBelowImageMetadata(containerResult(s.withMountedDirectory))).FollowsFromInputs().
 			Doc(`Retrieves this container plus a directory mounted at the given path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the mounted directory (e.g., "/mnt/directory").`),
@@ -440,7 +440,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
 
-		dagql.NodeFunc("withMountedFile", s.withMountedFile).FollowsFromInputs().
+		dagql.NodeFunc("withMountedFile", runsBelowImageMetadata(containerResult(s.withMountedFile))).FollowsFromInputs().
 			Doc(`Retrieves this container plus a file mounted at the given path.`).
 			Args(
 				dagql.Arg("path").Doc(`Location of the mounted file (e.g., "/tmp/file.txt").`),
@@ -559,7 +559,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo").`),
 			),
 
-		dagql.NodeFunc("withFile", s.withFile).FollowsFromInputs().
+		dagql.NodeFunc("withFile", runsBelowImageMetadata(s.withFile)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Return a container snapshot with a file added`).
 			Args(
@@ -574,7 +574,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
 			),
 
-		dagql.NodeFunc("withoutFile", s.withoutFile).FollowsFromInputs().
+		dagql.NodeFunc("withoutFile", runsBelowImageMetadata(s.withoutFile)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Retrieves this container with the file at the given path removed.`).
 			Args(
@@ -583,7 +583,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
 			),
 
-		dagql.NodeFunc("withoutFiles", s.withoutFiles).FollowsFromInputs().
+		dagql.NodeFunc("withoutFiles", runsBelowImageMetadata(s.withoutFiles)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Return a new container spanshot with specified files removed`).
 			Args(
@@ -592,7 +592,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
 			),
 
-		dagql.NodeFunc("withFiles", s.withFiles).FollowsFromInputs().
+		dagql.NodeFunc("withFiles", runsBelowImageMetadata(s.withFiles)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Retrieves this container plus the contents of the given files copied to the given path.`).
 			Args(
@@ -607,7 +607,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
 			),
 
-		dagql.NodeFunc("withNewFile", s.withNewFile).FollowsFromInputs().
+		dagql.NodeFunc("withNewFile", runsBelowImageMetadata(s.withNewFile)).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`Return a new container snapshot, with a file added to its filesystem with text content`).
@@ -624,7 +624,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
 						`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
 			),
-		dagql.NodeFunc("withNewFile", s.withNewFileLegacy).FollowsFromInputs().
+		dagql.NodeFunc("withNewFile", runsBelowImageMetadata(s.withNewFileLegacy)).FollowsFromInputs().
 			View(BeforeVersion("v0.12.0")).
 			Doc(`Retrieves this container plus a new file written at the given path.`).
 			Args(
@@ -636,7 +636,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 					`If the group is omitted, it defaults to the same as the user.`),
 			),
 
-		dagql.NodeFunc("withDirectory", s.withDirectory).FollowsFromInputs().
+		dagql.NodeFunc("withDirectory", runsBelowImageMetadata(s.withDirectory)).FollowsFromInputs().
 			IsPersistable().
 			View(AllVersion).
 			Doc(`Return a new container snapshot, with a directory added to its filesystem`).
@@ -656,7 +656,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("permissions").View(AfterVersion("v0.21.0")),
 			),
 
-		dagql.NodeFunc("withoutDirectory", s.withoutDirectory).FollowsFromInputs().
+		dagql.NodeFunc("withoutDirectory", runsBelowImageMetadata(s.withoutDirectory)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Return a new container snapshot, with a directory removed from its filesystem`).
 			Args(
@@ -689,7 +689,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("err").Doc(`Message of the error to raise. If empty, the error will be ignored.`),
 			),
 
-		dagql.NodeFuncWithDynamicInputs("withExec", s.withExec, s.withExecDynamicInputs).
+		dagql.NodeFuncWithDynamicInputs("withExec", runsBelowImageMetadata(s.withExec), s.withExecDynamicInputs).
 			IsPersistable().
 			View(AllVersion).
 			Doc(`Execute a command in the container, and return a new snapshot of the container state after execution.`).
@@ -776,7 +776,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Doc(`The exit code of the last executed command`,
 				`Returns an error if no command was executed`),
 
-		dagql.NodeFunc("withSymlink", s.withSymlink).FollowsFromInputs().
+		dagql.NodeFunc("withSymlink", runsBelowImageMetadata(s.withSymlink)).FollowsFromInputs().
 			IsPersistable().
 			Doc(`Return a snapshot with a symlink`).
 			Args(
@@ -785,6 +785,15 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 				dagql.Arg("expand").Doc(
 					`Replace "${VAR}" or "$VAR" in the value of path according to the current `+
 						`environment variables defined in the container (e.g. "/$VAR/foo.txt").`),
+			),
+
+		// A command, and a write of files, is made below the calls that set only
+		// image metadata, and this gives its result what they set.
+		dagql.NodeFunc(core.ImageMetadataFromField, s.withImageMetadataFrom).FollowsFromInputs().
+			StandsForReceiver().
+			Doc(`(Internal-only) Retrieves this container with the image metadata of another.`).
+			Args(
+				dagql.Arg("container").Doc(`The container whose image metadata to take.`),
 			),
 
 		dagql.NodeFunc("withAnnotation", s.withAnnotation).FollowsFromInputs().
@@ -1112,7 +1121,7 @@ func (s *containerSchema) Install(srv *dagql.Server) {
 			Doc(`Return the configured shell command. Defaults to ["sh"].`).
 			Args(dagql.Arg("batch").Doc(`Return the batch command instead of the interactive command.`)),
 
-		dagql.NodeFunc("withRun", s.withRun).
+		dagql.NodeFunc("withRun", runsBelowImageMetadata(s.withRun)).
 			View(AfterVersion("v1.0.0-0")).
 			IsPersistable().
 			Doc(`Execute a script with the configured batch shell and return the modified container.`).
@@ -1927,6 +1936,15 @@ type containerExecArgs struct {
 	Reproducible bool `default:"false"`
 }
 
+// usesEntrypoint reports whether the command is prefixed with the entrypoint,
+// which the deprecated skipEntrypoint decides where it is given.
+func (args containerExecArgs) usesEntrypoint() bool {
+	if args.SkipEntrypoint != nil {
+		return !*args.SkipEntrypoint
+	}
+	return args.UseEntrypoint
+}
+
 func (s *containerSchema) withError(ctx context.Context, parent dagql.ObjectResult[*core.Container], args struct{ Err string }) (inst dagql.ObjectResult[*core.Container], rerr error) {
 	if args.Err == "" {
 		return parent, nil
@@ -2013,9 +2031,7 @@ func (s *containerSchema) withExec(ctx context.Context, parent dagql.ObjectResul
 		return inst, fmt.Errorf("failed to get server: %w", err)
 	}
 
-	if args.SkipEntrypoint != nil {
-		args.UseEntrypoint = !*args.SkipEntrypoint
-	}
+	args.UseEntrypoint = args.usesEntrypoint()
 	args.ExperimentalPrivilegedNesting, err = execNesting(core.Supports(ctx, defaultNestingVersion), args)
 	if err != nil {
 		return inst, err
@@ -2256,6 +2272,11 @@ func (s *containerSchema) withEntrypoint(ctx context.Context, parent dagql.Objec
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Resetting the default arguments forgets that any were set, as the lazy
+	// operation does.
+	if !args.KeepDefaultArgs {
+		ctr.DefaultArgs = false
 	}
 	if parentPendingLazy {
 		ctr.Lazy = &core.ContainerWithEntrypointLazy{
@@ -2948,6 +2969,38 @@ func (s *containerSchema) withAnnotation(ctx context.Context, parent dagql.Objec
 		Parent:    parent,
 		Name:      args.Name,
 		Value:     args.Value,
+	}
+	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
+		return nil, err
+	}
+	return ctr, nil
+}
+
+type containerWithImageMetadataFromArgs struct {
+	Container core.ContainerID
+}
+
+func (s *containerSchema) withImageMetadataFrom(ctx context.Context, parent dagql.ObjectResult[*core.Container], args containerWithImageMetadataFromArgs) (*core.Container, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get server: %w", err)
+	}
+	source, err := args.Container.Load(ctx, srv)
+	if err != nil {
+		return nil, fmt.Errorf("load the container to take image metadata from: %w", err)
+	}
+	if err := evaluateContainerMetadata(ctx, source); err != nil {
+		return nil, err
+	}
+	ctr, parentPendingLazy, err := cloneContainerForSchemaChild(ctx, parent)
+	if err != nil {
+		return nil, err
+	}
+	ctr.CopyImageMetadata(source.Self())
+	ctr.Lazy = &core.ContainerWithImageMetadataFromLazy{
+		LazyState: core.NewLazyState(),
+		Parent:    parent,
+		Source:    source,
 	}
 	if err := evaluateOverBuiltParent(ctx, ctr, parentPendingLazy); err != nil {
 		return nil, err

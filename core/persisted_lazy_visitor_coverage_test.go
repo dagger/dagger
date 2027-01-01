@@ -85,6 +85,7 @@ var persistedLazyPayloadTypes = map[string]map[string]any{
 		"withGpu":                           persistedContainerSetGPUsLazy{},
 		"experimentalWithGpu":               persistedContainerSetGPUsLazy{},
 		"experimentalWithAllGpus":           persistedContainerSetGPUsLazy{},
+		"__withImageMetadataFrom":           persistedContainerWithImageMetadataFromLazy{},
 		"withAnnotation":                    persistedContainerWithAnnotationLazy{},
 		"withoutAnnotation":                 persistedContainerWithoutAnnotationLazy{},
 		"withSecretVariable":                persistedContainerWithSecretVariableLazy{},

@@ -305,6 +305,14 @@ type ContainerWithAnnotationLazy struct {
 	Value  string
 }
 
+// ContainerWithImageMetadataFromLazy gives Parent the image metadata of Source
+// (CopyImageMetadata).
+type ContainerWithImageMetadataFromLazy struct {
+	LazyState
+	Parent dagql.ObjectResult[*Container]
+	Source dagql.ObjectResult[*Container]
+}
+
 type ContainerWithoutAnnotationLazy struct {
 	LazyState
 	Parent dagql.ObjectResult[*Container]
@@ -826,6 +834,11 @@ type persistedContainerWithAnnotationLazy struct {
 	Value          string `json:"value"`
 }
 
+type persistedContainerWithImageMetadataFromLazy struct {
+	ParentResultID uint64 `json:"parentResultID"`
+	SourceResultID uint64 `json:"sourceResultID"`
+}
+
 type persistedContainerWithoutAnnotationLazy struct {
 	ParentResultID uint64 `json:"parentResultID"`
 	Name           string `json:"name"`
@@ -1212,6 +1225,27 @@ func CloneContainerMounts(ctx context.Context, mounts ContainerMounts) (Containe
 func (container *Container) CloneConfigOf(parent *Container) {
 	container.Config = CloneContainerImageConfig(parent.Config)
 	container.configShared = true
+}
+
+// CopyImageMetadata gives the container what src has of everything that a call
+// that sets only image metadata writes: the labels, annotations, ports,
+// healthcheck, entrypoint, default arguments and default terminal command.
+func (container *Container) CopyImageMetadata(src *Container) {
+	cfg := CloneContainerImageConfig(src.Config)
+	container.Config.Labels = cfg.Labels
+	container.Config.ExposedPorts = cfg.ExposedPorts
+	container.Config.Healthcheck = cfg.Healthcheck
+	container.Config.Entrypoint = cfg.Entrypoint
+	container.Config.Cmd = cfg.Cmd
+	container.DefaultArgs = src.DefaultArgs
+	container.DefaultTerminalCmd = src.DefaultTerminalCmd
+	container.Annotations = slices.Clone(src.Annotations)
+	container.Ports = slices.Clone(src.Ports)
+	// Most of those calls clear the image reference, and no call sets one
+	// again, so a container that kept it takes src's.
+	if container.ImageRef != "" {
+		container.ImageRef = src.ImageRef
+	}
 }
 
 func CloneContainerImageConfig(cfg dockerspec.DockerOCIImageConfig) dockerspec.DockerOCIImageConfig {
@@ -3285,6 +3319,57 @@ func (lazy *ContainerWithAnnotationLazy) EncodePersisted(ctx context.Context, en
 		ParentResultID: parentID,
 		Name:           lazy.Name,
 		Value:          lazy.Value,
+	})
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) Evaluate(ctx context.Context, container *Container) error {
+	return container.evaluateAllLazyGroups(ctx, lazy)
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) ContainerLazyGroups(_ context.Context, ctr *Container, parts []dagql.PartKey) ([]dagql.LazyGroupKey, error) {
+	return templateAContainerGroups(ctr, parts)
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) EvaluateContainerGroup(ctx context.Context, container *Container, group dagql.LazyGroupKey) error {
+	return evaluateTemplateAContainerGroup(ctx, lazy, "Container.__withImageMetadataFrom", container, lazy.Parent, group, func(ctx context.Context) error {
+		cache, err := dagql.EngineCache(ctx)
+		if err != nil {
+			return err
+		}
+		if err := cache.EvaluateParts(ctx, lazy.Source, ContainerPartMetadata); err != nil {
+			return err
+		}
+		container.CopyImageMetadata(lazy.Source.Self())
+		return nil
+	})
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) AttachDependencies(ctx context.Context, attach func(dagql.AnyResult) (dagql.AnyResult, error)) ([]dagql.AnyResult, error) {
+	parent, err := attachContainerResult(attach, lazy.Parent, "attach container __withImageMetadataFrom parent")
+	if err != nil {
+		return nil, err
+	}
+	source, err := attachContainerResult(attach, lazy.Source, "attach container __withImageMetadataFrom source")
+	if err != nil {
+		return nil, err
+	}
+	lazy.Parent = parent
+	lazy.Source = source
+	return []dagql.AnyResult{parent, source}, nil
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) EncodePersisted(ctx context.Context, enc *dagql.PersistEncodeContext) (json.RawMessage, error) {
+	parentID, err := encodePersistedObjectRef(enc, lazy.Parent, "container __withImageMetadataFrom parent")
+	if err != nil {
+		return nil, err
+	}
+	sourceID, err := encodePersistedObjectRef(enc, lazy.Source, "container __withImageMetadataFrom source")
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(persistedContainerWithImageMetadataFromLazy{
+		ParentResultID: parentID,
+		SourceResultID: sourceID,
 	})
 }
 
@@ -5384,6 +5469,24 @@ func decodePersistedContainerRecipe(
 			Parent:    parent,
 			Name:      persisted.Name,
 			Value:     persisted.Value,
+		}, nil
+	case "__withImageMetadataFrom":
+		var persisted persistedContainerWithImageMetadataFromLazy
+		if err := json.Unmarshal(payload, &persisted); err != nil {
+			return nil, fmt.Errorf("decode persisted container __withImageMetadataFrom lazy payload: %w", err)
+		}
+		parent, err := loadPersistedObjectResultByResultID[*Container](ctx, dec, persisted.ParentResultID, "container __withImageMetadataFrom parent")
+		if err != nil {
+			return nil, err
+		}
+		source, err := loadPersistedObjectResultByResultID[*Container](ctx, dec, persisted.SourceResultID, "container __withImageMetadataFrom source")
+		if err != nil {
+			return nil, err
+		}
+		return &ContainerWithImageMetadataFromLazy{
+			LazyState: NewLazyState(),
+			Parent:    parent,
+			Source:    source,
 		}, nil
 	case "withoutAnnotation":
 		var persisted persistedContainerWithoutAnnotationLazy

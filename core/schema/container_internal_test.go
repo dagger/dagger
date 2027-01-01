@@ -596,3 +596,54 @@ func TestWithImageConfigMetadataRejectsInvalidHealthcheckJSON(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "failed to decode healthcheck metadata")
 }
+
+// coreSchemaFixture is a server with the whole core schema, for a test whose
+// calls need no command to run.
+func coreSchemaFixture(t *testing.T) (context.Context, *dagql.Server) {
+	t.Helper()
+	return coreSchemaFixtureAt(t, "")
+}
+
+// coreSchemaFixtureAt is coreSchemaFixture as a client of the given view sees
+// it.
+func coreSchemaFixtureAt(t *testing.T, view call.View) (context.Context, *dagql.Server) {
+	t.Helper()
+	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{
+		ClientID:  "core-schema-fixture-client",
+		SessionID: "core-schema-fixture-session",
+	})
+	cache, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.CloseDiscardingPersistence()) })
+	ctx = dagql.ContextWithCache(ctx, cache)
+	server := &currentTypeDefsTestServer{platform: core.Platform{OS: "linux", Architecture: "amd64"}}
+	root := core.NewRoot(server)
+	ctx = core.ContextWithQuery(ctx, root)
+	base, err := NewCoreSchemaBase(ctx, server)
+	require.NoError(t, err)
+	dag, err := base.Fork(ctx, root, view)
+	require.NoError(t, err)
+	server.dag = dag
+	return dagql.ContextWithServer(ctx, dag), dag
+}
+
+// Setting an entrypoint resets the default arguments, and the record that any
+// were set, on a container that is already built too. A service of the container
+// then runs the entrypoint.
+func TestWithEntrypointResetsDefaultArgsOfBuiltContainer(t *testing.T) {
+	t.Parallel()
+	ctx, dag := coreSchemaFixture(t)
+
+	var svc dagql.ObjectResult[*core.Service]
+	require.NoError(t, dag.Select(ctx, dag.Root(), &svc,
+		dagql.Selector{Field: "container"},
+		dagql.Selector{Field: "withDefaultArgs", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"default"}},
+		}},
+		dagql.Selector{Field: "withEntrypoint", Args: []dagql.NamedInput{
+			{Name: "args", Value: dagql.ArrayInput[dagql.String]{"entrypoint"}},
+		}},
+		dagql.Selector{Field: "asService"},
+	))
+	require.Equal(t, []string{"entrypoint"}, svc.Self().Args)
+}

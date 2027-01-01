@@ -9,6 +9,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -19,14 +20,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,14 +41,21 @@ import (
 
 	"github.com/containerd/platforms"
 	engineconfig "github.com/dagger/dagger/engine/config"
+	"github.com/dagger/dagger/engine/telemetryattrs"
 	bkconfig "github.com/dagger/dagger/internal/buildkit/cmd/buildkitd/config"
 	resolverconfig "github.com/dagger/dagger/internal/buildkit/util/resolver/config"
+	telemetry "github.com/dagger/otel-go"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	digest "github.com/opencontainers/go-digest"
 	ocispecs "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
+	"github.com/vektah/gqlparser/v2/gqlerror"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
 
 	"dagger.io/dagger"
@@ -1439,6 +1451,322 @@ func (ContainerSuite) TestVolatileVariables(ctx context.Context, t *testctx.T) {
 
 		requireErrOut(t, err, `expand cannot be used with volatile env variable "RUN_ID"`)
 	})
+}
+
+// A new value of a label runs no command again: not the command after the
+// label, not the one after that, and not one on another container that a file of
+// the result was copied into. The container still has the new value.
+func (ContainerSuite) TestExecRunsBelowImageMetadata(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	// Each command's output is random, so two sessions share one only if the
+	// command ran once.
+	random := func(path string) []string {
+		return []string{"sh", "-c", "head -c 16 /dev/urandom | od -An -tx1 > " + path}
+	}
+	type outputs struct{ First, Second, Third, Label, ImageLabel, Mounts string }
+	build := func(label string) (out outputs) {
+		q := sdkcore.NewQuery(connect(ctx, t))
+		// Mounts are made again under the commands: of files, and of a cache
+		// volume with the volume's own owner and with an owner that has to be
+		// looked up.
+		owned := q.CacheVolume("owned-"+seed, sdkcore.CacheVolumeOpts{
+			Owner:   "1000:1000",
+			Sharing: sdkcore.CacheSharingModePrivate,
+		})
+		input := q.Directory().WithNewFile("f", seed).File("f")
+		ctr := q.Container().From(alpineImage).
+			WithEnvVariable("SEED", seed).
+			WithLabel("build", label).
+			// A write of files between the label and the command runs below the
+			// label too.
+			WithNewFile("/input", seed).
+			WithFiles("/inputs", []*sdkcore.File{input}).
+			WithMountedFiles("/mounted", []*sdkcore.File{input}).
+			WithMountedCache("/owned", owned).
+			WithMountedCache("/named", q.CacheVolume("named-"+seed), sdkcore.ContainerWithMountedCacheOpts{Owner: "nobody"}).
+			WithExec(random("/first")).
+			WithExec(random("/second"))
+		other := q.Container().From(alpineImage).
+			WithFile("/second", ctr.File("/second")).
+			WithExec(random("/third"))
+		var err error
+		out.First, err = ctr.File("/first").Contents(ctx)
+		require.NoError(t, err)
+		out.Second, err = other.File("/second").Contents(ctx)
+		require.NoError(t, err)
+		out.Third, err = other.File("/third").Contents(ctx)
+		require.NoError(t, err)
+		out.Label, err = ctr.Label(ctx, "build")
+		require.NoError(t, err)
+		out.Mounts, err = ctr.WithExec([]string{"sh", "-c", "stat -c %u /owned /named && cat /mounted/f"}).Stdout(ctx)
+		require.NoError(t, err)
+		// The image that is made of the result has the label too.
+		out.ImageLabel, err = q.Container().Import(ctr.AsTarball()).Label(ctx, "build")
+		require.NoError(t, err)
+		return out
+	}
+
+	first := build("1")
+	require.Equal(t, "1", first.Label)
+	require.Equal(t, "1", first.ImageLabel)
+	require.Equal(t, "1000\n65534\n"+seed, first.Mounts)
+	second := build("2")
+	first.Label, first.ImageLabel = "2", "2"
+	require.Equal(t, first, second)
+}
+
+// The entrypoint and the shell are image metadata too, except to a command that
+// is made of them. Such a command finds what it reads behind the metadata that
+// an earlier command's result took from the caller's container, so it also runs
+// once for every value of a label, and again for another entrypoint.
+func (ContainerSuite) TestExecReadsCommandBelowImageMetadata(ctx context.Context, t *testctx.T) {
+	seed := rand.Text()
+	random := "head -c 16 /dev/urandom | od -An -tx1"
+	type outputs struct {
+		Own, Entrypoint, Script, Label string
+		Set                            []string
+	}
+	build := func(label string, entrypoint ...string) (out outputs) {
+		ctr := sdkcore.NewQuery(connect(ctx, t)).Container().From(alpineImage).
+			WithEnvVariable("SEED", seed).
+			WithEntrypoint(entrypoint).
+			WithShell([]string{"sh", "-c"}).
+			WithLabel("build", label).
+			WithExec([]string{"sh", "-c", random + " > /own"}).
+			WithExec([]string{random + " > /entrypoint"}, sdkcore.ContainerWithExecOpts{UseEntrypoint: true}).
+			WithRun(random + " > /script")
+		var err error
+		out.Own, err = ctr.File("/own").Contents(ctx)
+		require.NoError(t, err)
+		out.Entrypoint, err = ctr.File("/entrypoint").Contents(ctx)
+		require.NoError(t, err)
+		out.Script, err = ctr.File("/script").Contents(ctx)
+		require.NoError(t, err)
+		out.Label, err = ctr.Label(ctx, "build")
+		require.NoError(t, err)
+		out.Set, err = ctr.Entrypoint(ctx)
+		require.NoError(t, err)
+		return out
+	}
+
+	first := build("1", "sh", "-c")
+	require.Equal(t, "1", first.Label)
+	require.Equal(t, []string{"sh", "-c"}, first.Set)
+	relabeled := build("2", "sh", "-c")
+	first.Label = "2"
+	require.Equal(t, first, relabeled)
+	other := build("2", "sh", "-e", "-c")
+	require.Equal(t, []string{"sh", "-e", "-c"}, other.Set)
+	require.Equal(t, first.Own, other.Own, "the command with its own args doesn't read the entrypoint")
+	require.NotEqual(t, first.Entrypoint, other.Entrypoint)
+}
+
+// A command that runs below image metadata shows in the trace as the call that
+// the session made: as cached where the command did not run, with the digest of
+// the run that it stands for, with the command's memory readings, and with the
+// output and the error of a command that fails. The command also shows there in
+// a session that a cache hit answers, where it first runs for a call after it.
+func (ContainerSuite) TestExecBelowImageMetadataTrace(ctx context.Context, t *testctx.T) {
+	base := func(c *dagger.Client, seed, label string) *sdkcore.Container {
+		return sdkcore.NewQuery(c).Container().From(alpineImage).
+			WithEnvVariable("SEED", seed).
+			WithLabel("build", label)
+	}
+
+	t.Run("cached", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		run := func(label string, configs ...engineconn.Config) (exec, script *tracepb.Span) {
+			c, sink := connectWithTrace(ctx, t, configs...)
+			_, err := base(c, seed, label).WithExec([]string{"true"}).Sync(ctx)
+			require.NoError(t, err)
+			_, err = base(c, seed, label).WithRun("echo script").Sync(ctx)
+			require.NoError(t, err)
+			require.NoError(t, c.Close())
+			// The script's own withExec comes after the session's.
+			execs, scripts := sink.shownSpans("Container.withExec"), sink.shownSpans("Container.withRun")
+			require.NotEmpty(t, execs)
+			require.Len(t, scripts, 1)
+			return execs[0], scripts[0]
+		}
+		cached := func(span *tracepb.Span) bool {
+			return spanAttr(span, telemetry.CachedAttr).GetBoolValue()
+		}
+		digest := func(span *tracepb.Span) string {
+			return spanAttr(span, telemetryattrs.DagContentPreferredDigestAttr).GetStringValue()
+		}
+
+		readings, peakMemoryCalls := receivePeakMemory(t)
+		first, script := run("1", readings)
+		require.False(t, cached(first))
+		require.False(t, cached(script))
+		require.NotEmpty(t, digest(first))
+		// The readings of the command that ran name the session's call.
+		require.Contains(t, peakMemoryCalls(), spanAttr(first, telemetry.DagDigestAttr).GetStringValue())
+		// A new value of the label, then the same one again.
+		for _, label := range []string{"2", "2"} {
+			again, script := run(label)
+			require.True(t, cached(again))
+			require.True(t, cached(script))
+			require.Equal(t, digest(first), digest(again))
+		}
+	})
+
+	// The output is not in the command's args.
+	fail := []string{"sh", "-c", `printf 'ran-%s\n' "$SEED" >&2; exit 3`}
+	// The failing command is that of the oldest of the session's calls of the
+	// given name.
+	requireShownUnderIt := func(t *testctx.T, sink *agentTraceSink, name, seed string, failure error) {
+		calls := sink.shownSpans(name)
+		require.NotEmpty(t, calls)
+		span := hex.EncodeToString(calls[0].SpanId)
+		require.ErrorContains(t, failure, span)
+		// The error's path names no call that the session didn't make.
+		var pathErr *gqlerror.Error
+		require.ErrorAs(t, failure, &pathErr)
+		require.NotEmpty(t, pathErr.Path)
+		require.NotContains(t, pathErr.Path.String(), "__")
+		under := sink.spansWithLog("ran-" + seed)
+		require.NotEmpty(t, under)
+		for _, id := range under {
+			require.Equal(t, span, id)
+		}
+	}
+
+	t.Run("failed command", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		c, sink := connectWithTrace(ctx, t)
+		_, failure := base(c, seed, "1").WithExec(fail).Sync(ctx)
+		require.Error(t, failure)
+		require.NoError(t, c.Close())
+		requireShownUnderIt(t, sink, "Container.withExec", seed, failure)
+	})
+
+	t.Run("failed command that another session left pending", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		// This session reads the label alone, which runs no command, and stays.
+		_, err := base(connect(ctx, t), seed, "1").WithExec(fail).Label(ctx, "build")
+		require.NoError(t, err)
+
+		c, sink := connectWithTrace(ctx, t)
+		_, failure := base(c, seed, "1").WithExec(fail).WithExec([]string{"true"}).Sync(ctx)
+		require.Error(t, failure)
+		require.NoError(t, c.Close())
+		requireShownUnderIt(t, sink, "Container.withExec", seed, failure)
+	})
+
+	// A script's command is run below two calls made to run below: withRun and
+	// its withExec. The shell stays under the first and not under the second.
+	t.Run("failed script that another session left pending", func(ctx context.Context, t *testctx.T) {
+		seed := rand.Text()
+		script := func(c *dagger.Client) *sdkcore.Container {
+			return sdkcore.NewQuery(c).Container().From(alpineImage).
+				WithEnvVariable("SEED", seed).
+				WithShell([]string{"sh"}).
+				WithLabel("build", "1").
+				WithRun(`printf 'ran-%s\n' "$SEED" >&2; exit 3`)
+		}
+		_, err := script(connect(ctx, t)).Label(ctx, "build")
+		require.NoError(t, err)
+
+		c, sink := connectWithTrace(ctx, t)
+		_, failure := script(c).WithExec([]string{"true"}).Sync(ctx)
+		require.Error(t, failure)
+		require.NoError(t, c.Close())
+		requireShownUnderIt(t, sink, "Container.withRun", seed, failure)
+	})
+}
+
+// receivePeakMemory serves the metrics that a session with the returned config
+// forwards, and returns the calls that its readings of peak memory name.
+func receivePeakMemory(t *testctx.T) (engineconn.Config, func() []string) {
+	var mu sync.Mutex
+	var calls []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var export colmetricspb.ExportMetricsServiceRequest
+		body, err := io.ReadAll(r.Body)
+		if err == nil {
+			err = proto.Unmarshal(body, &export)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, resource := range export.ResourceMetrics {
+			for _, scope := range resource.ScopeMetrics {
+				for _, metric := range scope.Metrics {
+					if metric.Name != telemetry.MemoryPeakBytes {
+						continue
+					}
+					for _, point := range metric.GetGauge().GetDataPoints() {
+						for _, attr := range point.Attributes {
+							if attr.Key == telemetry.DagDigestAttr {
+								calls = append(calls, attr.Value.GetStringValue())
+							}
+						}
+					}
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	config := engineconn.Config{ExtraEnv: []string{"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=" + server.URL + "/v1/metrics"}}
+	return config, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+}
+
+// shownSpans returns the spans of the given name that the session shows, as they
+// ended, oldest first.
+func (sink *agentTraceSink) shownSpans(name string) []*tracepb.Span {
+	batches, _ := sink.capture()
+	ended := map[string]*tracepb.Span{}
+	for _, batch := range batches {
+		for _, resource := range batch.ResourceSpans {
+			for _, scope := range resource.ScopeSpans {
+				for _, span := range scope.Spans {
+					if span.Name == name && span.EndTimeUnixNano >= span.StartTimeUnixNano &&
+						!spanAttr(span, telemetry.UIInternalAttr).GetBoolValue() &&
+						!spanAttr(span, telemetry.UIPassthroughAttr).GetBoolValue() {
+						ended[string(span.SpanId)] = span
+					}
+				}
+			}
+		}
+	}
+	return slices.SortedFunc(maps.Values(ended), func(a, b *tracepb.Span) int {
+		return cmp.Compare(a.StartTimeUnixNano, b.StartTimeUnixNano)
+	})
+}
+
+// spansWithLog returns the IDs of the spans that the session's log records
+// holding text were written under.
+func (sink *agentTraceSink) spansWithLog(text string) (ids []string) {
+	_, batches := sink.capture()
+	for _, batch := range batches {
+		for _, resource := range batch.ResourceLogs {
+			for _, scope := range resource.ScopeLogs {
+				for _, record := range scope.LogRecords {
+					if strings.Contains(record.GetBody().GetStringValue(), text) {
+						ids = append(ids, hex.EncodeToString(record.SpanId))
+					}
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func spanAttr(span *tracepb.Span, key string) *commonpb.AnyValue {
+	for _, attr := range span.Attributes {
+		if attr.Key == key {
+			return attr.Value
+		}
+	}
+	return nil
 }
 
 func (ContainerSuite) TestLabel(ctx context.Context, t *testctx.T) {

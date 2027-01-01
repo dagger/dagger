@@ -404,6 +404,9 @@ type callReads struct {
 	// returned. A call that joined the call never ran it: if it is released, it
 	// makes the call itself, into the same callReads.
 	reuseDeclined bool
+	// answeredFromCache is whether the resolver of the call said a cache hit
+	// answered it (AnsweredBy), which the call that ran it learns.
+	answeredFromCache bool
 	// overMixed is whether the run of the call computed over a mixed run
 	// (cache_mixed_run.go), which every call that took its outcome learns.
 	overMixed bool

@@ -371,6 +371,7 @@ var persistedContainerRecipeVisitors = map[string]persistedLazyVisitor{
 	"withGpu":                  parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
 	"experimentalWithGpu":      parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
 	"experimentalWithAllGpus":  parentOnly(func(p *persistedContainerSetGPUsLazy) *uint64 { return &p.ParentResultID }),
+	"__withImageMetadataFrom":  parentAndSource("sourceResultID", func(p *persistedContainerWithImageMetadataFromLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithImageMetadataFromLazy) *uint64 { return &p.SourceResultID }),
 	"withAnnotation":           parentOnly(func(p *persistedContainerWithAnnotationLazy) *uint64 { return &p.ParentResultID }),
 	"withoutAnnotation":        parentOnly(func(p *persistedContainerWithoutAnnotationLazy) *uint64 { return &p.ParentResultID }),
 	"withSecretVariable":       parentAndSource("secretResultID", func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.ParentResultID }, func(p *persistedContainerWithSecretVariableLazy) *uint64 { return &p.SecretResultID }),

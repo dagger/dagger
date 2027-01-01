@@ -160,6 +160,7 @@ var (
 	_ LazyContainerParts = (*ContainerSetGPUsLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithAnnotationLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithoutAnnotationLazy)(nil)
+	_ LazyContainerParts = (*ContainerWithImageMetadataFromLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithSecretVariableLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithoutSecretVariableLazy)(nil)
 	_ LazyContainerParts = (*ContainerWithServiceBindingLazy)(nil)
@@ -272,6 +273,10 @@ func (lazy *ContainerSetGPUsLazy) ContainerLazyParent() dagql.ObjectResult[*Cont
 }
 
 func (lazy *ContainerWithAnnotationLazy) ContainerLazyParent() dagql.ObjectResult[*Container] {
+	return lazy.Parent
+}
+
+func (lazy *ContainerWithImageMetadataFromLazy) ContainerLazyParent() dagql.ObjectResult[*Container] {
 	return lazy.Parent
 }
 

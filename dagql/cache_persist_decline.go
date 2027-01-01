@@ -11,9 +11,10 @@ type persistDeclineKey struct{}
 
 // persistDecline records that a call's resolver declined to persist its
 // result, whether it also bound the result to its session (BindToSession),
-// and whether it declined to have the result reused (DeclineReuse).
+// whether it declined to have the result reused (DeclineReuse), and whether
+// it said a cache hit answered it (AnsweredBy).
 type persistDecline struct {
-	declined, bound, reuseDeclined atomic.Bool
+	declined, bound, reuseDeclined, answeredFromCache atomic.Bool
 	// raise runs once, when the resolver first declines reuse: it releases
 	// the callers that joined the call, which can't be answered with a result
 	// of its own. Set before the resolver runs.
@@ -46,6 +47,26 @@ func (d *persistDecline) isDeclined() bool { return d != nil && d.declined.Load(
 func (d *persistDecline) isReuseDeclined() bool { return d != nil && d.reuseDeclined.Load() }
 
 func (d *persistDecline) isBound() bool { return d != nil && d.bound.Load() }
+
+func (d *persistDecline) isAnsweredFromCache() bool {
+	return d != nil && d.answeredFromCache.Load()
+}
+
+// AnsweredBy tells the call whose resolver runs under ctx that res, the result
+// of a call the resolver made, did the call's work: when res was a cache hit
+// with nothing left to run, the call is shown as cached. A hit inside a
+// resolver marks nothing by itself, because only the resolver knows whether
+// the rest of what it did was work too.
+//
+// Like DeclinePersistence, it must be called with the resolver's own context,
+// and does nothing outside a resolver the cache runs.
+func AnsweredBy(ctx context.Context, res AnyResult) {
+	d, _ := ctx.Value(persistDeclineKey{}).(*persistDecline)
+	if d == nil || res == nil || !res.HitCache() || HasPendingLazyComputation(res) {
+		return
+	}
+	d.answeredFromCache.Store(true)
+}
 
 // DeclinePersistence asks the cache not to persist the result of the call
 // whose resolver runs under ctx, as if its field weren't persistable: the

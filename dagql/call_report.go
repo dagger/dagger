@@ -12,7 +12,8 @@ import (
 // made together can share a request, which the cache neither copies nor locks,
 // so the cache writes none of what the invocation reports into it.
 type CallReport struct {
-	reuseDeclined atomic.Bool
+	reuseDeclined     atomic.Bool
+	answeredFromCache atomic.Bool
 }
 
 // NewCallReport returns the report of one call.
@@ -24,6 +25,12 @@ func NewCallReport() *CallReport {
 // result (DeclineReuse), whatever the call then returned.
 func (r *CallReport) ReuseDeclined() bool {
 	return r != nil && r.reuseDeclined.Load()
+}
+
+// AnsweredFromCache reports whether the resolver of the call said a cache hit
+// answered it (AnsweredBy).
+func (r *CallReport) AnsweredFromCache() bool {
+	return r != nil && r.answeredFromCache.Load()
 }
 
 type callReportKey struct{}
