@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  Restoring an agent session no longer runs a tool's containers again when the tool returned a `Workspace` with only text changes
+  The changes are recorded as patches, as they already were for a tool that returns a `Changeset`. Patched files also get normal modes now: `Directory.withPatch` left every file it wrote writable by everyone.
+time: 2027-01-01T01:00:00Z
+custom:
+    Author: vito
+    PR: "15744"
