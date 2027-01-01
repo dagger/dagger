@@ -2257,6 +2257,11 @@ func (s *containerSchema) withEntrypoint(ctx context.Context, parent dagql.Objec
 	if err != nil {
 		return nil, err
 	}
+	// Resetting the default arguments forgets that any were set, as the lazy
+	// operation does.
+	if !args.KeepDefaultArgs {
+		ctr.DefaultArgs = false
+	}
 	if parentPendingLazy {
 		ctr.Lazy = &core.ContainerWithEntrypointLazy{
 			LazyState:       core.NewLazyState(),
