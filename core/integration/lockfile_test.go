@@ -884,6 +884,7 @@ func (LockfileSuite) TestDefaultNestedQuery(ctx context.Context, t *testctx.T) {
 	c := connect(ctx, t)
 
 	updated := workspaceBase(t, c).
+		WithNewFile("dagger.toml", "").
 		WithNewFile("query.graphql", containerFromQuery).
 		With(daggerExec("--silent", "query", "--doc", "query.graphql"))
 
@@ -893,6 +894,38 @@ func (LockfileSuite) TestDefaultNestedQuery(ctx context.Context, t *testctx.T) {
 	lockContents, err := updated.File("/work/dagger.lock").Contents(ctx)
 	require.NoError(t, err)
 	assertOCISHALockEntry(t, []byte(lockContents))
+}
+
+func (LockfileSuite) TestNoConfigDoesNotCreateLockfile(ctx context.Context, t *testctx.T) {
+	workdir := t.TempDir()
+	hostGitInit(t, workdir)
+	queryPath := writeContainerFromQuery(t, workdir)
+
+	out, err := hostDaggerExec(ctx, t, workdir, "--silent", "query", "--doc", queryPath)
+	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "3.")
+
+	_, err = os.Stat(filepath.Join(workdir, workspace.LockFileName))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func (LockfileSuite) TestExistingLockWithoutConfigIsRead(ctx context.Context, t *testctx.T) {
+	workdir := t.TempDir()
+	hostGitInit(t, workdir)
+	queryPath := writeContainerFromQuery(t, workdir)
+	lockContents := mustMarshalOCISHALock(t, "not-a-digest")
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workdir, workspace.LockFileName),
+		[]byte(lockContents),
+		0o600,
+	))
+
+	_, err := hostDaggerExec(ctx, t, workdir, "--silent", "query", "--doc", queryPath)
+	require.ErrorContains(t, err, `invalid lock digest "not-a-digest"`)
+
+	lockBytes, err := os.ReadFile(filepath.Join(workdir, workspace.LockFileName))
+	require.NoError(t, err)
+	require.Equal(t, lockContents, string(lockBytes))
 }
 
 func (LockfileSuite) TestDefaultModuleCall(ctx context.Context, t *testctx.T) {

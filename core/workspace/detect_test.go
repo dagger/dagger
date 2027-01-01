@@ -63,6 +63,22 @@ func TestDetectMissingConfigDoesNotChangeBoundary(t *testing.T) {
 	require.Equal(t, "app/dagger.lock", ws.LockFile)
 }
 
+func TestDetectWithoutConfigOrLockSelectsNoLockFile(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	existing := map[string]struct{}{
+		"/repo/.git": {},
+	}
+
+	ws, err := Detect(ctx, fakePathExists(existing), "/repo/app")
+	require.NoError(t, err)
+	require.Equal(t, "/repo", ws.Root)
+	require.Equal(t, "app", ws.Cwd)
+	require.Empty(t, ws.ConfigFile)
+	require.Empty(t, ws.LockFile)
+}
+
 func TestDetectUsesExistingLockFile(t *testing.T) {
 	t.Parallel()
 

@@ -1,0 +1,7 @@
+kind: Fixed
+body: |-
+  Running Dagger in a git repository that has no `dagger.toml` no longer writes a `dagger.lock` there. A repository with an existing `dagger.lock` still reads it.
+time: 2027-01-01T21:30:00Z
+custom:
+  Author: saaranshgarg1
+  PR: "15728"
