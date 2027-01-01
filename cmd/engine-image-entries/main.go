@@ -52,6 +52,7 @@ import (
 	"dagger.io/dagger"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/distconsts"
+	"golang.org/x/sync/errgroup"
 )
 
 // withID is a result's ID in this session.
@@ -159,25 +160,35 @@ func run(ctx context.Context, sdks []string, sdkDigests string, seeds, entrypoin
 		return err
 	}
 	if len(seeds) > 0 {
-		builds, err := goBuildResults(do, seeds, entrypointSeeds, builtinGoSDK, entrypointDaggerGo, goVersion, platform)
-		if err != nil {
+		// The two dagger/gos build side by side: they share what they build
+		// alike, and neither waits for the rest of the other's.
+		var builds, legacy []string
+		var both errgroup.Group
+		both.Go(func() (err error) {
+			builds, err = goBuildResults(do, seeds, entrypointSeeds, builtinGoSDK, entrypointDaggerGo, goVersion, platform)
 			return err
-		}
+		})
 		if legacyDaggerGo != "" {
 			// A session serves one module named go, so the other dagger/go
 			// has a session of its own. It stays open until the export, which
 			// loads its results by their IDs: the engine's, not a session's.
 			legacyDo, closeLegacy, err := session(ctx)
 			if err != nil {
-				return err
+				return errors.Join(err, both.Wait())
 			}
 			defer closeLegacy()
-			legacy, err := legacyGoBuildResults(legacyDo, entrypointSeeds, legacyDaggerGo, goVersion, platform)
-			if err != nil {
-				return fmt.Errorf("builds with %s: %w", legacyDaggerGo, err)
-			}
-			builds = append(builds, legacy...)
+			both.Go(func() (err error) {
+				legacy, err = legacyGoBuildResults(legacyDo, entrypointSeeds, legacyDaggerGo, goVersion, platform)
+				if err != nil {
+					return fmt.Errorf("builds with %s: %w", legacyDaggerGo, err)
+				}
+				return nil
+			})
 		}
+		if err := both.Wait(); err != nil {
+			return err
+		}
+		builds = append(builds, legacy...)
 		// The Go builds' golang image is the SDK's too, and the two dagger/gos
 		// share what they build alike: each result once.
 		for _, id := range builds {
@@ -209,9 +220,11 @@ func run(ctx context.Context, sdks []string, sdkDigests string, seeds, entrypoin
 // queryFunc runs a query with its variables in a session, into data.
 type queryFunc = func(query string, vars map[string]any, data any) error
 
-// session opens a session of the engine: its queries, and what closes it.
+// session opens a session of the engine: its queries, and what closes it. It
+// writes no progress, which nobody reads: a query that fails says why in its
+// error, and the engine has its own log.
 func session(ctx context.Context) (queryFunc, func() error, error) {
-	client, err := dagger.Connect(ctx, dagger.WithLogOutput(os.Stderr))
+	client, err := dagger.Connect(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

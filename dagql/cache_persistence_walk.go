@@ -312,9 +312,11 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	// Cloud's numbers: one refused at its preparation
 	// (prepareMergedPayloadsForSave) is left out, with all that owns it. So is
 	// an entry that awaits the files of a run (awaitingFiles): what it lacks
-	// isn't saved, so restored it would answer its call.
+	// isn't saved, so restored it would answer its call. It is saved for an
+	// entry the engine image ships, which the image's own results depend on.
 	_, awaiting := c.awaitingFiles[id]
-	e.valid = !awaiting && res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
+	lacks := c.savedLacksLocked(id)
+	e.valid = (!awaiting || lacks != nil) && res.attachmentState() == resultAttachmentClean && !res.holdsUnpreparedPayload()
 	e.edgeAt = int32(len(rd.edges))
 	for depID := range c.savedResultIDsLocked(res) {
 		rd.edges = append(rd.edges, depID)
@@ -393,7 +395,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 
 	next.row = resultRowPrint(seed, row)
 	run := res.run
-	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, savedBoundSession(res), run, res.runOfImage, offers); err != nil {
+	if next.recordInputs, err = recordInputsPrint(seed, res.persistDeclined, savedBoundSession(res), run, res.runOfImage, lacks, offers); err != nil {
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
@@ -450,6 +452,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.boundSession = savedBoundSession(res)
 			result.run = run
 			result.runOfImage = res.runOfImage
+			result.lacks = lacks
 			result.pendingOffers = offers
 			result.frame = res.loadResultCall().clone()
 			result.self = payload.self

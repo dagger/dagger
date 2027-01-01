@@ -427,7 +427,11 @@ type persistedEdge struct {
 // any other (savedPostingsLocked); a term keeps whether its call can differ
 // (cache_runs.go). An older store has none of these, and its classes join values
 // of different runs. The versions between were of builds that weren't released.
-const cachePersistenceSchemaVersion = "35"
+//
+// 36: an entry the engine image ships keeps which parts of its run it lacks
+// (PersistedLacks). An older store doesn't say, so its entries would answer calls
+// whose files the engine doesn't have.
+const cachePersistenceSchemaVersion = "36"
 
 var ErrCacheRecursiveCall = fmt.Errorf("recursive call detected")
 var ErrCacheSessionReleased = errors.New("cache session released")
@@ -3290,14 +3294,15 @@ type Cache struct {
 	// with a run's name but no offer for them: until they are all offered
 	// (completeLandedRunLocked), the entry gives the run to no other. While a
 	// file of the run is among them (landedParts.files), it answers no call
-	// either, unless the engine's image holds it (awaitingFiles). It isn't
-	// saved, and nor is an entry in awaitingFiles, so a restart doesn't have
-	// that one answer. Guarded by egraphMu.
+	// either (awaitingFiles). It isn't saved, and nor is an entry in
+	// awaitingFiles, so a restart doesn't have that one answer. Both are saved for
+	// an entry the engine's image ships, which the image's own results depend on.
+	// Guarded by egraphMu.
 	lackingParts map[sharedResultID]landedParts
 	// awaitingFiles are the entries a lookup passes by for want of the files
-	// of a run: each in lackingParts that lacks one and holds no image to take
-	// it from, and each that depends on one of those (noteAwaitingLocked).
-	// Guarded by egraphMu.
+	// of a run: each in lackingParts that lacks one, and each that depends on
+	// one of those that isn't the engine image's (noteAwaitingLocked). Guarded
+	// by egraphMu.
 	awaitingFiles map[sharedResultID]struct{}
 	// keepEdges is how many rows the cache's rows keep, all told
 	// (cache_row_holds.go). Guarded by egraphMu.

@@ -81,10 +81,27 @@ const typescriptClientPayloadTSXVersion = "4.15.6"
 // two builds of the same commit.
 const typescriptClientPayloadTypeScriptVersion = "7.0.2"
 
+// typescriptClientPayload is the TypeScript client payload of the image. All
+// of it builds on the engine's own platform, whatever the image's: emulation
+// slows the steps down, and bun install has hung under it.
 func (build *Builder) typescriptClientPayload() *dagger.Directory {
-	tsxNodeModule := core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
+	arch := build.platformSpec.Architecture
+	npmCPU := arch
+	if arch == "amd64" {
+		npmCPU = "x64"
+	}
+
+	// tsx brings esbuild, whose binary is a package of its own for each
+	// platform: npm picks the image's. esbuild's install script would fetch the
+	// build platform's instead, only to put it in place of a launcher that
+	// nothing here runs, so no scripts run.
+	tsxNodeModule := core.NewContainer().
 		From(tsdistconsts.DefaultNodeImageRef).
-		WithExec([]string{"npm", "install", "-g", fmt.Sprintf("tsx@%s", typescriptClientPayloadTSXVersion)}).
+		WithExec([]string{
+			"npm", "install", "-g", "--ignore-scripts",
+			"--os=linux", "--cpu=" + npmCPU, "--libc=musl",
+			fmt.Sprintf("tsx@%s", typescriptClientPayloadTSXVersion),
+		}).
 		Directory("/usr/local/lib/node_modules/tsx")
 
 	rootfs := core.NewDirectory().WithDirectory("/", build.source.Directory("sdk/typescript"), dagger.DirectoryWithDirectoryOpts{
@@ -107,7 +124,7 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 		},
 	})
 
-	bunBuilderCtr := core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
+	bunBuilderCtr := core.NewContainer().
 		From(tsdistconsts.DefaultBunImageRef).
 		// Install tsc binary. Like the other Node scripts here, it runs on the
 		// image's fallback node, which is bun.
@@ -120,15 +137,33 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 		// It's added to the builder only, so the client payload doesn't ship it.
 		WithFile("/src/yarn.lock", build.source.File("sdk/typescript/yarn.lock")).
 		WithWorkdir("/src").
-		WithExec([]string{"bun", "install", "--frozen-lockfile"}).
-		// Create introspector binary
-		WithExec([]string{"bun", "build", "src/module/entrypoint/introspection_entrypoint.ts", "--compile", "--outfile", "/bin/ts-introspector"}).
+		WithExec([]string{"bun", "install", "--frozen-lockfile"})
+
+	// The introspector is the script with a Bun executable for the image's
+	// platform. It comes from that platform's Bun image: bun build's own
+	// --target would download it from npm.
+	introspector := bunBuilderCtr.
+		WithMountedFile("/target/bun", core.NewContainer(dagger.ContainerOpts{Platform: build.platform}).
+			From(tsdistconsts.DefaultBunImageRef).
+			File("/usr/local/bin/bun")).
+		WithExec([]string{"bun", "-e", fmt.Sprintf(`await Bun.build({
+	entrypoints: ["src/module/entrypoint/introspection_entrypoint.ts"],
+	compile: {
+		target: "bun-linux-%s-musl",
+		executablePath: "/target/bun",
+		outfile: "/bin/ts-introspector",
+	},
+})`, npmCPU)}).
+		File("/bin/ts-introspector")
+
+	bundle := bunBuilderCtr.
 		// Build the bundle that contains the whole static library + default client
 		// The bundle works for all runtimes as long as we target node since deno & bun have compatibility API for node.
 		WithExec([]string{"bun", "build", "./src/index.ts", "--external=typescript", "--target=node", "--outfile", "/out-node/core.js"}).
 		// Emit type declaration for these files
 		WithExec([]string{"tsc", "--emitDeclarationOnly"}).
-		WithExec([]string{"bun", "x", "rollup", "-c", "rollup.dts.config.mjs", "-o", "/out-node/core.d.ts"})
+		WithExec([]string{"bun", "x", "rollup", "-c", "rollup.dts.config.mjs", "-o", "/out-node/core.d.ts"}).
+		Directory("/out-node")
 
 	return rootfs.
 		WithFile("codegen", build.codegenBinary()).
@@ -137,9 +172,9 @@ func (build *Builder) typescriptClientPayload() *dagger.Directory {
 		// TODO: As a follow up, this also enable skipping dependencies installation inside the module
 		// runtime if only typescript library is used (by default)
 		WithDirectory("typescript-library", bunBuilderCtr.Directory("/src/node_modules/typescript")).
-		WithFile("bin/ts-introspector", bunBuilderCtr.File("/bin/ts-introspector")).
+		WithFile("bin/ts-introspector", introspector).
 		WithDirectory("tsx_module", tsxNodeModule).
-		WithDirectory("bundled_lib", bunBuilderCtr.Directory("/out-node"))
+		WithDirectory("bundled_lib", bundle)
 }
 
 // exportDriver is golangci-lint's export driver: a GOPACKAGESDRIVER that

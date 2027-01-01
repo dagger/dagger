@@ -206,16 +206,21 @@ func (r *Release) Publish( //nolint:gocyclo
 		cliDevOpts.Version = version
 	}
 	cliDev := clidev.New(cliDevOpts)
-	// Build the CLI while the engine builds. A dry run of its publish uploads
-	// nothing, so the CLI still goes out only after the engine. The publish
-	// below reuses this build, and reports the error of one that failed.
-	var cliBuild sync.WaitGroup
-	if !dryRun {
-		cliBuild.Go(func() {
-			_, _ = cliDev.Publish(tag, commit, githubOrgName, clidev.CLIDevPublishOpts{DryRun: true}).Sync(ctx)
-		})
+	// buildEarly builds what a later step of the release uploads, beside a step
+	// that leaves it time. That step reuses the build, waits for it if it still
+	// runs, and reports the error of one that failed. Nothing of a publish may go
+	// on after it returned, so it waits for them all.
+	var earlyBuilds sync.WaitGroup
+	defer earlyBuilds.Wait()
+	buildEarly := func(dir *dagger.Directory) {
+		if !dryRun {
+			earlyBuilds.Go(func() { _, _ = dir.Sync(ctx) })
+		}
 	}
 
+	// A dry run of the CLI's publish uploads nothing, so the CLI still goes out
+	// only after the engine.
+	buildEarly(cliDev.Publish(tag, commit, githubOrgName, clidev.CLIDevPublishOpts{DryRun: true}))
 	err := enginedev.New(ws, enginedev.EngineDevOpts{VCSCommit: commit}).Publish(ctx, tags, enginedev.EngineDevPublishOpts{
 		Image:            registryImage,
 		RegistryUsername: registryUsername,
@@ -227,7 +232,6 @@ func (r *Release) Publish( //nolint:gocyclo
 	}
 	report.Artifacts = append(report.Artifacts, artifact)
 	engineArtifact := artifact
-	cliBuild.Wait()
 
 	artifact = &ReleaseReportArtifact{
 		Name: "🚗 CLI",
@@ -239,6 +243,14 @@ func (r *Release) Publish( //nolint:gocyclo
 		// so never publish a CLI whose engine image didn't make it out.
 		artifact.Errors = append(artifact.Errors, core.NewError("skipped: the engine publish failed"))
 	case !dryRun:
+		// The CLI's uploads take little CPU.
+		if semver.IsValid(version) {
+			number := strings.TrimPrefix(version, "v")
+			buildEarly(pythonclientdev.New().Libraries(ws, number))
+			buildEarly(phpclientdev.New().Libraries(ws, number))
+			buildEarly(javaclientdev.New(ws).Libraries(number))
+			buildEarly(rubyclientdev.New(ws).Libraries(number))
+		}
 		_, err := cliDev.
 			Publish(tag, commit, githubOrgName, clidev.CLIDevPublishOpts{
 				GitHubToken:        githubToken,

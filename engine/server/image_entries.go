@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"time"
 
@@ -58,10 +59,29 @@ func (srv *Server) mergeImageBundle(ctx context.Context, dir string) error {
 		return fmt.Errorf("engine image entries: %w", err)
 	}
 	defer root.Close()
-	raw, err := root.ReadFile(schema.EngineImageBundleFile)
-	if errors.Is(err, os.ErrNotExist) {
+	names, err := fs.Glob(root.FS(), schema.EngineImageBundleFiles)
+	if err != nil {
+		return fmt.Errorf("engine image entries: %w", err)
+	}
+	if len(names) == 0 {
 		return nil
 	}
+	if err := srv.engineCache.SetImageContent(dir); err != nil {
+		return err
+	}
+	var errs error
+	for _, name := range names {
+		if err := srv.mergeImageBundleFile(ctx, root, name); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	return errs
+}
+
+// mergeImageBundleFile merges the bundle name of root, the engine image's
+// directory of entries.
+func (srv *Server) mergeImageBundleFile(ctx context.Context, root *os.Root, name string) error {
+	raw, err := root.ReadFile(name)
 	if err != nil {
 		return fmt.Errorf("engine image entries: %w", err)
 	}
@@ -73,9 +93,6 @@ func (srv *Server) mergeImageBundle(ctx context.Context, dir string) error {
 	blobs, size, err := checkImageBlobs(root, bundle)
 	if err != nil {
 		return fmt.Errorf("engine image entries: %w", err)
-	}
-	if err := srv.engineCache.SetImageContent(dir); err != nil {
-		return err
 	}
 	reply, err := srv.engineCache.MergeValues(ctx, dagql.ImageCacheID, bundle)
 	if err != nil {
@@ -94,7 +111,7 @@ func (srv *Server) mergeImageBundle(ctx context.Context, dir string) error {
 		return fmt.Errorf("merge the engine image's entries: %d of %d roots merged without the image's retention", unretained, len(reply.Roots))
 	}
 	slog.Info("merged the engine image's entries",
-		"roots", len(reply.Roots), "values", len(reply.Values), "blobs", blobs, "blobBytes", size,
+		"bundle", name, "roots", len(reply.Roots), "values", len(reply.Values), "blobs", blobs, "blobBytes", size,
 		"duration", time.Since(start))
 	return nil
 }

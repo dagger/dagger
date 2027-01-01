@@ -51,7 +51,6 @@ var testSourceExclude = []string{
 	"!.dagger/modules/engine-dev",
 	"!.dagger/modules/python-client-payload",
 	"!.dagger/modules/qemu",
-	"!.dagger/modules/sshfs",
 	"!.dagger/modules/tini",
 	"sdk/**/examples",
 }

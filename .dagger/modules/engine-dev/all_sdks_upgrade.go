@@ -195,7 +195,6 @@ var repositoryExclude = append(slices.Clone(engineSourceExclude),
 	"!.dagger/modules/engine-dev",
 	"!.dagger/modules/python-client-payload",
 	"!.dagger/modules/qemu",
-	"!.dagger/modules/sshfs",
 	"!.dagger/modules/tini",
 )
 

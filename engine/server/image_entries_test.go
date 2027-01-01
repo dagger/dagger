@@ -247,6 +247,27 @@ func TestMergeImageEntries(t *testing.T) {
 		srv.mergeImageEntries(e.ctx, dir, nil)
 		require.True(t, e.cache.FromImage(e.file(t, "shipped")))
 	})
+	t.Run("merges the bundles of two images", func(t *testing.T) {
+		dir, _ := imageEntriesDir(t)
+		other, _ := imageEntriesDirOf(t, "other")
+		require.NoError(t, os.CopyFS(filepath.Join(dir, "blobs"), os.DirFS(filepath.Join(other, "blobs"))))
+		raw, err := os.ReadFile(filepath.Join(other, schema.EngineImageBundleFile))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "bundle-1.json"), raw, 0o644))
+		e := newAdapterTestEngine(t)
+		srv := &Server{engineCache: e.cache}
+		require.NoError(t, srv.mergeImageBundle(e.ctx, dir))
+		require.True(t, e.cache.FromImage(e.file(t, "shipped")))
+		require.True(t, e.cache.FromImage(e.file(t, "other")))
+	})
+	t.Run("one of two bundles is refused", func(t *testing.T) {
+		dir, _ := imageEntriesDir(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "bundle-1.json"), []byte("{}"), 0o644))
+		e := newAdapterTestEngine(t)
+		srv := &Server{engineCache: e.cache}
+		require.ErrorContains(t, srv.mergeImageBundle(e.ctx, dir), "bundle-1.json")
+		require.True(t, e.cache.FromImage(e.file(t, "shipped")), "the other bundle merged")
+	})
 	t.Run("no image entries", func(t *testing.T) {
 		e := newAdapterTestEngine(t)
 		srv := &Server{engineCache: e.cache}

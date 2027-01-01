@@ -238,11 +238,18 @@ the same V on both. So what the one computed from the object also answers the ot
   left out where it would only repeat another. `engine/telemetryattrs` has the
   rules.
 - **A run that an engine image shipped** is marked so (`RunOfImage`). Every engine
-  with that image has the run's files, so its records are sent without them.
+  with that image has the files of the results the image exports, so the records of
+  those results are sent without them.
+- **An image also has the steps that made its results,** without files for the steps
+  themselves. The entry of such a step answers no call. A session that needs the
+  step's files runs it as an entry of its own, with a V of its own. The results are
+  still found, by the platform they are declared for (`Directory.withPlatform`) or
+  by their content.
 
 ## What Is Saved
 
 The saved cache has the V of an entry, whether its step has run, and the digests
 that find the entry (`value`, `run_state` and `postings` in `results`). It
 doesn't have the name that an entry was made with, because no session of the next
-engine holds an answer that was found by it.
+engine holds an answer that was found by it. For an entry that an image ships
+without all of its run, it has the parts that are missing (`PersistedLacks`).

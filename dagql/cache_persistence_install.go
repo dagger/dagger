@@ -78,6 +78,12 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// The run the entry names goes onto it like the marks.
 	run, runOfImage := env.Run, env.RunOfImage
 	env.Run, env.RunOfImage = nil, false
+	if lacks := env.Lacks; lacks != nil {
+		// Whether it answers its call depends on its offers too, so that is
+		// noted once those are back (finishRestoredResultsLocked).
+		c.lacksLocked(resultID, landedParts{lacking: lacks.Parts, files: lacks.Files, ofImage: true})
+		env.Lacks = nil
+	}
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,

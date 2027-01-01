@@ -350,6 +350,17 @@ func newAdoptTest(t *testing.T, path string) *adoptTest {
 			made.makes = adoptTestMadeFrom(c, self)
 			return NewObjectResultForCurrentCall(ctx, w.srv, made)
 		}).IsPersistable().FollowsFromInputs(),
+		// declared is proj found by an identity that doesn't say which run of its
+		// parent it is made from, as Directory.withPlatform's result is.
+		NodeFuncWithDynamicInputs("declared", func(ctx context.Context, self ObjectResult[*adoptTestValue], _ struct{}) (ObjectResult[*adoptTestValue], error) {
+			made := value()
+			made.makes = adoptTestMadeFrom(c, self)
+			return NewObjectResultForCurrentCall(ctx, w.srv, made)
+		}, func(_ context.Context, _ ObjectResult[*adoptTestValue], _ struct{}, req *CallRequest) error {
+			dig := digest.FromString("declared")
+			req.ExtraDigests = append(req.ExtraDigests, call.ExtraDigest{Label: call.ExtraDigestLabelContent, Digest: dig}, call.ExtraDigest{Label: ExtraDigestLabelPlatform, Digest: dig})
+			return nil
+		}).IsPersistable().FollowsFromInputs(),
 		// both is a following step over two values: self and the other named.
 		NodeFunc("both", func(ctx context.Context, _ ObjectResult[*adoptTestValue], _ struct{ Other ID[*adoptTestValue] }) (ObjectResult[*adoptTestValue], error) {
 			return input(ctx)

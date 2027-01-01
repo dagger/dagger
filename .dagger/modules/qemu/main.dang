@@ -175,7 +175,8 @@ type Qemu {
           --cc="$(xx-clang --print-target-triple)-clang" \
           --extra-ldflags=-latomic \
           --target-list="$QEMU_TARGETS"
-        make -j"$(nproc)"
+        # The emulators alone: with no target, make builds QEMU's tests too.
+        make -j"$(nproc)" $(for t in $QEMU_TARGETS; do echo "qemu-\${t%-linux-user}"; done)
         for t in $QEMU_TARGETS; do
           arch="\${t%-linux-user}"
           llvm-strip -o "/out/qemu-$arch" "qemu-$arch"

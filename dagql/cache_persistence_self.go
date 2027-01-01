@@ -64,9 +64,13 @@ type PersistedResultEnvelope struct {
 	// (protocol.Row.Run).
 	Run *RunName `json:"run,omitempty"`
 	// RunOfImage is sharedResult.runOfImage, saved beside Run.
-	RunOfImage bool   `json:"runOfImage,omitempty"`
-	Version    int    `json:"version"`
-	Kind       string `json:"kind"`
+	RunOfImage bool `json:"runOfImage,omitempty"`
+	// Lacks is, in a saved record that the engine image ships without every part
+	// of its run, what the entry lacks (Cache.lackingParts). Only a saved
+	// envelope carries it, as it does PersistDeclined.
+	Lacks   *PersistedLacks `json:"lacks,omitempty"`
+	Version int             `json:"version"`
+	Kind    string          `json:"kind"`
 	// TypeName identifies the GraphQL value type of object and scalar
 	// envelopes.
 	TypeName string `json:"typeName,omitempty"`
@@ -82,6 +86,13 @@ type PersistedResultEnvelope struct {
 	ObjectJSON            json.RawMessage           `json:"objectJSON,omitempty"`
 	ScalarJSON            json.RawMessage           `json:"scalarJSON,omitempty"`
 	Items                 []PersistedResultEnvelope `json:"items,omitempty"`
+}
+
+// PersistedLacks is what an entry the engine image ships lacks of its run, by
+// the keys of the parts (landedParts): Files are those of Parts that are files.
+type PersistedLacks struct {
+	Parts []string `json:"parts"`
+	Files []string `json:"files,omitempty"`
 }
 
 // persistedEnvelopePayloadBytes is the length of the encoded value an

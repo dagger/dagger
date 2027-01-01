@@ -70,6 +70,11 @@ func cliReleaseArchiveName(label string, target cliReleaseTarget) string {
 	return "dagger_" + label + "_" + target.ID + ext
 }
 
+// engineImage reports whether an engine image ships the target's CLI.
+func (target cliReleaseTarget) engineImage() bool {
+	return target.Platform == "linux/amd64" || target.Platform == "linux/arm64"
+}
+
 func (cli *CliDev) releaseBinary(target cliReleaseTarget) *dagger.File {
 	return cli.Binary(dagger.Platform(target.Platform))
 }
@@ -88,16 +93,26 @@ func (cli *CliDev) releaseBinaries() *dagger.Directory {
 // buildReleaseBinaries builds the CLI for every release target, two targets at
 // a time. Each build already compiles many packages at once, and a release
 // builds the CLI while the engine images build, so building every target at
-// once takes a lot of memory.
+// once takes a lot of memory. The images' own CLIs build first: the engine
+// shares their packages, and the images wait for it, while nothing waits for
+// the other targets.
 func (cli *CliDev) buildReleaseBinaries(ctx context.Context) error {
-	jobs := parallel.New().WithLimit(2)
-	for _, target := range cliReleaseTargets {
-		jobs = jobs.WithJob("build CLI for "+target.Platform, func(ctx context.Context) error {
-			_, err := cli.releaseBinary(target).Sync(ctx)
+	for _, engineImage := range []bool{true, false} {
+		jobs := parallel.New().WithLimit(2)
+		for _, target := range cliReleaseTargets {
+			if target.engineImage() != engineImage {
+				continue
+			}
+			jobs = jobs.WithJob("build CLI for "+target.Platform, func(ctx context.Context) error {
+				_, err := cli.releaseBinary(target).Sync(ctx)
+				return err
+			})
+		}
+		if err := jobs.Run(ctx); err != nil {
 			return err
-		})
+		}
 	}
-	return jobs.Run(ctx)
+	return nil
 }
 
 func (cli *CliDev) releaseDist(ctx context.Context, tag, commit string) (*dagger.Directory, error) {

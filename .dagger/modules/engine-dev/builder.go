@@ -16,7 +16,6 @@ import (
 	"dagger/engine-dev/internal/dagger"
 	cniplugins "dagger/engine-dev/internal/dagger/clients/cni-plugins"
 	golang "dagger/engine-dev/internal/dagger/clients/go"
-	"dagger/engine-dev/internal/dagger/clients/sshfs"
 	"dagger/engine-dev/internal/dagger/clients/tini"
 	"dagger/engine-dev/internal/dagger/clients/wolfi"
 )
@@ -36,12 +35,14 @@ type Builder struct {
 	vcsCommit string
 	vcsDirty  bool
 
-	version string
-
 	platform     dagger.Platform
 	platformSpec ocispecs.Platform
 
 	gpuSupport bool
+
+	// noEmulators leaves QEMU's emulators out of the engine's container
+	// (withoutEmulators).
+	noEmulators bool
 
 	// rerun, when set, is in the environment of the build steps that have
 	// built to different bytes before, so that builders with different
@@ -52,7 +53,6 @@ type Builder struct {
 
 func newBuilder(
 	source *dagger.Directory,
-	version string,
 	vcsCommit string,
 	vcsDirty bool,
 ) *Builder {
@@ -62,7 +62,6 @@ func newBuilder(
 		vcsDirty:     vcsDirty,
 		platform:     dagger.Platform(platforms.DefaultString()),
 		platformSpec: platforms.Normalize(platforms.DefaultSpec()),
-		version:      version,
 	}
 }
 
@@ -104,6 +103,15 @@ func (build *Builder) withGPUSupport() *Builder {
 	return &b
 }
 
+// withoutEmulators is a builder whose engine has no QEMU emulators, so it
+// runs only its own platform's binaries. It is ready sooner: the emulators
+// take longer to build than the engine does.
+func (build *Builder) withoutEmulators() *Builder {
+	b := *build
+	b.noEmulators = true
+	return &b
+}
+
 // engineBase is the engine's container without the binaries built from the
 // source (withEngineBinaries): Wolfi's packages, then the tools built from
 // pinned releases in one layer. A commit of the source changes none of it, so
@@ -129,7 +137,7 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 		// for git
 		"git", "openssh-client",
 		// for SSHFS-backed volumes
-		"fuse3", "glib",
+		"fuse3", "glib", "sshfs",
 		// for compression/decompression, containerd prefers igzip from the isa-l package as it's fastest
 		"isa-l", "pigz", "xz",
 		// for CNI (use nft variants for compatibility with kernels lacking legacy xtables)
@@ -165,23 +173,20 @@ func (build *Builder) engineBase(ctx context.Context, checks *errgroup.Group) (*
 			WithExec([]string{"/usr/bin/nvidia-container-cli", "--version"})
 	}
 
-	if build.version != "" {
-		base = base.WithAnnotation(versionAnnotation, build.version)
-	}
-
 	bins := []binAndPath{
-		{path: "/usr/bin/sshfs", file: build.sshfsBin()},
 		{path: settings.TiniPath, file: build.tini()},
 	}
 	if entire := build.gitRemoteEntireBin(); entire != nil {
 		bins = append(bins, binAndPath{path: settings.GitRemoteEntirePath, file: entire})
 	}
-	qemuDir, qemuArchs, err := build.qemuBins(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, arch := range qemuArchs {
-		bins = append(bins, binAndPath{path: "/usr/local/bin/buildkit-qemu-" + arch, file: qemuDir.File("qemu-" + arch)})
+	if !build.noEmulators {
+		qemuDir, qemuArchs, err := build.qemuBins(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, arch := range qemuArchs {
+			bins = append(bins, binAndPath{path: "/usr/local/bin/buildkit-qemu-" + arch, file: qemuDir.File("qemu-" + arch)})
+		}
 	}
 	for _, plugin := range build.cniPlugins() {
 		bins = append(bins, binAndPath{path: filepath.Join("/opt/cni/bin", plugin.name), file: plugin.file})
@@ -403,15 +408,6 @@ func (build *Builder) gitRemoteEntireBin() *dagger.File {
 		WithMountedFile("/git-remote-entire.tar.gz", archive).
 		WithExec([]string{"tar", "xzf", "/git-remote-entire.tar.gz", "-C", "/", "git-remote-entire"}).
 		File("/git-remote-entire")
-}
-
-func (build *Builder) sshfsBin() *dagger.File {
-	// Wolfi's sshfs package currently lags upstream at 3.7.4, so the sshfs
-	// module builds a known-good release from source. Prefer the Wolfi package
-	// again once it catches up.
-	return sshfs.New().Binary(sshfs.SSHFSBinaryOpts{
-		Platform: build.Platform(),
-	})
 }
 
 // cniPlugin is a CNI plugin binary and the name the engine image installs it
