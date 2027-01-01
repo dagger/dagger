@@ -404,4 +404,13 @@ func TestCopyDifferences(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, paths, "app/mode.txt", "a permission Git does not track")
 	require.Contains(t, paths, "empty/")
+
+	// A directory's own permissions are neither, but are there to be asked for.
+	require.NoError(t, os.Chmod(filepath.Join(after, "app"), 0o700))
+	delta, err := collectChangesetDelta(ctx, before, after, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"app/"}, delta.attributeDirs)
+	paths, err = copyDifferences(ctx, before, after, nil)
+	require.NoError(t, err)
+	require.NotContains(t, paths, "app/")
 }

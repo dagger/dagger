@@ -948,6 +948,9 @@ func (m *MCP) rebindWorkspace(ctx context.Context, srv *dagql.Server, ws dagql.O
 	if err != nil {
 		return "", err
 	}
+	if prev.Self() != nil {
+		ws = recordWorkspaceEdits(ctx, srv, prev, ws)
+	}
 	m.workspace = ws
 	m.markStateChanged()
 	if prev.Self() == nil {

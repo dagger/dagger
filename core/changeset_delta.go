@@ -35,6 +35,9 @@ type changesetDelta struct {
 	removedFiles       []string
 	addedDirs          []string
 	removedDirs        []string
+	// attributeDirs are directories on both sides whose own metadata can
+	// differ. No path-level diff reports them, so they aren't counted.
+	attributeDirs []string
 	// limit, when non-negative, is the entry budget a bounded walk aborts
 	// past; see collectChangesetDeltaBounded.
 	limit int
@@ -302,6 +305,7 @@ func walkChangesetDelta(beforeDir string, limit int, walk func(continuityfs.Chan
 			case beforeFi.IsDir() && f.IsDir():
 				// Attribute-only directory change; path-level diffs ignore
 				// directories that exist on both sides.
+				delta.attributeDirs = append(delta.attributeDirs, rel+"/")
 			case beforeFi.IsDir():
 				// Directory replaced by a file.
 				if err := delta.appendRemovedTree(beforeDir, rel); err != nil {
