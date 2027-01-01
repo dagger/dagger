@@ -493,7 +493,7 @@ class Workspace extends Client\AbstractObject implements Client\IdAble, Node
      *
      * With the project at /workspace, /workspace/go.mod is the project's file and /tmp/notes.md is not. Files outside the project are kept in the engine with the workspace: they are never read from or written to a host, and never in the workspace's changes, Git state, commits or exports. There is an empty /tmp to start with.
      *
-     * Absolute file paths, given or returned, then start at the filesystem's root instead of the project's, and mounts can be placed outside the project. Relative paths still resolve from the workspace cwd, in the project. Name modules, and where to look for them, with relative paths.
+     * Absolute paths, given or returned, then start at the filesystem's root instead of the project's, and mounts can be placed outside the project. Relative paths still resolve from the workspace cwd, in the project. The working directory and local modules have to be in the project.
      *
      * The path / is the whole filesystem: the project at its place, beside /tmp and everything else outside it. Patterns match from there, so directory("/", include: ["go.mod"]) does not select /workspace/go.mod. To read only the project, use directory("/workspace").
      *

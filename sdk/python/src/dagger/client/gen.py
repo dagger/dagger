@@ -22361,11 +22361,11 @@ class Workspace(Type):
         a host, and never in the workspace's changes, Git state, commits or
         exports. There is an empty /tmp to start with.
 
-        Absolute file paths, given or returned, then start at the filesystem's
-        root instead of the project's, and mounts can be placed outside the
+        Absolute paths, given or returned, then start at the filesystem's root
+        instead of the project's, and mounts can be placed outside the
         project. Relative paths still resolve from the workspace cwd, in the
-        project. Name modules, and where to look for them, with relative
-        paths.
+        project. The working directory and local modules have to be in the
+        project.
 
         The path / is the whole filesystem: the project at its place, beside
         /tmp and everything else outside it. Patterns match from there, so
