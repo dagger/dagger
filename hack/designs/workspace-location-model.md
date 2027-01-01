@@ -319,6 +319,7 @@ such as `/tmp/notes.md` or `/mnt/lib`:
 ```text
 withRoot("/workspace").directory(".")             -> repo/apps/web
 withRoot("/workspace").directory("/workspace")    -> repo
+withRoot("/workspace").moduleSource("/workspace/lib") -> repo/lib
 withRoot("/workspace").file("/tmp/notes.md")      -> outside the project
 withRoot("/workspace").directory("/")             -> all of it: workspace/, tmp/, mnt/
 ```

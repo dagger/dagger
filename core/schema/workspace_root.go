@@ -78,10 +78,9 @@ var rootedFileFields = map[string]bool{
 	"withMountedDirectory": true, "withMountedFile": true, "withoutMount": true,
 }
 
-// rootedRelativePaths are the arguments that name something in the project and
-// have to be relative after withRoot. An absolute path is refused: it would be
-// taken for one from the project's root, or on the host.
-var rootedRelativePaths = map[string][]string{
+// rootedProjectPaths are the arguments of the other fields that name something
+// in the project, by its path or otherwise.
+var rootedProjectPaths = map[string][]string{
 	"findRoots":          {"start"},
 	"migrate":            {"modules"},
 	"migrateModule":      {"path"},
@@ -211,14 +210,55 @@ func (s *workspaceSchema) callRooted(
 	case "search":
 		return s.rootedSearch(ctx, c)
 	}
-	for _, arg := range rootedRelativePaths[spec.Name] {
-		for _, given := range c.stringArgs(arg) {
-			if path.IsAbs(given) {
-				return nil, fmt.Errorf("%s: %q must be a relative path in the project, which is at %s", spec.Name, given, c.root())
-			}
+	for _, arg := range rootedProjectPaths[spec.Name] {
+		if err := c.relativeArg(arg); err != nil {
+			return nil, err
 		}
 	}
 	return c.onProject(ctx)
+}
+
+// relativeArg makes the absolute paths in an argument relative, whether it is
+// a string or a list.
+func (c *rootedCall) relativeArg(name string) (err error) {
+	arg, ok := c.args[name]
+	if !ok {
+		return nil
+	}
+	value := arg.ToLiteral().ToInput()
+	switch given := value.(type) {
+	case string:
+		value, err = c.relativePath(given)
+	case []any:
+		for i, elem := range given {
+			if s, ok := elem.(string); ok && err == nil {
+				given[i], err = c.relativePath(s)
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	c.args[name], err = arg.Decoder().DecodeInput(value)
+	return err
+}
+
+// relativePath is what an absolute path in the project is from the workspace
+// cwd, or from the project's root for withWorkdir. It stays relative because an
+// absolute module reference is a path on the host.
+func (c *rootedCall) relativePath(given string) (string, error) {
+	if !path.IsAbs(given) {
+		return given, nil
+	}
+	loc := c.locate(given)
+	if loc.outside {
+		return "", fmt.Errorf("%s: %q is outside the project, which is at %s", c.spec.Name, given, c.root())
+	}
+	if c.spec.Name == "withWorkdir" {
+		return loc.path, nil
+	}
+	rel, err := workspacePathRelativeToCwd(loc.path, c.self.Self().Cwd)
+	return explicitClientPath(rel), err
 }
 
 func (c *rootedCall) root() string {

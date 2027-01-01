@@ -38,7 +38,7 @@ func TestLocateRootedPath(t *testing.T) {
 // added or renamed, and a rooted workspace would take it for one without a root.
 func TestRootedWorkspaceFields(t *testing.T) {
 	t.Parallel()
-	handled := maps.Clone(rootedRelativePaths)
+	handled := maps.Clone(rootedProjectPaths)
 	handled["findUp"] = []string{"from"}
 	handled["glob"] = []string{"pattern"}
 	handled["search"] = []string{"paths"}

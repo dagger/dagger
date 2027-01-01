@@ -578,15 +578,6 @@ type Caller {
 		require.Contains(t, got.Get("withModule.config.contents").String(), "lib")
 		require.NotContains(t, got.Get("withModule.withoutModule.config.contents").String(), "lib")
 		require.True(t, got.Get("changes.isEmpty").Bool())
-		for _, call := range []string{
-			`withModule(ref: "/workspace/lib") { id }`,
-			`withUpdatedModules(names: ["lib"], source: "/workspace/lib") { id }`,
-			`migrate(modules: ["/workspace/lib"]) { steps { code } }`,
-			`withWorkdir(path: "/tmp") { id }`,
-		} {
-			_, err = onWorkspace(ctx, t, c, rootedID, call)
-			require.ErrorContains(t, err, "must be a relative path in the project, which is at /workspace", call)
-		}
 
 		uncommitted, err := onWorkspace(ctx, t, c, rootedID, `git { uncommitted { id } }`)
 		require.NoError(t, err)
@@ -602,6 +593,82 @@ type Caller {
 		require.NotContains(t, got.Get("withCommit.git.head.tree").String(), "notes.md")
 		check(t, got.Get("withCommit.withReset"))
 		require.Equal(t, []string{"pending.txt"}, strs(got.Get("withCommit.withReset.git.uncommitted.addedPaths")))
+	})
+
+	// The working directory and local modules can be named by either path.
+	t.Run("absolute paths in the project", func(ctx context.Context, t *testctx.T) {
+		workdir, git := workspaceExportCheckout(ctx, t)
+		require.NoError(t, os.CopyFS(filepath.Join(workdir, "sdk"), os.DirFS("testdata/sdks/module-max-lifecycle")))
+		files := map[string]string{
+			"dagger.toml": "[modules.sdk]\nsource = \"sdk\"\n\n[modules.lib]\nsource = \"lib\"\n\n[sdks.go]\nmodule = \"sdk\"\n",
+			"app/go.mod":  "module app\n",
+			// Not installed, so only migrated when asked for.
+			"old/dagger.json": `{"name":"old","engineVersion":"v1.0.0-0","sdk":"dang"}`,
+			"old/main.dang":   "type Old { hi: String! { \"hi\" } }\n",
+		}
+		for _, name := range []string{"lib", "other"} {
+			files[name+"/dagger-module.toml"] = "name = \"" + name + "\"\nengineVersion = \"latest\"\n\n[runtime]\nsource = \"dang\"\n"
+			files[name+"/main.dang"] = "type " + strings.ToUpper(name[:1]) + name[1:] + " { hi: String! { \"hi\" } }\n"
+		}
+		for name, contents := range files {
+			require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(workdir, name)), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(workdir, name), []byte(contents), 0o644))
+		}
+		git("add", "-A")
+		git("commit", "-m", "base")
+
+		c := connect(ctx, t, dagger.WithWorkdir(workdir))
+		id, err := core.NewQuery(c).CurrentWorkspace().ID(ctx)
+		require.NoError(t, err)
+		// From /workspace/app, except where a test says otherwise.
+		inApp := func(selection string) (gjson.Result, error) {
+			got, err := onWorkspace(ctx, t, c, id, `withRoot(path: "/workspace") { withWorkdir(path: "/workspace/app") { `+selection+` } }`)
+			return got.Get("withRoot.withWorkdir"), err
+		}
+		const config = `{ cwd file(path: "/workspace/dagger.toml") { contents } }`
+		for _, tc := range []struct {
+			name, call, relative, absolute string
+			// want is in the result, and absent from it if it starts with "!".
+			want string
+		}{
+			{"withWorkdir", `withWorkdir(path: %q) { cwd }`, "lib", "/workspace/lib", `"/workspace/lib"`},
+			{"withWorkdir to the root", `withWorkdir(path: %q) { cwd }`, ".", "/workspace", `"/workspace"`},
+			{"moduleSource", `moduleSource(path: %q) { moduleName }`, "../lib", "/workspace/lib", `"lib"`},
+			{"withModule", `withModule(ref: %q) ` + config, "../other", "/workspace/other", `source = \"other\"`},
+			{"withoutModule", `withoutModule(name: %q) ` + config, "../lib", "/workspace/lib", `!modules.lib`},
+			{"withUpdatedModules", `withUpdatedModules(names: [%[1]q], source: "/workspace/other") ` + config, "../lib", "/workspace/lib", `source = \"other\"`},
+			{"withSdk", `withSdk(ref: %q, name: "second") ` + config, "../sdk", "/workspace/sdk", `modules.second`},
+			{"withClient", `withClient(module: %q) ` + config, "../lib", "/workspace/lib", `clients = [\"./lib\"]`},
+			{"withInitModule", `withInitModule(sdk: "go", path: %q) ` + config, "new", "/workspace/app/new", `scopes.\"app/new\"`},
+			{"findRoots", `findRoots(start: %q, markers: ["main.dang"])`, "../lib", "/workspace/lib", `"../lib"`},
+			{"migrate", `migrate(modules: [%q]) { changes { addedPaths } }`, "../old", "/workspace/old", `"old/dagger-module.toml"`},
+			{"migrateModule", `migrateModule(path: %q) { changes { addedPaths } }`, "../old", "/workspace/old", `"old/dagger-module.toml"`},
+		} {
+			t.Run(tc.name, func(ctx context.Context, t *testctx.T) {
+				relative, err := inApp(fmt.Sprintf(tc.call, tc.relative))
+				require.NoError(t, err)
+				if unwanted, ok := strings.CutPrefix(tc.want, "!"); ok {
+					require.NotContains(t, relative.Raw, unwanted)
+				} else {
+					require.Contains(t, relative.Raw, tc.want)
+				}
+				absolute, err := inApp(fmt.Sprintf(tc.call, tc.absolute))
+				require.NoError(t, err)
+				require.JSONEq(t, relative.Raw, absolute.Raw)
+
+				for _, outside := range []string{"/tmp", "/", "/workspace/../lib"} {
+					_, err = inApp(fmt.Sprintf(tc.call, outside))
+					require.ErrorContains(t, err, fmt.Sprintf("%q is outside the project, which is at /workspace", outside))
+				}
+			})
+		}
+
+		got, err := inApp(`cwd`)
+		require.NoError(t, err)
+		got, err = inApp(fmt.Sprintf(`withWorkdir(path: "/workspace/lib") { withWorkdir(path: %q) { cwd directory(path: ".") { entries } } }`, got.Get("cwd").String()))
+		require.NoError(t, err)
+		require.Equal(t, "/workspace/app", got.Get("withWorkdir.withWorkdir.cwd").String())
+		require.Equal(t, []string{"go.mod"}, strs(got.Get("withWorkdir.withWorkdir.directory.entries")))
 	})
 }
 
