@@ -16,4 +16,7 @@ const (
 	// inspections. Distinct backing files always count as potentially changed,
 	// even if all their metadata matches.
 	CompareInodeOnly
+	// CompareIgnoringTimes is CompareInodeThenContent, except that a file
+	// written again with the same content, mode and owner is unchanged.
+	CompareIgnoringTimes
 )

@@ -64,6 +64,31 @@ func TestWalkChangesContentModeZeroLengthFile(t *testing.T) {
 	require.NotContains(t, contentAware, "/zero")
 }
 
+func TestWalkChangesIgnoringTimes(t *testing.T) {
+	lower := t.TempDir()
+	upper := t.TempDir()
+
+	for _, root := range []string{lower, upper} {
+		for _, name := range []string{"same", "mode", "content"} {
+			writeFile(t, root, name, "before")
+		}
+		writeSymlink(t, root, "link", "same")
+		require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o755))
+	}
+	mt := time.Unix(1775443663, 799549393)
+	for _, name := range []string{"same", "mode", "content"} {
+		require.NoError(t, os.Chtimes(filepath.Join(lower, name), mt, mt))
+	}
+	setSymlinkTimes(t, filepath.Join(lower, "link"), mt)
+	writeFile(t, upper, "content", "after!")
+	require.NoError(t, os.Chmod(filepath.Join(upper, "mode"), 0o600))
+	require.NoError(t, os.Chmod(filepath.Join(upper, "dir"), 0o700))
+
+	var changed []string
+	require.NoError(t, WalkChanges(context.Background(), lower, upper, CompareIgnoringTimes, collectPaths(&changed)))
+	require.Equal(t, []string{"/content", "/dir", "/mode"}, changed)
+}
+
 func TestInodeOnlyComparisonDoesNotReadContent(t *testing.T) {
 	lower := filepath.Join(t.TempDir(), "file")
 	upper := filepath.Join(t.TempDir(), "file")

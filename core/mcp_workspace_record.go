@@ -7,9 +7,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"reflect"
-	"slices"
-	"strings"
-	"syscall"
+
+	continuityfs "github.com/containerd/continuity/fs"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/snapshots/fsdiff"
@@ -24,8 +23,8 @@ import (
 //
 // next is returned as it is when it differs from prev in more than edits (its
 // source, Git ref, cwd, configuration or mounts), when prev reads a client's
-// checkout, or when patches can't express the edits exactly: binary or large
-// content, and owners or modes Git doesn't record.
+// checkout, when the edits are binary or too large to record, or when applying
+// the patches doesn't give the files next has (see checkSameFiles).
 func recordWorkspaceEdits(ctx context.Context, srv *dagql.Server, prev, next dagql.ObjectResult[*Workspace]) dagql.ObjectResult[*Workspace] {
 	recorded, err := workspaceEditsAsPatches(ctx, srv, prev, next)
 	if err != nil {
@@ -91,31 +90,17 @@ func patchedWorkspace(ctx context.Context, srv *dagql.Server, prev, next dagql.O
 	if err != nil {
 		return none, err
 	}
-	if err := checkPatchKeepsMetadata(ctx, changes, rendered); err != nil {
-		return none, err
-	}
-	if rendered.IsEmpty() {
-		return prev, nil
-	}
 	// Leave markers, as for a changeset (see MCP.applyChangesetPatch): the
 	// patch fits now, and a replay of what comes before it may differ.
 	patched, err := ApplyPatchOnto(ctx, srv, prev, rendered, "workspace.patch", PatchConflictLeaveMarkers)
 	if err != nil {
 		return none, err
 	}
-	// Applying is lazy: fail here, where there is a way out.
 	root, ok := patched.Self().SourceDirectory()
 	if !ok {
 		return none, errors.New("the patched workspace has no root")
 	}
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return none, err
-	}
-	if err := cache.Evaluate(ctx, root); err != nil {
-		return none, fmt.Errorf("apply patch: %w", err)
-	}
-	return patched, nil
+	return patched, checkSameFiles(ctx, after, root)
 }
 
 // sameWorkspaceButFiles reports whether two workspaces can differ only in the
@@ -154,83 +139,26 @@ func sameResult(a, b dagql.IDable) bool {
 	return stableIDDigest(aID) == stableIDDigest(bID)
 }
 
-// checkPatchKeepsMetadata fails if rendered, a rendering of changes against
-// their own Before, would leave another owner or mode than After has.
-func checkPatchKeepsMetadata(ctx context.Context, changes dagql.ObjectResult[*Changeset], rendered *PatchOnto) error {
-	return changes.Self().withMountedDirs(ctx, func(ctx context.Context, beforeDir, afterDir string, layers *fsdiff.LayerDelta) error {
-		delta, err := collectChangesetDelta(ctx, beforeDir, afterDir, layers)
-		if err != nil {
+// checkSameFiles fails if patched, rebuilt with a patch, has other files than
+// after, what the tool returned: another path, content, mode or owner. A patch
+// loses an owner or mode that Git doesn't record, and applying one can do more
+// than it says: a `*` in a removed file's name is a pattern, and .gitattributes
+// can convert line endings.
+func checkSameFiles(ctx context.Context, after, patched dagql.ObjectResult[*Directory]) error {
+	changes, err := NewChangeset(ctx, after, patched)
+	if err != nil {
+		return err
+	}
+	return changes.withMountedDirs(ctx, func(ctx context.Context, afterDir, patchedDir string, layers *fsdiff.LayerDelta) error {
+		differs := func(kind continuityfs.ChangeKind, p string, _ fs.FileInfo, err error) error {
+			if err == nil && kind != continuityfs.ChangeKindUnmodified {
+				err = fmt.Errorf("a patch does not keep %q as it is", p)
+			}
 			return err
 		}
-		check := func(p string, onBothSides bool) error {
-			p = strings.TrimSuffix(p, "/")
-			after, err := lstatInRoot(afterDir, p)
-			if err != nil {
-				return err
-			}
-			var before fs.FileInfo
-			if onBothSides {
-				if before, err = lstatInRoot(beforeDir, p); err != nil {
-					return err
-				}
-			}
-			created := slices.ContainsFunc(rendered.NewDirectories, func(dir PatchOntoDirectory) bool { return dir.Path == p })
-			if !patchKeepsMetadata(before, after, created) {
-				return fmt.Errorf("a patch does not keep the mode or owner of %q", p)
-			}
-			return nil
+		if layers.Empty() {
+			return fsdiff.WalkChanges(ctx, afterDir, patchedDir, fsdiff.CompareIgnoringTimes, differs)
 		}
-		for _, p := range slices.Concat(delta.addedFiles, delta.addedDirs) {
-			if err := check(p, false); err != nil {
-				return err
-			}
-		}
-		for _, p := range slices.Concat(delta.modifiedCandidates, delta.attributeDirs) {
-			if err := check(p, true); err != nil {
-				return err
-			}
-		}
-		return nil
+		return fsdiff.WalkLayerDeltaChanges(ctx, differs, *layers, patchedDir, afterDir, fsdiff.CompareIgnoringTimes)
 	})
-}
-
-// patchKeepsMetadata reports whether applying a patch leaves a path with the
-// owner and mode in after. before is what the path was, or nil for one the
-// patch creates. created is set for a directory that is created with its own
-// mode (PatchOnto.NewDirectories).
-func patchKeepsMetadata(before, after fs.FileInfo, created bool) bool {
-	if before == nil {
-		return patchCreatesMetadata(after, created)
-	}
-	if after.IsDir() {
-		// A patch leaves a directory that exists as it is.
-		return before.Mode() == after.Mode() && sameOwner(before, after)
-	}
-	// Git sees no change from one mode or owner it doesn't record to one it
-	// does, so the patch would leave it out.
-	return patchCreatesMetadata(before, false) && patchCreatesMetadata(after, false)
-}
-
-// patchCreatesMetadata reports whether a file or directory that a patch
-// creates gets the owner and mode in info.
-func patchCreatesMetadata(info fs.FileInfo, created bool) bool {
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && (stat.Uid != 0 || stat.Gid != 0) {
-		return false
-	}
-	switch mode := info.Mode(); mode.Type() {
-	case fs.ModeSymlink:
-		return true
-	case fs.ModeDir:
-		return mode&^fs.ModeDir == 0o755 || created && mode&^(fs.ModeDir|fs.ModePerm) == 0
-	case 0:
-		return mode == 0o644 || mode == 0o755
-	default:
-		return false
-	}
-}
-
-func sameOwner(a, b fs.FileInfo) bool {
-	aStat, aOK := a.Sys().(*syscall.Stat_t)
-	bStat, bOK := b.Sys().(*syscall.Stat_t)
-	return aOK && bOK && aStat.Uid == bStat.Uid && aStat.Gid == bStat.Gid
 }
