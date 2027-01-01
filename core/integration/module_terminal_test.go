@@ -857,6 +857,51 @@ func (ModuleSuite) TestDaggerTerminal(ctx context.Context, t *testctx.T) {
 		err = cmd.Wait()
 		require.Error(t, err)
 	})
+	// The shell of a failed exec isn't the image's service, so a health check
+	// of the image that fails doesn't end it.
+	t.Run("on failure under a failing healthcheck", func(ctx context.Context, t *testctx.T) {
+		console, err := newTUIConsole(t, 60*time.Second)
+		require.NoError(t, err)
+		defer console.Close()
+
+		tty := console.Tty()
+		err = pty.Setsize(tty, &pty.Winsize{Rows: 6, Cols: 200})
+		require.NoError(t, err)
+
+		// The volatile variable keeps the healthcheck under the command.
+		cmd := hostDaggerCommandRaw(ctx, t, t.TempDir(), "--shell-on-error", "-c",
+			`container | from `+alpineImage+` | with-docker-healthcheck false --retries 1 | `+
+				`with-volatile-variable RUN 1 | with-exec false | stdout`)
+		cmd.Stdin = tty
+		cmd.Stdout = tty
+		cmd.Stderr = tty
+
+		err = cmd.Start()
+		require.NoError(t, err)
+
+		prompt := "/ # "
+
+		_, err = console.ExpectString(prompt)
+		require.NoError(t, err)
+
+		// Long enough that a health check of the shell would have failed.
+		_, err = console.SendLine("sleep 3; echo still-$((1+1))")
+		require.NoError(t, err)
+
+		_, err = console.ExpectString("still-2")
+		require.NoError(t, err)
+
+		_, err = console.ExpectString(prompt)
+		require.NoError(t, err)
+
+		_, err = console.SendLine("exit")
+		require.NoError(t, err)
+
+		go console.ExpectEOF()
+
+		err = cmd.Wait()
+		require.Error(t, err)
+	})
 }
 
 // tuiConsole wraps expect.Console with methods that allow us to enforce
