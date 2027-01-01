@@ -217,6 +217,32 @@ func TestEngineObjectsStateSubPath(t *testing.T) {
 	}
 }
 
+func TestEngineObjectsCACertificates(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "corp"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "corp", "root.crt"), []byte("cert"), 0o600))
+
+	origCerts, origConfig := engineCertificatesPath, engineConfigPath
+	t.Cleanup(func() { engineCertificatesPath, engineConfigPath = origCerts, origConfig })
+	engineCertificatesPath = dir
+	engineConfigPath = filepath.Join(dir, "missing.json")
+
+	cfg, err := parsePodConfig(url.Values{})
+	require.NoError(t, err)
+	image := &imageTarget{Ref: "registry.example/dagger:v1", Version: "v1"}
+	objs, err := kubectlImageDriver.engineObjects("dagger", image, cfg, &DriverOpts{})
+	require.NoError(t, err)
+
+	// The pod runs Linux, whatever OS the client runs.
+	require.Equal(t, map[string][]byte{"corp___root.crt": []byte("cert")}, objs.secret.Data)
+	volume := objs.pod.Spec.Volumes[len(objs.pod.Spec.Volumes)-1]
+	require.Equal(t, []corev1.KeyToPath{{Key: "corp___root.crt", Path: "corp/root.crt"}}, volume.Secret.Items)
+	mounts := objs.pod.Spec.Containers[0].VolumeMounts
+	mount := mounts[len(mounts)-1]
+	require.Equal(t, "corp/root.crt", mount.SubPath)
+	require.Equal(t, distconsts.EngineCustomCACertsDir+"/corp/root.crt", mount.MountPath)
+}
+
 // fakeProvisionKubectl puts a kubectl on PATH that gets the given pod, if
 // any, succeeds at everything else, and records its arguments in the
 // returned file, one invocation per line.
