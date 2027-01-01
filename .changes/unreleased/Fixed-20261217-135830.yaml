@@ -1,0 +1,6 @@
+kind: Fixed
+body: '`dagger cloud checks on` now works for organizations that have Cloud Checks without Cloud Modules.'
+time: 2026-12-17T13:58:30.50244-08:00
+custom:
+    Author: shykes
+    PR: "15588"
