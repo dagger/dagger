@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Module functions that read live Git refs or tags, host workspace files, unchecksummed `http()` URLs, or called functions with stricter `+cache` policies no longer return stale cached results when those inputs change
+  Previously, calling a module function that read live Git refs or tags, retained `.git` trees (`tree(includeTags: true)`, `tree(depth: 0)`, `WorkspaceGit.directory`), host checkout files or a called function's `+defaultPath` defaults, public `http()` URLs without a `checksum`, or called functions with `+cache="session"`, `+cache="never"`, or a TTL could return an earlier result after those inputs changed across sessions or commits (closing the cross-commit staleness caveat from #15658). The engine now records those reads and revalidates them before reusing a cached result across sessions and commits, without re-running the function when the observed inputs have not changed. Functions on a local host checkout (including `currentWorkspace()`, injected `Workspace` arguments, and mid-session `Workspace.export` edits) now reuse cached results across sessions the same way. Pure functions with no external reads keep exact cache hits locally and over the remote cache. Container image tags not pinned in `dagger.lock` (`Container.from` and Dockerfile `FROM`) keep their existing behavior; use `dagger.lock` or digest pins when you need tag pinning.
+time: 2027-01-01T02:30:00Z
+custom:
+    Author: sipsma
+    PR: "15730"

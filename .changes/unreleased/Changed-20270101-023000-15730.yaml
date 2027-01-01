@@ -1,0 +1,8 @@
+kind: Changed
+body: |-
+  Reading local Git refs, tags, and `.git` trees in a workspace, and remote `tree(includeTags: true)`, is faster
+  Local Git metadata reads (`WorkspaceGit.head`, refs, tags, `releaseTag`, `ancestorReleaseTag`) and `WorkspaceGit.directory` now inspect checkout state directly before packing `.git` objects, and remote `tree(includeTags: true)` captures tags in one snapshot. On the `dagger/dagger` repository, cold `WorkspaceGit.head.targetCommit.releaseTag` dropped from 9.05 s to 0.58 s, cold `WorkspaceGit.directory` from 26.86 s to 0.94 s, and cold remote `tree(includeTags: true)` from 1.64 s to 0.33 s.
+time: 2027-01-01T02:30:00Z
+custom:
+    Author: sipsma
+    PR: "15730"
