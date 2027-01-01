@@ -1,0 +1,10 @@
+kind: Added
+body: |-
+  Modules can pin what a function returns in `dagger.lock`, with the new function cache policy `lock`.
+  Dagger runs such a function once for each set of arguments and records the string that it returns. Later sessions use the recorded string without running the function, until `dagger lock update` runs it again. A package module can use this to keep the package versions that it resolved.
+
+  Declare it with `// +cache="lock"` in Go, `@cache(policy: FunctionCachePolicy.LOCK)` in Dang or `@func({ cache: "lock" })` in TypeScript. The module must target v1.0.2 or later. See the [`dagger.lock` reference](https://docs.dagger.io/reference/config-files/dagger-lock#module-functions).
+time: 2026-12-31T18:25:00-08:00
+custom:
+  Author: sipsma
+  PR: "15746"
