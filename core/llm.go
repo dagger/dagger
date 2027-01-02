@@ -291,10 +291,6 @@ type LLMCallOpts struct {
 	// the provider creates so the TUI can branch the conversation from them.
 	CallDigest string
 
-	// A budget-thinking Anthropic model can't start thinking in the middle of
-	// a tool turn begun without its signed thinking.
-	foreignToolTurn bool
-
 	// PartialUsage, if set, receives the usage the provider had reported when
 	// ctx ended this API call. Most report none before the end.
 	PartialUsage *LLMTokenUsage
@@ -2719,19 +2715,6 @@ func checkReasoningNoteTail(history []*LLMMessage, mergesAssistantTurns bool) er
 	return nil
 }
 
-func (endpoint *LLMEndpoint) hasForeignToolTurn(history []*LLMMessage) bool {
-	if endpoint.ReasoningMode != LLMReasoningBudget {
-		return false
-	}
-	key := endpoint.ReplayKey()
-	for _, msg := range history[codexTurnIndex(history)+1:] {
-		if msg.Role == LLMMessageRoleAssistant && msg.ReplayKey != key && len(msg.ToolCalls()) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
@@ -2774,7 +2757,6 @@ func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, me
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		opts.foreignToolTurn = ep.hasForeignToolTurn(opts.conversation(messages))
 		res, sendErr = client.SendQuery(ctx, ep.replayHistory(messages), tools, &opts)
 		if sendErr != nil {
 			var finished *ModelFinishedError

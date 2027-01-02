@@ -53,6 +53,79 @@ func wireTestClient(t *testing.T, endpoint LLMEndpoint, url string) LLMClient {
 	return &GenaiClient{client: api, endpoint: &endpoint}
 }
 
+// Capture the actual Anthropic request after the send loop resolves the route.
+func haikuReplaySession(t *testing.T) (context.Context, *LLM, func() map[string]json.RawMessage) {
+	t.Helper()
+	requests := make(chan map[string]json.RawMessage, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		requests <- request
+		w.WriteHeader(http.StatusBadRequest) // capture only, no retry
+	}))
+	t.Cleanup(server.Close)
+	ctx, env := newLLMEndpointTestCtx(t)
+	env.anthropic.BaseURL = server.URL
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	llm, err := query.NewLLM(ctx, "claude-haiku-4-5", "anthropic")
+	require.NoError(t, err)
+	return ctx, llm.WithReasoningEffort("high"), func() map[string]json.RawMessage {
+		t.Helper()
+		require.NotEmpty(t, requests, "no request reached the test provider")
+		return <-requests
+	}
+}
+
+func TestBudgetThinkingAfterToolCompaction(t *testing.T) {
+	ctx, llm, request := haikuReplaySession(t)
+	haiku, err := llm.Endpoint(ctx)
+	require.NoError(t, err)
+	openai := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5"}
+	batch := func(llm *LLM, ep *LLMEndpoint, id, signature string) *LLM {
+		var blocks []*LLMContentBlock
+		if signature != "" {
+			blocks = append(blocks, &LLMContentBlock{Kind: LLMContentThinking, Text: "checking", Signature: signature})
+		}
+		blocks = append(blocks, &LLMContentBlock{Kind: LLMContentToolCall, CallID: id, ToolName: "read", Arguments: JSON(`{}`)})
+		return llm.WithResponseReplayKey(blocks, LLMTokenUsage{}, ep.ReplayKey(), ep.Model).WithToolResult(id, "done", false)
+	}
+	send := func(llm *LLM) map[string]json.RawMessage {
+		t.Helper()
+		_, err := llm.sendQueryWithRetry(ctx, nil, renderMessagesForModel(llm.Messages), nil, "", 0)
+		require.Error(t, err)
+		return request()
+	}
+	foreign := batch(llm.WithPrompt("read"), openai, "first", "foreign-signature")
+	require.Empty(t, send(foreign)["thinking"])
+	// Haiku continues without thinking. Compaction retires the foreign batch
+	// but keeps the unsigned native call and its result in the same turn.
+	continued := batch(foreign, haiku, "second", "")
+	req, err := continued.handoffRequestWith(haiku, nil, continued.messagesToRetire(continued.CompactionBoundary()), 0)
+	require.NoError(t, err)
+	require.True(t, req.opts.Handoff)
+	_, _, err = continued.generateSummary(ctx, nil, req, nil)
+	require.Error(t, err)
+	require.Empty(t, request()["thinking"])
+	compacted, err := continued.WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	wire := send(compacted)
+	require.NotContains(t, string(wire["messages"]), "first")
+	require.Contains(t, string(wire["messages"]), `"tool_use_id":"second"`)
+	require.Empty(t, wire["thinking"])
+	require.Contains(t, string(send(compacted.WithPrompt("more"))["thinking"]), "budget_tokens")
+
+	// A native batch that retained its signed thinking can still use it.
+	signed := batch(llm.WithPrompt("read"), haiku, "first", "earlier-signature")
+	signed, err = batch(signed, haiku, "second", "native-signature").WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	wire = send(signed)
+	require.Contains(t, string(wire["thinking"]), "budget_tokens")
+	require.Contains(t, string(wire["messages"]), "native-signature")
+}
+
 // A handoff can only read the prompt cache if its request matches the
 // conversation's own up to the temporary message, settings included.
 func TestHandoffKeepsRequestPrefix(t *testing.T) {

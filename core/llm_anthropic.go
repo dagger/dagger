@@ -518,6 +518,27 @@ type anthropicReasoning struct {
 	enabled bool
 }
 
+// Check the projected conversation, not just the route of the latest call.
+// After a swap, even native calls can be unsigned, and compaction can retire
+// every earlier batch that explains why thinking was suspended.
+func hasUnsignedToolBatch(history []*LLMMessage) bool {
+	for _, msg := range history[codexTurnIndex(history)+1:] {
+		if msg.Role != LLMMessageRoleAssistant {
+			continue
+		}
+		signed := false
+		for _, block := range msg.Content {
+			if block.Kind == LLMContentThinking && block.Signature != "" {
+				signed = true // includes redacted thinking
+			}
+			if block.Kind == LLMContentToolCall && !signed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // anthropicThinkingBudgets maps reasoning effort levels onto extended-thinking
 // token budgets, for models that take a budget rather than an effort level.
 var anthropicThinkingBudgets = map[string]int64{
@@ -552,10 +573,7 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 		// Changing the reasoning configuration would miss the cache, and a
 		// budget depends on the output cap. Take the step's own, and lower only
 		// the cap, leaving room for the budget and the summary.
-		step := c.reasoningParams(opts.conversation(history), tools, &LLMCallOpts{
-			MaxTokens:       opts.StepMaxTokens,
-			foreignToolTurn: opts.foreignToolTurn,
-		})
+		step := c.reasoningParams(opts.conversation(history), tools, &LLMCallOpts{MaxTokens: opts.StepMaxTokens})
 		output := int64(opts.MaxTokens)
 		if budget := step.thinking.GetBudgetTokens(); budget != nil {
 			output = max(output, *budget+summaryMaxTokens)
@@ -596,7 +614,7 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 	if c.endpoint.ReasoningMode == LLMReasoningBudget {
 		// Budget thinking cannot be enabled mid-tool-loop without the
 		// original signed thinking. Resume it on the next ordinary prompt.
-		if opts != nil && opts.foreignToolTurn {
+		if hasUnsignedToolBatch(history) {
 			return anthropicReasoning{maxTokens: maxTokens}
 		}
 		budget, ok := anthropicThinkingBudgets[effort]

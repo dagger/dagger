@@ -114,14 +114,13 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	haiku := &AnthropicClient{endpoint: &LLMEndpoint{Provider: Anthropic, Model: "claude-haiku-4-5", ReasoningMode: LLMReasoningBudget, ReasoningEffort: "high"}}
 	pending := haiku.endpoint.replayHistory(base.Messages)
 	thinking := func(history []*LLMMessage) bool {
-		return haiku.reasoningParams(history, nil, &LLMCallOpts{foreignToolTurn: haiku.endpoint.hasForeignToolTurn(history)}).enabled
+		return haiku.reasoningParams(history, nil, &LLMCallOpts{}).enabled
 	}
 	require.False(t, thinking(pending))
 	// A compaction handoff uses the same reasoning settings as the next
 	// step. Its temporary user message doesn't start a new tool turn.
 	pending = append(pending, textMsg(LLMMessageRoleUser, "summarize"))
 	opts := &LLMCallOpts{Handoff: true, MaxTokens: summaryMaxTokens}
-	opts.foreignToolTurn = haiku.endpoint.hasForeignToolTurn(opts.conversation(pending))
 	require.False(t, haiku.reasoningParams(pending, nil, opts).enabled)
 	require.True(t, thinking(pending), "the same prompt as ordinary user input resumes thinking")
 
@@ -132,7 +131,7 @@ func TestLLMModelSwapReplay(t *testing.T) {
 	anthropic.endpoint.ReasoningMode, anthropic.endpoint.ReasoningEffort = LLMReasoningBudget, "high"
 	history := []*LLMMessage{textMsg(LLMMessageRoleUser, "before"), {Role: LLMMessageRoleAssistant, Content: blocks[:1], ReplayKey: anthropic.endpoint.ReplayKey()}, textMsg(LLMMessageRoleUser, "after")}
 	history = append(history, base.Messages...)
-	_, err = anthropic.SendQuery(ctx, anthropic.endpoint.replayHistory(history), nil, &LLMCallOpts{foreignToolTurn: anthropic.endpoint.hasForeignToolTurn(history)})
+	_, err = anthropic.SendQuery(ctx, anthropic.endpoint.replayHistory(history), nil, &LLMCallOpts{})
 	require.Error(t, err) // the test server captures and rejects the request
 	select {
 	case raw := <-requests:
