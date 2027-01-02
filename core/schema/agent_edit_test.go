@@ -132,6 +132,101 @@ func TestAgentBoundaryEditPreservesResumeInput(t *testing.T) {
 	}
 }
 
+func TestAgentModelSwapPendingToolResult(t *testing.T) {
+	const target = "claude-opus-4-6"
+	for _, source := range []core.LLMEndpoint{
+		{Provider: core.OpenAI, Model: "gpt-5"},
+		{Provider: core.Anthropic, Model: target},
+	} {
+		t.Run(source.Model, func(t *testing.T) {
+			cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+			ctx, srv, agents, provider := passiveSession(t, cache, nil, "swap", func(n int64) string {
+				return anthropicText(n, "continued")
+			})
+			provider.unblock()
+
+			// Seed a recorded step, including the private provenance that a real
+			// inference pins. No new user prompt separates the result from resume.
+			signature := "native-signature"
+			if source.Provider == core.OpenAI {
+				signature = `{"id":"rs_test","encrypted_content":"synthetic-encrypted-state","summary":["check first"]}`
+			}
+			content, err := (dagql.ArrayInput[dagql.InputObject[core.LLMContentBlockInput]]{}).Decoder().DecodeInput([]any{
+				map[string]any{"kind": "THINKING", "text": "check first", "signature": signature, "arguments": ""},
+				map[string]any{"kind": "TOOL_CALL", "callId": "call_1", "toolName": "check", "arguments": `{"n":1}`},
+			})
+			require.NoError(t, err)
+			var seed dagql.ObjectResult[*core.LLM]
+			require.NoError(t, srv.Select(ctx, srv.Root(), &seed,
+				dagql.Selector{Field: "llm", Args: []dagql.NamedInput{
+					{Name: "model", Value: dagql.Opt(dagql.String(source.Model))},
+					{Name: "provider", Value: dagql.Opt(dagql.String(source.Provider))},
+				}},
+				dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.String("check")}}},
+				dagql.Selector{Field: "withResponse", Args: []dagql.NamedInput{
+					{Name: "content", Value: content},
+					{Name: "replayKey", Value: dagql.Opt(dagql.String(source.ReplayKey()))},
+					{Name: "sourceModel", Value: dagql.Opt(dagql.String(source.Model))},
+				}},
+				dagql.Selector{Field: "withToolResult", Args: []dagql.NamedInput{
+					{Name: "callId", Value: dagql.String("call_1")},
+					{Name: "content", Value: dagql.String("one")},
+					{Name: "errored", Value: dagql.Boolean(false)},
+				}}))
+			agent, err := spawnIdentityAgent(ctx, srv, seed)
+			require.NoError(t, err)
+			rt, err := agents.Require(ctx, agent)
+			require.NoError(t, err)
+			before, err := rt.BeginConversationEdit(ctx, "swap")
+			require.NoError(t, err)
+			defer rt.AbortConversationEdit("swap")
+			var edited dagql.ObjectResult[*core.LLM]
+			require.NoError(t, srv.Select(ctx, before, &edited,
+				dagql.Selector{Field: "withModel", Args: []dagql.NamedInput{{Name: "model", Value: dagql.String(target)}}},
+				dagql.Selector{Field: "withReasoningEffort", Args: []dagql.NamedInput{{Name: "effort", Value: dagql.String("high")}}}))
+			require.NoError(t, rt.CommitConversationEdit(ctx, "swap", edited))
+			require.NoError(t, rt.Resume(ctx))
+			state, err := rt.WaitSettled(ctx)
+			require.NoError(t, err)
+			require.Equal(t, core.AgentStateIdle, state)
+			require.EqualValues(t, 1, provider.requests())
+			body := provider.body(0)
+			var request struct {
+				Model    string
+				Thinking struct{ Type string }
+				Messages []struct {
+					Role    string
+					Content []json.RawMessage
+				}
+			}
+			require.NoError(t, json.Unmarshal([]byte(body), &request))
+			require.Equal(t, target, request.Model)
+			require.Equal(t, "adaptive", request.Thinking.Type)
+			require.Len(t, request.Messages, 3)
+			assistant := request.Messages[1]
+			require.Equal(t, "assistant", assistant.Role)
+			require.Len(t, assistant.Content, 2)
+			if source.Provider == core.OpenAI {
+				require.NotContains(t, body, "synthetic-encrypted-state")
+				require.JSONEq(t, `{"type":"text","text":"\n\nEarlier reasoning from gpt-5:\ncheck first\n[End of earlier reasoning]\n\n"}`, string(assistant.Content[0]))
+			} else {
+				require.JSONEq(t, `{"type":"thinking","thinking":"check first","signature":"native-signature"}`, string(assistant.Content[0]))
+			}
+			require.JSONEq(t, `{"type":"tool_use","id":"call_1","name":"check","input":{"n":1}}`, string(assistant.Content[1]))
+			require.Equal(t, "user", request.Messages[2].Role)
+			require.Len(t, request.Messages[2].Content, 1)
+			require.Empty(t, anthropicToolOrderError(body))
+			require.Contains(t, string(request.Messages[2].Content[0]), `"one"`)
+			snapshot := rt.Snapshot().Self()
+			require.Equal(t, signature, snapshot.Messages[1].Content[0].Signature)
+			reply, _ := snapshot.LastReply()
+			require.Equal(t, "continued", reply)
+		})
+	}
+}
+
 func TestAgentBoundaryEditPrivateSchema(t *testing.T) {
 	cache, err := dagql.NewCache(t.Context(), "", nil, nil)
 	require.NoError(t, err)
