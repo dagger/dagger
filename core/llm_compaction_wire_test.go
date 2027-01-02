@@ -126,6 +126,43 @@ func TestBudgetThinkingAfterToolCompaction(t *testing.T) {
 	require.Contains(t, string(wire["messages"]), "native-signature")
 }
 
+func TestHandoffReplayUsesSendingRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		measured int64
+		full     bool
+	}{
+		{"full", 1200, true},
+		{"bounded", 199_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, llm, request := haikuReplaySession(t)
+			// The live route may change after sizing the handoff. A reply
+			// native at planning time is foreign to the sending endpoint.
+			previous := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5", ContextWindow: 200_000}
+			llm = llm.WithPrompt("start").WithResponse([]*LLMContentBlock{
+				{Kind: LLMContentThinking, Text: "unverified-note", Signature: "private-import"},
+				{Kind: LLMContentText, Text: "imported answer"},
+			}, LLMTokenUsage{}).WithPrompt("next").WithResponseReplayKey([]*LLMContentBlock{
+				{Kind: LLMContentThinking, Text: "check first", Signature: "private-source"},
+				{Kind: LLMContentText, Text: "recorded answer"},
+			}, LLMTokenUsage{InputTokens: tc.measured}, previous.ReplayKey(), previous.Model)
+			req, err := llm.handoffRequestWith(previous, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.full, req.opts.Handoff)
+			_, _, err = llm.generateSummary(ctx, nil, req, nil)
+			require.Error(t, err) // capture only
+			wire := string(request()["messages"])
+			require.NotContains(t, wire, "private-")
+			require.NotContains(t, wire, "unverified-note")
+			require.Contains(t, wire, "imported answer")
+			require.Contains(t, wire, `Earlier reasoning from gpt-5:\ncheck first\n[End of earlier reasoning]`)
+			require.Contains(t, wire, "recorded answer")
+			require.Contains(t, llm.Transcript(false), "unverified-note")
+		})
+	}
+}
+
 // A handoff can only read the prompt cache if its request matches the
 // conversation's own up to the temporary message, settings included.
 func TestHandoffKeepsRequestPrefix(t *testing.T) {

@@ -468,9 +468,7 @@ func settledMessages(messages []*LLMMessage) []*LLMMessage {
 
 // handoffRequest is the one model request of a compaction.
 type handoffRequest struct {
-	messages []*LLMMessage
-	tools    []LLMTool
-	opts     LLMCallOpts
+	llmRequest
 	// textLimit is what counts as a usable summary, in tokens.
 	textLimit int64
 }
@@ -531,11 +529,14 @@ func (llm *LLM) handoffRequestWith(ep *LLMEndpoint, tools []LLMTool, retired []*
 	}
 
 	instructions := handoffPrompt + "\n\n" + handoffRules + "\n\n" + partialHandoffRules + guidance
-	transcript, err := boundedTranscript(retired, room*3-int64(len(instructions)))
-	if err != nil {
-		return nil, err
+	budget := room*3 - int64(len(instructions))
+	if budget < 256 {
+		return nil, errors.New("compaction instructions leave no room for history in the model's context window")
 	}
-	req.messages = []*LLMMessage{newTextMessage(LLMMessageRoleSystem, instructions), newTextMessage(LLMMessageRoleUser, transcript)}
+	// Keep the blocks structured until each send attempt has resolved its
+	// route. Flattening them now would bypass reasoning replay policy.
+	req.messages = renderMessagesForModel(retired)
+	req.bounded = &boundedHandoff{instructions: instructions, budget: budget}
 	return req, nil
 }
 
@@ -543,19 +544,21 @@ func newTextMessage(role LLMMessageRole, text string) *LLMMessage {
 	return &LLMMessage{Role: role, Content: []*LLMContentBlock{{Kind: LLMContentText, Text: text}}}
 }
 
-// boundedTranscript renders messages as text of at most budget bytes, keeping
-// the start, with any earlier handoff, and the latest evidence.
-func boundedTranscript(messages []*LLMMessage, budget int64) (string, error) {
+type boundedHandoff struct {
+	instructions string
+	budget       int64 // bytes available for the transcript
+}
+
+// Render only the projected messages, keeping the start, with any earlier
+// handoff, and the latest evidence.
+func (h *boundedHandoff) render(messages []*LLMMessage) []*LLMMessage {
 	const gap = "\n[... middle of transcript omitted ...]\n"
-	if budget < 256 {
-		return "", errors.New("compaction instructions leave no room for history in the model's context window")
-	}
-	transcript := (&LLM{Messages: renderMessagesForModel(messages)}).Transcript(false)
-	if int64(len(transcript)) > budget {
-		keep := budget - int64(len(gap))
+	transcript := (&LLM{Messages: messages}).Transcript(false)
+	if int64(len(transcript)) > h.budget {
+		keep := h.budget - int64(len(gap))
 		transcript = strings.ToValidUTF8(transcript[:keep/2]+gap+transcript[int64(len(transcript))-keep/2:], "")
 	}
-	return transcript, nil
+	return []*LLMMessage{newTextMessage(LLMMessageRoleSystem, h.instructions), newTextMessage(LLMMessageRoleUser, transcript)}
 }
 
 // ErrDiscardedCompaction means the model finished without a usable summary, or
@@ -721,10 +724,10 @@ func (llm *LLM) generateSummary(ctx context.Context, approval *llmStepApproval, 
 	timeout := LLMCompactionTimeout
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	opts := req.opts
-	opts.PartialUsage = &usage
-	opts.RequireFinish = true
-	res, err := llm.sendWithRetry(callCtx, approval, req.messages, req.tools, opts)
+	call := req.llmRequest
+	call.opts.PartialUsage = &usage
+	call.opts.RequireFinish = true
+	res, err := llm.sendWithRetry(callCtx, approval, call)
 	if err != nil {
 		var finished *ModelFinishedError
 		if errors.As(err, &finished) { // e.g. truncated or refused, but billed

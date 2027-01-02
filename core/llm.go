@@ -2718,11 +2718,30 @@ func checkReasoningNoteTail(history []*LLMMessage, mergesAssistantTurns bool) er
 // sendQueryWithRetry submits the conversation to the model's endpoint,
 // retrying retryable provider failures with exponential backoff.
 func (llm *LLM) sendQueryWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, llmCallDigest string, maxTokens int) (*LLMResponse, error) {
-	return llm.sendWithRetry(ctx, approval, messages, tools, LLMCallOpts{MaxTokens: maxTokens, CallDigest: llmCallDigest})
+	return llm.sendWithRetry(ctx, approval, llmRequest{
+		messages: messages,
+		tools:    tools,
+		opts:     LLMCallOpts{MaxTokens: maxTokens, CallDigest: llmCallDigest},
+	})
 }
 
-func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, messages []*LLMMessage, tools []LLMTool, opts LLMCallOpts) (*LLMResponse, error) {
-	for i, msg := range messages {
+type llmRequest struct {
+	messages []*LLMMessage
+	tools    []LLMTool
+	opts     LLMCallOpts
+	bounded  *boundedHandoff
+}
+
+func (req *llmRequest) historyFor(ep *LLMEndpoint) []*LLMMessage {
+	history := ep.replayHistory(req.messages)
+	if req.bounded != nil {
+		return req.bounded.render(history)
+	}
+	return history
+}
+
+func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, req llmRequest) (*LLMResponse, error) {
+	for i, msg := range req.messages {
 		if msg == nil {
 			return nil, fmt.Errorf("message %d: nil message", i)
 		}
@@ -2757,7 +2776,7 @@ func (llm *LLM) sendWithRetry(ctx context.Context, approval *llmStepApproval, me
 		// spans (thinking, response, tool calls); it sets the call digest on them
 		// so the TUI can branch from a span, and ends them (or the loop does for
 		// text/thinking spans, once tool results are applied).
-		res, sendErr = client.SendQuery(ctx, ep.replayHistory(messages), tools, &opts)
+		res, sendErr = client.SendQuery(ctx, req.historyFor(ep), req.tools, &req.opts)
 		if sendErr != nil {
 			var finished *ModelFinishedError
 			if errors.As(sendErr, &finished) {
