@@ -53,6 +53,185 @@ func wireTestClient(t *testing.T, endpoint LLMEndpoint, url string) LLMClient {
 	return &GenaiClient{client: api, endpoint: &endpoint}
 }
 
+// Capture the actual Anthropic request after the send loop resolves the route.
+func haikuReplaySession(t *testing.T) (context.Context, *LLM, func() map[string]json.RawMessage) {
+	t.Helper()
+	requests := make(chan map[string]json.RawMessage, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		requests <- request
+		w.WriteHeader(http.StatusBadRequest) // capture only, no retry
+	}))
+	t.Cleanup(server.Close)
+	ctx, env := newLLMEndpointTestCtx(t)
+	env.anthropic.BaseURL = server.URL
+	query, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	llm, err := query.NewLLM(ctx, "claude-haiku-4-5", "anthropic")
+	require.NoError(t, err)
+	return ctx, llm.WithReasoningEffort("high"), func() map[string]json.RawMessage {
+		t.Helper()
+		require.NotEmpty(t, requests, "no request reached the test provider")
+		return <-requests
+	}
+}
+
+func TestBudgetThinkingAfterToolCompaction(t *testing.T) {
+	ctx, llm, request := haikuReplaySession(t)
+	haiku, err := llm.Endpoint(ctx)
+	require.NoError(t, err)
+	openai := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5"}
+	batch := func(llm *LLM, ep *LLMEndpoint, id, signature string) *LLM {
+		var blocks []*LLMContentBlock
+		if signature != "" {
+			blocks = append(blocks, &LLMContentBlock{Kind: LLMContentThinking, Text: "checking", Signature: signature})
+		}
+		blocks = append(blocks, &LLMContentBlock{Kind: LLMContentToolCall, CallID: id, ToolName: "read", Arguments: JSON(`{}`)})
+		return llm.WithResponseReplayKey(blocks, LLMTokenUsage{}, ep.ReplayKey(), ep.Model).WithToolResult(id, "done", false)
+	}
+	send := func(llm *LLM) map[string]json.RawMessage {
+		t.Helper()
+		_, err := llm.sendQueryWithRetry(ctx, nil, renderMessagesForModel(llm.Messages), nil, "", 0)
+		require.Error(t, err)
+		return request()
+	}
+	handoff := func(llm *LLM) map[string]json.RawMessage {
+		t.Helper()
+		req, err := llm.handoffRequestWith(haiku, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+		require.NoError(t, err)
+		require.True(t, req.opts.Handoff)
+		_, _, err = llm.generateSummary(ctx, nil, req, nil)
+		require.Error(t, err)
+		return request()
+	}
+	foreign := batch(llm.WithPrompt("read"), openai, "first", "foreign-signature")
+	require.Empty(t, send(foreign)["thinking"])
+	// Haiku continues without thinking. Compaction retires the foreign batch
+	// but keeps the unsigned native call and its result in the same turn.
+	continued := batch(foreign, haiku, "second", "")
+	require.Empty(t, handoff(continued)["thinking"])
+	compacted, err := continued.WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	wire := send(compacted)
+	require.NotContains(t, string(wire["messages"]), "first")
+	require.Contains(t, string(wire["messages"]), `"tool_use_id":"second"`)
+	require.Empty(t, wire["thinking"])
+	require.Contains(t, string(send(compacted.WithPrompt("more"))["thinking"]), "budget_tokens")
+
+	// Without interleaved thinking, only the opening reply needs a signature
+	// for a sequence of native calls. It must survive the full handoff too.
+	signed := batch(llm.WithPrompt("read"), haiku, "first", "earlier-signature")
+	native := batch(signed, haiku, "second", "")
+	for _, wire := range []map[string]json.RawMessage{send(signed), send(native), handoff(native)} {
+		require.Contains(t, string(wire["thinking"]), "budget_tokens")
+		require.Contains(t, string(wire["messages"]), "earlier-signature")
+	}
+	// That opening cannot cover another provider's batch or a later turn.
+	require.Empty(t, send(batch(signed, openai, "second", "foreign-signature"))["thinking"])
+	require.Empty(t, send(batch(signed.WithPrompt("again"), haiku, "second", ""))["thinking"])
+	compacted, err = native.WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	require.Empty(t, send(compacted)["thinking"], "compaction removed the opening signature")
+
+	// A native batch that retained its signed thinking can still use it.
+	signed, err = batch(signed, haiku, "second", "native-signature").WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	wire = send(signed)
+	require.Contains(t, string(wire["thinking"]), "budget_tokens")
+	require.Contains(t, string(wire["messages"]), "native-signature")
+}
+
+func TestHandoffReplayUsesSendingRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		measured int64
+		full     bool
+	}{
+		{"full", 1200, true},
+		{"bounded", 199_000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, llm, request := haikuReplaySession(t)
+			// The live route may change after sizing the handoff. A reply
+			// native at planning time is foreign to the sending endpoint.
+			previous := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5", ContextWindow: 200_000}
+			llm = llm.WithPrompt("start").WithResponse([]*LLMContentBlock{
+				{Kind: LLMContentThinking, Text: "unverified-note", Signature: "private-import"},
+				{Kind: LLMContentText, Text: "imported answer"},
+			}, LLMTokenUsage{}).WithPrompt("next").WithResponseReplayKey([]*LLMContentBlock{
+				{Kind: LLMContentThinking, Text: "check first", Signature: "private-source"},
+				{Kind: LLMContentText, Text: "recorded answer"},
+			}, LLMTokenUsage{InputTokens: tc.measured}, previous.ReplayKey(), previous.Model)
+			req, err := llm.handoffRequestWith(previous, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+			require.NoError(t, err)
+			require.Equal(t, tc.full, req.opts.Handoff)
+			_, _, err = llm.generateSummary(ctx, nil, req, nil)
+			require.Error(t, err) // capture only
+			wire := string(request()["messages"])
+			require.NotContains(t, wire, "private-")
+			require.NotContains(t, wire, "unverified-note")
+			require.Contains(t, wire, "imported answer")
+			require.Contains(t, wire, `Earlier reasoning from gpt-5:\ncheck first\n[End of earlier reasoning]`)
+			require.Contains(t, wire, "recorded answer")
+			require.Contains(t, llm.Transcript(false), "unverified-note")
+		})
+	}
+}
+
+func TestBoundedHandoffClipsWholeReasoningNotes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, last int
+	}{
+		{"both cuts inside different notes", 9000, 9000},
+		{"whole note at start", 10, 9000},
+		{"whole note at end", 9000, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, llm, request := haikuReplaySession(t)
+			a := &LLMEndpoint{Provider: Google, Model: "gemini-pro"}
+			b := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5"}
+			llm = llm.WithPrompt("start").WithResponseReplayKey([]*LLMContentBlock{
+				{Kind: LLMContentText, Text: "before"},
+				{Kind: LLMContentThinking, Text: "first-note" + strings.Repeat("a", tc.first)},
+				{Kind: LLMContentToolCall, CallID: "read", ToolName: "read", Arguments: JSON(`{}`)},
+			}, LLMTokenUsage{}, a.ReplayKey(), a.Model).
+				WithToolResult("read", strings.Repeat("x", 48_000), false).
+				WithResponseReplayKey([]*LLMContentBlock{
+					{Kind: LLMContentThinking, Text: strings.Repeat("b", tc.last) + "last-note"},
+					{Kind: LLMContentText, Text: "after"},
+				}, LLMTokenUsage{}, b.ReplayKey(), b.Model)
+			small := &LLMEndpoint{ContextWindow: 8192}
+			req, err := llm.handoffRequestWith(small, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+			require.NoError(t, err)
+			require.NotNil(t, req.bounded)
+			_, _, err = llm.generateSummary(ctx, nil, req, nil)
+			require.Error(t, err)
+			var messages []struct{ Content []struct{ Text string } }
+			require.NoError(t, json.Unmarshal(request()["messages"], &messages))
+			require.Len(t, messages, 1)
+			require.Len(t, messages[0].Content, 1)
+			text := messages[0].Content[0].Text
+			require.LessOrEqual(t, int64(len(text)), req.bounded.budget)
+			left, right, found := strings.Cut(text, "[... middle of transcript omitted ...]")
+			require.True(t, found)
+			require.Contains(t, left, "before")
+			require.Contains(t, right, "after")
+			check := func(side, source, marker string, kept bool) {
+				t.Helper()
+				require.Equal(t, kept, strings.Contains(side, "Earlier reasoning from "+source+":"))
+				require.Equal(t, kept, strings.Contains(side, marker))
+				require.Equal(t, kept, strings.Contains(side, "[End of earlier reasoning]"))
+			}
+			check(left, a.Model, "first-note", tc.first == 10)
+			check(right, b.Model, "last-note", tc.last == 10)
+		})
+	}
+}
+
 // A handoff can only read the prompt cache if its request matches the
 // conversation's own up to the temporary message, settings included.
 func TestHandoffKeepsRequestPrefix(t *testing.T) {

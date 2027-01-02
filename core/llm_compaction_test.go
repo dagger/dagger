@@ -300,11 +300,12 @@ func TestHandoffRequestFitsWindow(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.fork, req.opts.Handoff)
 			require.Equal(t, tc.output, req.opts.MaxTokens)
-			last := req.messages[len(req.messages)-1]
+			messages := req.historyFor(ep)
+			last := messages[len(messages)-1]
 			require.Equal(t, LLMMessageRoleUser, last.Role)
 			if tc.fork {
 				require.Len(t, req.tools, 1)
-				require.Equal(t, llm.Messages, req.messages[:len(req.messages)-1])
+				require.Equal(t, llm.Messages, messages[:len(messages)-1])
 				require.Contains(t, last.TextContent(), "keep test names")
 				require.NotContains(t, last.TextContent(), partialHandoffRules)
 				return
@@ -313,11 +314,11 @@ func TestHandoffRequestFitsWindow(t *testing.T) {
 			if window == 0 {
 				window = unknownContextWindow
 			}
-			require.Len(t, req.messages, 2)
+			require.Len(t, messages, 2)
 			require.Empty(t, req.tools)
-			require.Contains(t, req.messages[0].TextContent(), partialHandoffRules)
-			require.Contains(t, req.messages[0].TextContent(), "keep test names")
-			require.Less(t, estimateOccupiedContextTokens(req.messages)+int64(tc.output), window)
+			require.Contains(t, messages[0].TextContent(), partialHandoffRules)
+			require.Contains(t, messages[0].TextContent(), "keep test names")
+			require.Less(t, estimateOccupiedContextTokens(messages)+int64(tc.output), window)
 			text := last.TextContent()
 			require.True(t, utf8.ValidString(text))
 			require.Contains(t, text, "start")
@@ -342,9 +343,10 @@ func TestCompactionInstructions(t *testing.T) {
 		req, err := llm.handoffRequestWith(ep, tools, llm.messagesToRetire(llm.CompactionBoundary()), 0)
 		require.NoError(t, err)
 		require.Equal(t, len(tools) == 0, req.opts.Handoff)
-		ask := req.messages[len(req.messages)-1]
+		messages := req.historyFor(ep)
+		ask := messages[len(messages)-1]
 		if !req.opts.Handoff {
-			ask = req.messages[0]
+			ask = messages[0]
 		}
 		builtin, extra, _ := strings.Cut(ask.TextContent(), "\n\nAdditional handoff requirements:\n")
 		require.Contains(t, builtin, "CONTEXT CHECKPOINT COMPACTION")
@@ -398,8 +400,9 @@ func TestCompactionBoundsOversizedHistory(t *testing.T) {
 	small := &LLMEndpoint{ContextWindow: 8192}
 	req, err := base.handoffRequestWith(small, nil, retired, 0)
 	require.NoError(t, err)
-	require.Less(t, estimateOccupiedContextTokens(req.messages)+int64(req.opts.MaxTokens), int64(8192))
-	text := req.messages[1].TextContent()
+	messages := req.historyFor(small)
+	require.Less(t, estimateOccupiedContextTokens(messages)+int64(req.opts.MaxTokens), int64(8192))
+	text := messages[1].TextContent()
 	require.True(t, utf8.ValidString(text))
 	require.Contains(t, text, "start")
 	require.Contains(t, text, "omitted")

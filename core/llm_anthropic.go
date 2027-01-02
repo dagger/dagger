@@ -102,6 +102,9 @@ func (c *AnthropicClient) IsRetryable(err error) bool {
 
 //nolint:gocyclo
 func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, tools []LLMTool, opts *LLMCallOpts) (res *LLMResponse, rerr error) {
+	if err := checkReasoningNoteTail(history, true); err != nil {
+		return nil, err
+	}
 	// Stream this turn's content into per-block display spans (thinking, text
 	// response, tool-call arguments) as it arrives.
 	dp := newDisplayPhases(ctx, opts.CallDigest, tools)
@@ -254,7 +257,9 @@ func (c *AnthropicClient) SendQuery(ctx context.Context, history []*LLMMessage, 
 		case LLMMessageRoleUser:
 			messages = appendOrMerge(messages, anthropic.MessageParamRoleUser, blocks)
 		case LLMMessageRoleAssistant:
-			messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			if len(blocks) != 0 { // dropping thinking may have removed the whole turn
+				messages = appendOrMerge(messages, anthropic.MessageParamRoleAssistant, blocks)
+			}
 		default:
 			return nil, fmt.Errorf("anthropic: unexpected role %s", msg.Role)
 		}
@@ -513,6 +518,27 @@ type anthropicReasoning struct {
 	enabled bool
 }
 
+// Only native thinking survives projection. Without interleaved thinking,
+// a single signed opening covers subsequent tool batches on that route in
+// this turn. It can't cover foreign calls or a turn compacted past that block.
+func hasUnsignedToolBatch(history []*LLMMessage) bool {
+	var signed *LLMMessage
+	for _, msg := range history[codexTurnIndex(history)+1:] {
+		if msg.Role != LLMMessageRoleAssistant {
+			continue
+		}
+		for _, block := range msg.Content {
+			if block.Kind == LLMContentThinking && block.Signature != "" {
+				signed = msg // includes redacted thinking
+			}
+			if block.Kind == LLMContentToolCall && (signed == nil || signed.ReplayKey != msg.ReplayKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // anthropicThinkingBudgets maps reasoning effort levels onto extended-thinking
 // token budgets, for models that take a budget rather than an effort level.
 var anthropicThinkingBudgets = map[string]int64{
@@ -586,6 +612,11 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 	maxTokens = clampMaxTokensToContext(maxTokens, c.endpoint.ContextWindow, history, tools)
 
 	if c.endpoint.ReasoningMode == LLMReasoningBudget {
+		// Budget thinking cannot be enabled mid-tool-loop without the
+		// original signed thinking. Resume it on the next ordinary prompt.
+		if hasUnsignedToolBatch(history) {
+			return anthropicReasoning{maxTokens: maxTokens}
+		}
 		budget, ok := anthropicThinkingBudgets[effort]
 		if !ok {
 			budget = anthropicDefaultThinkingBudget
