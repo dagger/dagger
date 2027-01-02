@@ -117,7 +117,13 @@ func TestLLMModelSwapReplay(t *testing.T) {
 		return haiku.reasoningParams(history, nil, &LLMCallOpts{foreignToolTurn: haiku.endpoint.hasForeignToolTurn(history)}).enabled
 	}
 	require.False(t, thinking(pending))
-	require.True(t, thinking(append(pending, textMsg(LLMMessageRoleUser, "next"))))
+	// A compaction handoff uses the same reasoning settings as the next
+	// step. Its temporary user message doesn't start a new tool turn.
+	pending = append(pending, textMsg(LLMMessageRoleUser, "summarize"))
+	opts := &LLMCallOpts{Handoff: true, MaxTokens: summaryMaxTokens}
+	opts.foreignToolTurn = haiku.endpoint.hasForeignToolTurn(opts.conversation(pending))
+	require.False(t, haiku.reasoningParams(pending, nil, opts).enabled)
+	require.True(t, thinking(pending), "the same prompt as ordinary user input resumes thinking")
 
 	// On switch-back, disabling thinking must not leave an earlier native
 	// thinking-only turn on the Anthropic wire as an empty assistant message.

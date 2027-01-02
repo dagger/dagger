@@ -552,7 +552,10 @@ func (c *AnthropicClient) reasoningParams(history []*LLMMessage, tools []LLMTool
 		// Changing the reasoning configuration would miss the cache, and a
 		// budget depends on the output cap. Take the step's own, and lower only
 		// the cap, leaving room for the budget and the summary.
-		step := c.reasoningParams(opts.conversation(history), tools, &LLMCallOpts{MaxTokens: opts.StepMaxTokens})
+		step := c.reasoningParams(opts.conversation(history), tools, &LLMCallOpts{
+			MaxTokens:       opts.StepMaxTokens,
+			foreignToolTurn: opts.foreignToolTurn,
+		})
 		output := int64(opts.MaxTokens)
 		if budget := step.thinking.GetBudgetTokens(); budget != nil {
 			output = max(output, *budget+summaryMaxTokens)
