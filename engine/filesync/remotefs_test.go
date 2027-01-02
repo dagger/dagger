@@ -51,7 +51,7 @@ func TestGitignoreCapabilitiesThroughProxy(t *testing.T) {
 	}
 }
 
-func serveFilesync(t *testing.T, source sessionfilesync.FileSyncServer) *grpc.ClientConn {
+func serveFilesync(t testing.TB, source sessionfilesync.FileSyncServer) *grpc.ClientConn {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()

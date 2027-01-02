@@ -2,6 +2,7 @@ package filesync
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io/fs"
 	"os"
@@ -43,8 +44,8 @@ type ChangeFunc func(kind ChangeKind, path string, lowerStat, upperStat *types.S
 // - If the next paths from each walk are not the same, there must be either an addition or deletion
 // - If the next paths from each walk *are* the same, then stats are compared to determine if any changes exist between the two
 //
-// When comparing regular files, the file size + modtime are used as a proxy for file contents, which avoids the client needing
-// to make expensive file content hashes everytime.
+// For regular files, also compare the source change token when the client
+// supplies one. The mirror's own inode and ctime belong to another filesystem.
 func doubleWalkDiff(ctx context.Context, eg *errgroup.Group, lower, upper WalkFS, changeFn ChangeFunc) {
 	var (
 		lowerPathCh = make(chan *currentPath, 128)
@@ -179,6 +180,14 @@ func sameFile(f1, f2 *types.Stat) bool {
 
 		if f1.ModTime != f2.ModTime {
 			return false
+		}
+		if f2.SourceChangeToken != 0 {
+			// A mirror populated by an older client has no token. Refresh
+			// it once rather than blessing possibly stale bytes.
+			saved := f1.Xattrs[hashWithSourceXattrKey]
+			if f2.SourceChangeRacy || len(saved) <= sourceTokenSize || binary.LittleEndian.Uint64(saved) != f2.SourceChangeToken {
+				return false
+			}
 		}
 	}
 

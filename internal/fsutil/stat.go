@@ -14,8 +14,8 @@ import (
 // relative to whatever base dir is relevant). fi is the os.Stat
 // info. inodemap is used to calculate hardlinks over a series of
 // mkstat calls and maps inode to the canonical (aka "first") path for
-// a set of hardlinks to that inode.
-func mkstat(path, relpath string, fi os.FileInfo, inodemap map[uint64]string) (*types.Stat, error) {
+// a set of hardlinks to that inode. A nonzero scanStart denotes a host import.
+func mkstat(path, relpath string, fi os.FileInfo, inodemap map[uint64]string, scanStart int64) (*types.Stat, error) {
 	relpath = filepath.ToSlash(relpath)
 
 	stat := &types.Stat{
@@ -36,7 +36,11 @@ func mkstat(path, relpath string, fi os.FileInfo, inodemap map[uint64]string) (*
 			stat.Linkname = link
 		}
 	}
-	if err := loadXattr(path, stat); err != nil {
+	if scanStart != 0 {
+		if fi.Mode().IsRegular() {
+			setSourceChangeToken(stat, fi, scanStart)
+		}
+	} else if err := loadXattr(path, stat); err != nil {
 		return nil, err
 	}
 
@@ -60,5 +64,5 @@ func Stat(path string) (*types.Stat, error) {
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
-	return mkstat(path, filepath.Base(path), fi, nil)
+	return mkstat(path, filepath.Base(path), fi, nil, 0)
 }

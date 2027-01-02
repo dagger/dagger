@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  Local directory imports on Linux and macOS now detect same-size edits that restore the file's modification time
+  Upgrade both the CLI and the engine. The first import can refresh files from older mirrors.
+time: 2027-01-01T15:01:00Z
+custom:
+    Author: gkoreli
+    PR: "15755"

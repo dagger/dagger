@@ -139,3 +139,45 @@ func TestSnapshotRelativePathPrefixingAParent(t *testing.T) {
 		require.NoError(t, releaseOp(context.Background()))
 	}
 }
+
+// A warm mirror must not hide a same-size edit when a tool restores mtime.
+// Exercise the client walk, wire format, mirror and immutable snapshot together.
+func TestSnapshotPreservedModTime(t *testing.T) {
+	root := writeTree(t, map[string]string{"selected.txt": "selected-v2"})
+	path := filepath.Join(root, "selected.txt")
+	mtime := time.Unix(1700000000, 0)
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
+
+	store := testutil.NewStore(t)
+	syncer := NewFileSyncer(FileSyncerOpt{CacheAccessor: store.Manager})
+	conn := serveFilesync(t, client.FilesyncSource{})
+	mirror := t.TempDir()
+	snapshot := func(want string) string {
+		t.Helper()
+		ctx, release, err := bkcache.WithLazyLease(t.Context(), store.Leases, bkcache.MakeTemporary)
+		require.NoError(t, err)
+		// Reopen the mirror to rule out reliance on in-memory state.
+		ref, dgst, err := syncer.Snapshot(ctx, NewMirrorSharedState(mirror), conn, root, SnapshotOpts{})
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, ref.Release(context.Background()))
+			require.NoError(t, release(context.Background()))
+		}()
+		assertSyncedFile(t, ref, "selected.txt", want)
+		return dgst.String()
+	}
+
+	before := snapshot("selected-v2")
+	require.NoError(t, os.WriteFile(path, []byte("selected-v3"), 0o644))
+	require.NoError(t, os.Chtimes(path, mtime, mtime))
+	after := snapshot("selected-v3")
+	require.NotEqual(t, before, after)
+	require.Equal(t, after, snapshot("selected-v3"))
+
+	// Replacing the file without changing its bytes must leave its digest alone.
+	replacement := filepath.Join(root, "replacement")
+	require.NoError(t, os.WriteFile(replacement, []byte("selected-v3"), 0o644))
+	require.NoError(t, os.Chtimes(replacement, mtime, mtime))
+	require.NoError(t, os.Rename(replacement, path))
+	require.Equal(t, after, snapshot("selected-v3"))
+}
