@@ -2,6 +2,7 @@ package filesync
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +36,10 @@ import (
 
 const (
 	hashXattrKey = "user.daggerContentHash.v2"
+	// v3 prefixes the existing digest with the client's little-endian
+	// change token. Keep the pair atomic and avoid a second xattr per file.
+	hashWithSourceXattrKey = "user.daggerContentHash.v3"
+	sourceTokenSize        = 8
 )
 
 func isMissingContentHashXattr(err error) bool {
@@ -579,6 +584,12 @@ func (local *localFS) Sync( //nolint:gocyclo
 			if err != nil {
 				return err
 			}
+			if upperStat.SourceChangeToken != 0 {
+				if err := verifyExpectedChange(path, appliedChange.result(), kind, upperStat); err != nil {
+					appliedChange.release()
+					return err
+				}
+			}
 			cachedResultsMu.Lock()
 			cachedResults = append(cachedResults, appliedChange)
 			only[path] = struct{}{}
@@ -821,14 +832,19 @@ func (local *localFS) cacheKey(path string) string {
 // For regular files, we also need to include the content hash of the file contents, which would be expensive to re-run.
 // Instead, the WriteFile method stores the hash in an xattr, which we just read here.
 //
-// Unlike other methods below, we don't need to verifyExpectedChange since there was no change applied to the path.
+// Read the token with the digest so a coalesced operation can verify that
+// it actually got the version seen by its client.
 func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *types.Stat) (CachedChange, error) {
 	return local.changeCache.getOrInit(ctx, local.cacheKey(path), func(_ context.Context) (*ChangeWithStat, error) {
 		fullPath := local.toFullPath(path)
 
 		isRegular := stat.Mode&uint32(os.ModeType) == 0
 		if isRegular {
-			dgstBytes, err := sysx.Getxattr(fullPath, hashXattrKey)
+			key := hashXattrKey
+			if len(stat.Xattrs[hashWithSourceXattrKey]) > sourceTokenSize {
+				key = hashWithSourceXattrKey
+			}
+			dgstBytes, err := sysx.Getxattr(fullPath, key)
 			if err != nil {
 				if !isMissingContentHashXattr(err) {
 					return nil, fmt.Errorf("failed to get content hash xattr: %w", err)
@@ -858,6 +874,13 @@ func (local *localFS) GetPreviousChange(ctx context.Context, path string, stat *
 						dgst:     dgst,
 					},
 				}, nil
+			}
+			if key == hashWithSourceXattrKey {
+				if len(dgstBytes) <= sourceTokenSize {
+					return nil, fmt.Errorf("truncated content hash for %q", path)
+				}
+				stat.SourceChangeToken = binary.LittleEndian.Uint64(dgstBytes)
+				dgstBytes = dgstBytes[sourceTokenSize:]
 			}
 			return &ChangeWithStat{
 				kind: ChangeKindNone,
@@ -1080,7 +1103,16 @@ func (local *localFS) WriteFile(ctx context.Context, expectedChangeKind ChangeKi
 
 		// store the hash in an xattr so GetPreviousChange above can use that instead of re-hashing the file
 		dgst := digest.NewDigest(hashutil.XXH3, h)
-		if err := sysx.Setxattr(fullPath, hashXattrKey, []byte(dgst.String()), 0); err != nil {
+		key := hashXattrKey
+		value := make([]byte, 0, sourceTokenSize+len(dgst))
+		// Each write creates a fresh inode. Leave the token absent for
+		// legacy clients and files that could still change in the same tick.
+		if upperStat.SourceChangeToken != 0 && !upperStat.SourceChangeRacy {
+			key = hashWithSourceXattrKey
+			value = binary.LittleEndian.AppendUint64(value, upperStat.SourceChangeToken)
+		}
+		value = append(value, dgst...)
+		if err := sysx.Setxattr(fullPath, key, value, 0); err != nil {
 			return nil, fmt.Errorf("failed to set content hash xattr: %w", err)
 		}
 
@@ -1168,15 +1200,16 @@ func verifyExpectedChange(path string, appliedChange *ChangeWithStat, expectedKi
 		}
 	}
 
-	// Match the differ logic by only comparing modtime for regular files (as a heuristic to
-	// expensive avoid content comparisons for every file that appears in a diff, using the
-	// modtime as a proxy instead).
-	//
 	// We don't want to compare modtimes for directories right now since we explicitly don't
 	// attempt to reset parent dir modtimes when a dirent is synced in or removed.
 	if appliedChange.stat.Mode().IsRegular() {
 		if appliedChange.stat.ModTime().UnixNano() != expectedStat.ModTime {
 			return &ErrConflict{Path: path, FieldName: "mod time", OldVal: fmt.Sprintf("%d", appliedChange.stat.ModTime().UnixNano()), NewVal: fmt.Sprintf("%d", expectedStat.ModTime)}
+		}
+		// Coalesced syncs must agree even when size and mtime match.
+		if expectedStat.SourceChangeToken != 0 && appliedChange.stat.SourceChangeToken != expectedStat.SourceChangeToken {
+			return &ErrConflict{Path: path, FieldName: "source change token",
+				OldVal: fmt.Sprintf("%x", appliedChange.stat.SourceChangeToken), NewVal: fmt.Sprintf("%x", expectedStat.SourceChangeToken)}
 		}
 	}
 

@@ -242,7 +242,7 @@ func (s FilesyncSource) DiffCopy(stream filesync.FileSync_DiffCopyServer) error 
 
 	default:
 		// otherwise, do the whole directory sync back to the caller
-		fs, err := fsutil.NewFS(absPath)
+		fs, err := fsutil.NewFSForHostImport(absPath)
 		if err != nil {
 			return err
 		}

@@ -23,6 +23,16 @@ type FS interface {
 
 // NewFS creates a new FS from a root directory on the host filesystem.
 func NewFS(root string) (FS, error) {
+	return newFS(root, false)
+}
+
+// NewFSForHostImport includes change tokens for incremental host imports
+// and skips the host xattrs that the client would otherwise discard.
+func NewFSForHostImport(root string) (FS, error) {
+	return newFS(root, true)
+}
+
+func newFS(root string, hostImport bool) (FS, error) {
 	root, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, errors.WithStack(&os.PathError{Op: "resolve", Path: root, Err: err})
@@ -36,16 +46,22 @@ func NewFS(root string) (FS, error) {
 	}
 
 	return &fs{
-		root: root,
+		root:       root,
+		hostImport: hostImport,
 	}, nil
 }
 
 type fs struct {
-	root string
+	root       string
+	hostImport bool
 }
 
 func (fs *fs) Walk(ctx context.Context, target string, fn gofs.WalkDirFunc) error {
 	seenFiles := make(map[uint64]string)
+	var scanStart int64
+	if fs.hostImport {
+		scanStart = time.Now().UnixNano()
+	}
 	return filepath.WalkDir(filepath.Join(fs.root, target), func(path string, dirEntry gofs.DirEntry, walkErr error) (retErr error) {
 		defer func() {
 			if retErr != nil && isNotExist(retErr) {
@@ -70,6 +86,7 @@ func (fs *fs) Walk(ctx context.Context, target string, fn gofs.WalkDirFunc) erro
 				origpath:  origpath,
 				entry:     dirEntry,
 				seenFiles: seenFiles,
+				scanStart: scanStart,
 			}
 		}
 
@@ -213,6 +230,7 @@ type DirEntryInfo struct {
 	path      string
 	origpath  string
 	seenFiles map[uint64]string
+	scanStart int64
 }
 
 func (s *DirEntryInfo) Name() string {
@@ -239,7 +257,7 @@ func (s *DirEntryInfo) Info() (gofs.FileInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		stat, err := mkstat(s.origpath, s.path, fi, s.seenFiles)
+		stat, err := mkstat(s.origpath, s.path, fi, s.seenFiles, s.scanStart)
 		if err != nil {
 			return nil, err
 		}

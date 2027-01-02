@@ -18,6 +18,10 @@ message Stat {
   map<string, bytes> xattrs = 10;
   // True if the path was excluded purely due to gitignore rules.
   bool git_ignored = 11;
+  // Optional host import hint. Never part of the content digest.
+  fixed64 source_change_token = 12;
+  // The file changed too close to the walk to cache its token safely.
+  bool source_change_racy = 13;
 }
 
 message Packet {
