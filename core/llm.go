@@ -3269,8 +3269,26 @@ func emitAssistantMessageSpan(ctx context.Context, msg *LLMMessage, callDigest s
 // as function signatures, and tool results included inline. It renders the
 // messages MessageHistory returns, in that order.
 func (llm *LLM) Transcript(includeCompacted bool) string {
-	var parts []string
-	for _, msg := range llm.MessageHistory(includeCompacted) {
+	text, _ := renderTranscript(llm.MessageHistory(includeCompacted))
+	return text
+}
+
+// Byte offsets of a projected note, including its source and end marker.
+// Track the blocks themselves: ordinary prose can contain the same markers.
+type reasoningNoteSpan struct{ start, end int }
+
+func renderTranscript(messages []*LLMMessage) (string, []reasoningNoteSpan) {
+	var out strings.Builder
+	var notes []reasoningNoteSpan
+	part := func(prefix, text string) {
+		if out.Len() != 0 {
+			out.WriteString("\n\n")
+		}
+		out.WriteString(prefix)
+		out.WriteString(": ")
+		out.WriteString(text)
+	}
+	for _, msg := range messages {
 		switch msg.Role {
 		case LLMMessageRoleUser:
 			for _, block := range msg.Content {
@@ -3281,48 +3299,59 @@ func (llm *LLM) Transcript(includeCompacted bool) string {
 						prefix = "[Tool result ERROR]"
 					}
 					if text := block.ContentText(); text != "" {
-						parts = append(parts, prefix+": "+text)
+						part(prefix, text)
 					}
 				case LLMContentText, LLMContentImage, LLMContentAudio, LLMContentDocument:
 					if text := block.ContentText(); text != "" {
-						parts = append(parts, "[User]: "+text)
+						part("[User]", text)
 					}
 				}
 			}
 		case LLMMessageRoleAssistant:
-			var thinkingParts, textParts []string
-			var toolCalls []string
-			for _, block := range msg.Content {
-				switch block.Kind {
-				case LLMContentThinking:
-					if block.Text != "" {
-						thinkingParts = append(thinkingParts, block.Text)
-					}
-				case LLMContentText, LLMContentImage, LLMContentAudio, LLMContentDocument:
-					if text := block.ContentText(); text != "" {
-						textParts = append(textParts, text)
-					}
-				case LLMContentToolCall:
-					toolCalls = append(toolCalls,
-						fmt.Sprintf("%s(%s)", block.ToolName, string(block.Arguments)))
+			thinking, text, calls := assistantTranscriptParts(msg)
+			if len(thinking) > 0 {
+				part("[Assistant thinking]", strings.Join(thinking, "\n"))
+			}
+			for i, block := range text {
+				if i == 0 {
+					part("[Assistant]", "")
+				} else {
+					out.WriteByte('\n')
+				}
+				start := out.Len()
+				out.WriteString(block.ContentText())
+				if block.ReasoningNote {
+					notes = append(notes, reasoningNoteSpan{start, out.Len()})
 				}
 			}
-			if len(thinkingParts) > 0 {
-				parts = append(parts, "[Assistant thinking]: "+strings.Join(thinkingParts, "\n"))
-			}
-			if len(textParts) > 0 {
-				parts = append(parts, "[Assistant]: "+strings.Join(textParts, "\n"))
-			}
-			if len(toolCalls) > 0 {
-				parts = append(parts, "[Assistant tool calls]: "+strings.Join(toolCalls, "; "))
+			if len(calls) > 0 {
+				part("[Assistant tool calls]", strings.Join(calls, "; "))
 			}
 		case LLMMessageRoleSummary:
-			parts = append(parts, "[Summary]: "+msg.TextContent())
+			part("[Summary]", msg.TextContent())
 		case LLMMessageRoleSystem:
 			// System prompts are omitted from serialization
 		}
 	}
-	return strings.Join(parts, "\n\n")
+	return out.String(), notes
+}
+
+func assistantTranscriptParts(msg *LLMMessage) (thinking []string, text []*LLMContentBlock, calls []string) {
+	for _, block := range msg.Content {
+		switch block.Kind {
+		case LLMContentThinking:
+			if block.Text != "" {
+				thinking = append(thinking, block.Text)
+			}
+		case LLMContentText, LLMContentImage, LLMContentAudio, LLMContentDocument:
+			if block.Kind != LLMContentText || block.Text != "" {
+				text = append(text, block)
+			}
+		case LLMContentToolCall:
+			calls = append(calls, fmt.Sprintf("%s(%s)", block.ToolName, string(block.Arguments)))
+		}
+	}
+	return thinking, text, calls
 }
 
 func (llm *LLM) WithWorkspace(ws dagql.ObjectResult[*Workspace]) *LLM {

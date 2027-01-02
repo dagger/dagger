@@ -181,6 +181,57 @@ func TestHandoffReplayUsesSendingRoute(t *testing.T) {
 	}
 }
 
+func TestBoundedHandoffClipsWholeReasoningNotes(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first, last int
+	}{
+		{"both cuts inside different notes", 9000, 9000},
+		{"whole note at start", 10, 9000},
+		{"whole note at end", 9000, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, llm, request := haikuReplaySession(t)
+			a := &LLMEndpoint{Provider: Google, Model: "gemini-pro"}
+			b := &LLMEndpoint{Provider: OpenAI, Model: "gpt-5"}
+			llm = llm.WithPrompt("start").WithResponseReplayKey([]*LLMContentBlock{
+				{Kind: LLMContentText, Text: "before"},
+				{Kind: LLMContentThinking, Text: "first-note" + strings.Repeat("a", tc.first)},
+				{Kind: LLMContentToolCall, CallID: "read", ToolName: "read", Arguments: JSON(`{}`)},
+			}, LLMTokenUsage{}, a.ReplayKey(), a.Model).
+				WithToolResult("read", strings.Repeat("x", 48_000), false).
+				WithResponseReplayKey([]*LLMContentBlock{
+					{Kind: LLMContentThinking, Text: strings.Repeat("b", tc.last) + "last-note"},
+					{Kind: LLMContentText, Text: "after"},
+				}, LLMTokenUsage{}, b.ReplayKey(), b.Model)
+			small := &LLMEndpoint{ContextWindow: 8192}
+			req, err := llm.handoffRequestWith(small, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+			require.NoError(t, err)
+			require.NotNil(t, req.bounded)
+			_, _, err = llm.generateSummary(ctx, nil, req, nil)
+			require.Error(t, err)
+			var messages []struct{ Content []struct{ Text string } }
+			require.NoError(t, json.Unmarshal(request()["messages"], &messages))
+			require.Len(t, messages, 1)
+			require.Len(t, messages[0].Content, 1)
+			text := messages[0].Content[0].Text
+			require.LessOrEqual(t, int64(len(text)), req.bounded.budget)
+			left, right, found := strings.Cut(text, "[... middle of transcript omitted ...]")
+			require.True(t, found)
+			require.Contains(t, left, "before")
+			require.Contains(t, right, "after")
+			check := func(side, source, marker string, kept bool) {
+				t.Helper()
+				require.Equal(t, kept, strings.Contains(side, "Earlier reasoning from "+source+":"))
+				require.Equal(t, kept, strings.Contains(side, marker))
+				require.Equal(t, kept, strings.Contains(side, "[End of earlier reasoning]"))
+			}
+			check(left, a.Model, "first-note", tc.first == 10)
+			check(right, b.Model, "last-note", tc.last == 10)
+		})
+	}
+}
+
 // A handoff can only read the prompt cache if its request matches the
 // conversation's own up to the temporary message, settings included.
 func TestHandoffKeepsRequestPrefix(t *testing.T) {

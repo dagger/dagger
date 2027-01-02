@@ -553,10 +553,21 @@ type boundedHandoff struct {
 // handoff, and the latest evidence.
 func (h *boundedHandoff) render(messages []*LLMMessage) []*LLMMessage {
 	const gap = "\n[... middle of transcript omitted ...]\n"
-	transcript := (&LLM{Messages: messages}).Transcript(false)
+	transcript, notes := renderTranscript(messages)
 	if int64(len(transcript)) > h.budget {
-		keep := h.budget - int64(len(gap))
-		transcript = strings.ToValidUTF8(transcript[:keep/2]+gap+transcript[int64(len(transcript))-keep/2:], "")
+		half := (int(h.budget) - len(gap)) / 2
+		left, right := half, len(transcript)-half
+		// Widen the gap rather than keep reasoning without its attribution
+		// or let a note from one model run into a different model's text.
+		for _, note := range notes {
+			if note.start < left && left < note.end {
+				left = note.start
+			}
+			if note.start < right && right < note.end {
+				right = note.end
+			}
+		}
+		transcript = strings.ToValidUTF8(transcript[:left]+gap+transcript[right:], "")
 	}
 	return []*LLMMessage{newTextMessage(LLMMessageRoleSystem, h.instructions), newTextMessage(LLMMessageRoleUser, transcript)}
 }
