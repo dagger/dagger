@@ -450,12 +450,12 @@ const geminiImportedCall = "skip_thought_signature_validator"
 // Gemini validates the first function call in each step of an ongoing tool
 // loop. For imported history there is no genuine signature to send; use its
 // documented placeholder (https://ai.google.dev/gemini-api/docs/thought-signatures).
-func (ep *LLMEndpoint) importedCallSignature() string {
-	if ep.Provider == Google {
+func (endpoint *LLMEndpoint) importedCallSignature() string {
+	if endpoint.Provider == Google {
 		// The native adapter decodes stored signatures into genai.Part bytes.
 		return base64.StdEncoding.EncodeToString([]byte(geminiImportedCall))
 	}
-	if strings.HasPrefix(strings.TrimPrefix(ep.Model, "google/"), "gemini-") {
+	if strings.HasPrefix(strings.TrimPrefix(endpoint.Model, "google/"), "gemini-") {
 		// Gemini through OpenAI-compatible chat uses a string field instead.
 		return geminiImportedCall
 	}

@@ -2648,23 +2648,23 @@ func emitNewMessageSpans(ctx context.Context, messages []*LLMMessage, llmCallDig
 
 // ReplayKey identifies the logical provider/model, not a particular server,
 // account or credential. Hash because a recording model embeds a transcript.
-func (ep *LLMEndpoint) ReplayKey() string {
-	model := ep.Model
-	if ep.Provider == Google && !strings.HasPrefix(model, "models/") && !strings.HasPrefix(model, "tunedModels/") {
+func (endpoint *LLMEndpoint) ReplayKey() string {
+	model := endpoint.Model
+	if endpoint.Provider == Google && !strings.HasPrefix(model, "models/") && !strings.HasPrefix(model, "tunedModels/") {
 		model = "models/" + model // the native Gemini API's default collection
 	}
-	return hashutil.HashStrings(string(ep.Provider), model, ep.apiCompat).String()
+	return hashutil.HashStrings(string(endpoint.Provider), model, endpoint.apiCompat).String()
 }
 
 // replayHistory is a request-only view. Never sanitize in place: a branch
 // switching back to the original endpoint still needs its exact signatures.
-func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
-	if _, recording := ep.Client.(*RecordedResponseProvider); recording {
+func (endpoint *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
+	if _, recording := endpoint.Client.(*RecordedResponseProvider); recording {
 		// No outbound request: a recording matches the canonical messages by
 		// position, including turns consisting entirely of thinking.
 		return history
 	}
-	key := ep.ReplayKey()
+	key := endpoint.ReplayKey()
 	projected := make([]*LLMMessage, 0, len(history))
 	for _, msg := range history {
 		if msg.Role != LLMMessageRoleAssistant || msg.ReplayKey == key {
@@ -2690,7 +2690,7 @@ func (ep *LLMEndpoint) replayHistory(history []*LLMMessage) []*LLMMessage {
 			b := *block
 			b.Signature = ""
 			if firstCall && b.Kind == LLMContentToolCall {
-				b.Signature = ep.importedCallSignature()
+				b.Signature = endpoint.importedCallSignature()
 				firstCall = false
 			}
 			copy.Content = append(copy.Content, &b)
@@ -2719,11 +2719,11 @@ func checkReasoningNoteTail(history []*LLMMessage, mergesAssistantTurns bool) er
 	return nil
 }
 
-func (ep *LLMEndpoint) hasForeignToolTurn(history []*LLMMessage) bool {
-	if ep.ReasoningMode != LLMReasoningBudget {
+func (endpoint *LLMEndpoint) hasForeignToolTurn(history []*LLMMessage) bool {
+	if endpoint.ReasoningMode != LLMReasoningBudget {
 		return false
 	}
-	key := ep.ReplayKey()
+	key := endpoint.ReplayKey()
 	for _, msg := range history[codexTurnIndex(history)+1:] {
 		if msg.Role == LLMMessageRoleAssistant && msg.ReplayKey != key && len(msg.ToolCalls()) != 0 {
 			return true

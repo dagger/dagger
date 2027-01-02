@@ -35,7 +35,7 @@ func TestLLMModelSwapReplay(t *testing.T) {
 		{Kind: LLMContentToolCall, CallID: "id2", ToolName: "check", Arguments: JSON(`{"n":2}`)},
 	}
 	ep.Client = &liveConfigRetryClient{send: func() (*LLMResponse, error) { return &LLMResponse{Content: blocks}, nil }}
-	res, err := llm.sendQueryWithRetry(ctx, llmTestHistory(), nil, "", 0)
+	res, err := llm.sendQueryWithRetry(ctx, nil, llmTestHistory(), nil, "", 0)
 	require.NoError(t, err)
 	sel, err := responseSelector(res)
 	require.NoError(t, err)
