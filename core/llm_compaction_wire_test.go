@@ -98,17 +98,21 @@ func TestBudgetThinkingAfterToolCompaction(t *testing.T) {
 		require.Error(t, err)
 		return request()
 	}
+	handoff := func(llm *LLM) map[string]json.RawMessage {
+		t.Helper()
+		req, err := llm.handoffRequestWith(haiku, nil, llm.messagesToRetire(llm.CompactionBoundary()), 0)
+		require.NoError(t, err)
+		require.True(t, req.opts.Handoff)
+		_, _, err = llm.generateSummary(ctx, nil, req, nil)
+		require.Error(t, err)
+		return request()
+	}
 	foreign := batch(llm.WithPrompt("read"), openai, "first", "foreign-signature")
 	require.Empty(t, send(foreign)["thinking"])
 	// Haiku continues without thinking. Compaction retires the foreign batch
 	// but keeps the unsigned native call and its result in the same turn.
 	continued := batch(foreign, haiku, "second", "")
-	req, err := continued.handoffRequestWith(haiku, nil, continued.messagesToRetire(continued.CompactionBoundary()), 0)
-	require.NoError(t, err)
-	require.True(t, req.opts.Handoff)
-	_, _, err = continued.generateSummary(ctx, nil, req, nil)
-	require.Error(t, err)
-	require.Empty(t, request()["thinking"])
+	require.Empty(t, handoff(continued)["thinking"])
 	compacted, err := continued.WithCompactionSummary("progress", LLMTokenUsage{})
 	require.NoError(t, err)
 	wire := send(compacted)
@@ -117,8 +121,22 @@ func TestBudgetThinkingAfterToolCompaction(t *testing.T) {
 	require.Empty(t, wire["thinking"])
 	require.Contains(t, string(send(compacted.WithPrompt("more"))["thinking"]), "budget_tokens")
 
-	// A native batch that retained its signed thinking can still use it.
+	// Without interleaved thinking, only the opening reply needs a signature
+	// for a sequence of native calls. It must survive the full handoff too.
 	signed := batch(llm.WithPrompt("read"), haiku, "first", "earlier-signature")
+	native := batch(signed, haiku, "second", "")
+	for _, wire := range []map[string]json.RawMessage{send(signed), send(native), handoff(native)} {
+		require.Contains(t, string(wire["thinking"]), "budget_tokens")
+		require.Contains(t, string(wire["messages"]), "earlier-signature")
+	}
+	// That opening cannot cover another provider's batch or a later turn.
+	require.Empty(t, send(batch(signed, openai, "second", "foreign-signature"))["thinking"])
+	require.Empty(t, send(batch(signed.WithPrompt("again"), haiku, "second", ""))["thinking"])
+	compacted, err = native.WithCompactionSummary("progress", LLMTokenUsage{})
+	require.NoError(t, err)
+	require.Empty(t, send(compacted)["thinking"], "compaction removed the opening signature")
+
+	// A native batch that retained its signed thinking can still use it.
 	signed, err = batch(signed, haiku, "second", "native-signature").WithCompactionSummary("progress", LLMTokenUsage{})
 	require.NoError(t, err)
 	wire = send(signed)

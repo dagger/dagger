@@ -518,20 +518,20 @@ type anthropicReasoning struct {
 	enabled bool
 }
 
-// Check the projected conversation, not just the route of the latest call.
-// After a swap, even native calls can be unsigned, and compaction can retire
-// every earlier batch that explains why thinking was suspended.
+// Only native thinking survives projection. Without interleaved thinking,
+// a single signed opening covers subsequent tool batches on that route in
+// this turn. It can't cover foreign calls or a turn compacted past that block.
 func hasUnsignedToolBatch(history []*LLMMessage) bool {
+	var signed *LLMMessage
 	for _, msg := range history[codexTurnIndex(history)+1:] {
 		if msg.Role != LLMMessageRoleAssistant {
 			continue
 		}
-		signed := false
 		for _, block := range msg.Content {
 			if block.Kind == LLMContentThinking && block.Signature != "" {
-				signed = true // includes redacted thinking
+				signed = msg // includes redacted thinking
 			}
-			if block.Kind == LLMContentToolCall && !signed {
+			if block.Kind == LLMContentToolCall && (signed == nil || signed.ReplayKey != msg.ReplayKey) {
 				return true
 			}
 		}
